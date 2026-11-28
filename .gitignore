@@ -1,0 +1,36 @@
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.Python
+.venv/
+venv/
+env/
+
+# Environment variables & logs
+.env
+.env.*
+*.log
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Generated cards, docs, intermediate outputs & runtime caches
+cards/
+kb_docs/
+output/
+data/chars/
+data/sample_char.json
+data/cmd_config.json
+data/t2i_templates/
+data/temp/
+
+# Downloaded character/material images (auto-fetched on sync)
+assets/chars/
+assets/shared/
+assets/*.png
+assets/*.webp

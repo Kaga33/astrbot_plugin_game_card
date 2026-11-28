@@ -1,0 +1,60 @@
+"""鸣潮角色一图流核心层：路径管理、别名解析、HTML 渲染与库街区同步（零 AstrBot 依赖）。"""
+
+from .aliases import AliasResolver, normalize_key, safe_filename
+from .paths import (
+    ALIASES_PATH,
+    ASSETS_DIR,
+    CARDS_DIR,
+    CHAR_ASSETS_DIR,
+    DATA_CHARS_DIR,
+    DATA_DIR,
+    KB_DOCS_DIR,
+    OUTPUT_DIR,
+    ROOT_DIR,
+    SHARED_ASSETS_DIR,
+    TEMPLATE_PATH,
+    TEMPLATES_DIR,
+    WEAPON_TYPES_DIR,
+    ensure_runtime_dirs,
+)
+from .renderer import (
+    create_jinja_env,
+    fmt_count,
+    get_template_hash,
+    load_weapon_type_icon_uri,
+    render_card_png,
+    render_local_cards,
+    render_single_json,
+    rewrite_paths_for_render,
+)
+from .syncer import ensure_character_card, sync_wiki
+
+__all__ = [
+    "ALIASES_PATH",
+    "ASSETS_DIR",
+    "CARDS_DIR",
+    "CHAR_ASSETS_DIR",
+    "DATA_CHARS_DIR",
+    "DATA_DIR",
+    "KB_DOCS_DIR",
+    "OUTPUT_DIR",
+    "ROOT_DIR",
+    "SHARED_ASSETS_DIR",
+    "TEMPLATE_PATH",
+    "TEMPLATES_DIR",
+    "WEAPON_TYPES_DIR",
+    "AliasResolver",
+    "create_jinja_env",
+    "ensure_character_card",
+    "ensure_runtime_dirs",
+    "fmt_count",
+    "get_template_hash",
+    "load_weapon_type_icon_uri",
+    "normalize_key",
+    "render_card_png",
+    "render_local_cards",
+    "render_single_json",
+    "rewrite_paths_for_render",
+    "safe_filename",
+    "sync_wiki",
+]

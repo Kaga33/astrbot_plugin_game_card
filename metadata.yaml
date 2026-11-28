@@ -1,0 +1,12 @@
+name: astrbot_plugin_ww_card
+display_name: 鸣潮角色一图流
+short_desc: 鸣潮全角色高清一图流攻略查图插件，支持角色外号映射与库街区 Wiki 自动增量同步。
+desc: 监听「鸣潮 xx 一图流」发送本地预渲染高清角色一图流长图，内置漂泊者多属性及全角色常见外号归一化映射；支持管理员指令「/更新鸣潮一图流」在后台异步增量同步库街区鸣潮 Wiki 数据并导出知识库 Markdown。
+version: v1.0.0
+author: Kaga33
+repo: ""
+astrbot_version: ">=4.17.0"
+tags:
+  - 鸣潮
+  - 一图流
+  - 攻略
