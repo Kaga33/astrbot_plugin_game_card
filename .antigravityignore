@@ -1,0 +1,21 @@
+# Virtual environments & caches
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.pyo
+*.log
+
+# Large generated outputs & media assets
+cards/
+assets/
+kb_docs/
+output/
+data/chars/
+data/temp/
+data/t2i_templates/
+*.png
+*.jpg
+*.jpeg
+*.webp

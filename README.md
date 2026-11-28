@@ -16,11 +16,11 @@
 
 ## 效果预览
 
-> 效果预览图占位：你可以将生成的高清角色卡片示例（如 `cards/长离.png`、`cards/菲比.png`）复制到仓库 `docs/preview.png` 并取消下面注释以在 GitHub 展示：
->
-> ```markdown
-> ![鸣潮一图流效果预览](docs/preview.png)
-> ```
+> 实际生成效果示例（按角色属性自动切换主题强调色，完整输出分辨率为 `1800px` 宽 2x 高清 PNG）：
+
+| 长离（热熔 · 迅刀） | 菲比（衍射 · 音感仪） |
+| :---: | :---: |
+| <img src="docs/preview_changli.jpg" alt="长离一图流预览" width="420" /> | <img src="docs/preview_phoebe.jpg" alt="菲比一图流预览" width="420" /> |
 
 ---
 
@@ -75,7 +75,7 @@ astrbot_plugin_ww_card/
 
 ### 1. 环境准备
 ```bash
-git clone <你的仓库地址> astrbot_plugin_ww_card
+git clone https://github.com/Kaga33/astrbot_plugin_ww_card.git astrbot_plugin_ww_card
 cd astrbot_plugin_ww_card
 pip install -r requirements.txt
 playwright install chromium
