@@ -6,7 +6,7 @@ import json
 import re
 from pathlib import Path
 
-from .paths import ALIASES_PATH, CARDS_DIR, DATA_CHARS_DIR
+from .paths import ALIASES_PATH, get_runtime_paths
 
 
 def normalize_key(text: str) -> str:
@@ -94,31 +94,33 @@ class AliasResolver:
     def resolve_card_path(
         self,
         raw_name: str,
-        cards_dir: Path = CARDS_DIR,
+        cards_dir: Path | None = None,
     ) -> tuple[str, Path | None]:
         """定位已渲染的本地 PNG 卡片文件路径。"""
-        return self._resolve_in_dir(raw_name, cards_dir, ".png")
+        target_dir = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
+        return self._resolve_in_dir(raw_name, target_dir, ".png")
 
     def resolve_json_path(
         self,
         raw_name: str,
-        data_chars_dir: Path = DATA_CHARS_DIR,
+        data_chars_dir: Path | None = None,
     ) -> tuple[str, Path | None]:
         """定位已抓取的本地角色结构化 JSON 文件路径。"""
-        return self._resolve_in_dir(raw_name, data_chars_dir, ".json")
+        target_dir = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
+        return self._resolve_in_dir(raw_name, target_dir, ".json")
 
     @staticmethod
-    def list_available_cards(cards_dir: Path = CARDS_DIR) -> list[str]:
+    def list_available_cards(cards_dir: Path | None = None) -> list[str]:
         """列出所有本地已渲染的卡片角色名。"""
-        d = Path(cards_dir)
+        d = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
         if not d.is_dir():
             return []
         return sorted(p.stem for p in d.glob("*.png") if p.is_file() and p.stat().st_size > 0)
 
     @staticmethod
-    def list_available_chars(data_chars_dir: Path = DATA_CHARS_DIR) -> list[str]:
+    def list_available_chars(data_chars_dir: Path | None = None) -> list[str]:
         """列出所有本地已同步的角色 JSON 名称。"""
-        d = Path(data_chars_dir)
+        d = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
         if not d.is_dir():
             return []
         return sorted(p.stem for p in d.glob("*.json") if p.is_file() and p.stat().st_size > 0)

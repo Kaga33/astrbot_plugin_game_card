@@ -24,6 +24,7 @@ cards/
 kb_docs/
 output/
 data/chars/
+data/plugin_data/
 data/sample_char.json
 data/cmd_config.json
 data/t2i_templates/

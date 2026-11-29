@@ -7,11 +7,11 @@ from jinja2 import Environment, FileSystemLoader, select_autoescape
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_PATH = BASE_DIR / "data" / "sample_char.json"
-TEMPLATES_DIR = BASE_DIR / "templates"
-OUTPUT_DIR = BASE_DIR / "output"
-WEAPON_TYPES_DIR = BASE_DIR / "assets" / "weapon_types"
+from core.paths import TEMPLATES_DIR, WEAPON_TYPES_DIR, get_runtime_paths
+
+RUNTIME_PATHS = get_runtime_paths()
+DATA_PATH = RUNTIME_PATHS.data_dir / "sample_char.json"
+OUTPUT_DIR = RUNTIME_PATHS.output_dir
 
 
 def load_weapon_type_icon_uri(weapon_type: str) -> str:
@@ -36,15 +36,16 @@ def fmt_count(value: int | str) -> str:
 
 
 def rewrite_local_paths(obj: Any) -> Any:
-    """Convert 'assets/...' paths into '../assets/...' relative to output/preview.html."""
+    """Convert 'assets/...' paths into file:// URIs relative to the plugin data directory."""
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
             if k.endswith("_local") and isinstance(v, str) and v:
-                asset_file = BASE_DIR / v
+                p = Path(v)
+                asset_file = p if p.is_absolute() else (RUNTIME_PATHS.data_dir / p)
                 if not asset_file.exists():
                     raise FileNotFoundError(f"Missing referenced asset: {asset_file}")
-                out[k] = f"../{v.replace('\\', '/')}"
+                out[k] = asset_file.resolve().as_uri()
             else:
                 out[k] = rewrite_local_paths(v)
         return out

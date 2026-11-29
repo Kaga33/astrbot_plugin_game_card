@@ -13,7 +13,7 @@ from __future__ import annotations
 import argparse
 import sys
 
-from core import AliasResolver, CARDS_DIR, DATA_CHARS_DIR, ensure_character_card, sync_wiki
+from core import AliasResolver, ensure_character_card, get_runtime_paths, sync_wiki
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -83,16 +83,22 @@ def build_parser() -> argparse.ArgumentParser:
         default=3.0,
         help="同步角色间最大随机休眠秒数（默认 3.0）",
     )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_ww_card）",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    paths = get_runtime_paths(args.data_dir)
 
     if args.list:
-        chars = AliasResolver.list_available_chars(DATA_CHARS_DIR)
-        cards = AliasResolver.list_available_cards(CARDS_DIR)
+        chars = AliasResolver.list_available_chars(paths.chars_dir)
+        cards = AliasResolver.list_available_cards(paths.cards_dir)
         print(f"已同步角色数据 ({len(chars)}): {'、'.join(chars) if chars else '无'}")
         print(f"已生成卡片 PNG ({len(cards)}): {'、'.join(cards) if cards else '无'}")
         return 0
@@ -106,6 +112,7 @@ def main(argv: list[str] | None = None) -> int:
             render_only=args.render_only,
             min_delay=args.min_delay,
             max_delay=args.max_delay,
+            data_dir=paths.data_dir,
         )
         return 0
 
@@ -119,6 +126,7 @@ def main(argv: list[str] | None = None) -> int:
             force_render=args.refresh,
             force_sync=args.force,
             allow_online_sync=not args.offline,
+            data_dir=paths.data_dir,
         )
     except Exception as e:
         print(f"[ERROR] {e}", file=sys.stderr)

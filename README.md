@@ -9,8 +9,9 @@
 
 - **高清 2x 工业风长图**：固定 `900px` 逻辑宽度（`1800px` 导出），根据角色属性（热熔/衍射/湮灭/冷凝/导电/气动）自动切换主题强调色，包含关键共鸣链、武器推荐、技能加点、毕业面板、声骸配置、配队方案与养成材料。
 - **全角色外号/多形态映射**：内置 `data/aliases.json`，支持常见简称与漂泊者多属性区分（如 `光主`、`暗主`、`风主`、`雷主` 等）。
-- **增量同步与知识库导出**：支持从库街区 WIKI 自动发现全角色、增量跳过未更新词条，并同步清洗导出可供知识库使用的单角色 Markdown 文档（`kb_docs/{角色名}.md`）。
+- **增量同步与知识库导出**：支持从库街区 WIKI 自动发现全角色、增量跳过未更新词条，并同步清洗导出可供知识库使用的单角色 Markdown 文档（位于插件数据目录 `data/plugin_data/astrbot_plugin_ww_card/kb_docs/{角色名}.md`）。
 - **零侵入多生态接入**：`core/` 核心层零 `astrbot` 依赖，AstrBot、CLI 与 HTTP 服务共享同一套抓取、映射与渲染逻辑。
+- **规范数据目录隔离**：所有运行时生成数据（`chars/`、`cards/`、`kb_docs/`、`assets/`、`output/`）统一持久化至 `data/plugin_data/astrbot_plugin_ww_card`（AstrBot 插件模式通过 `StarTools.get_data_dir()` 获取；独立模式支持环境变量 `WW_CARD_DATA_DIR` 或 `--data-dir` 参数覆盖），插件源码目录仅保留只读代码、模板、武器图标与 `data/aliases.json`。
 
 ---
 

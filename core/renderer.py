@@ -16,13 +16,11 @@ from playwright.sync_api import sync_playwright
 
 from .aliases import AliasResolver, safe_filename
 from .paths import (
-    CARDS_DIR,
-    DATA_CHARS_DIR,
-    OUTPUT_DIR,
-    ROOT_DIR,
     TEMPLATE_PATH,
     TEMPLATES_DIR,
     WEAPON_TYPES_DIR,
+    RuntimePaths,
+    get_runtime_paths,
 )
 
 
@@ -53,21 +51,22 @@ def create_jinja_env(templates_dir: Path = TEMPLATES_DIR) -> Environment:
     return env
 
 
-def rewrite_paths_for_render(obj: Any, base_dir: Path = ROOT_DIR) -> Any:
+def rewrite_paths_for_render(obj: Any, base_dir: Path | None = None) -> Any:
     """将 JSON 中的本地相对资源路径转换为 file:// URI，供无头浏览器离线加载。"""
+    resolved_base = get_runtime_paths().data_dir if base_dir is None else Path(base_dir)
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
         for k, v in obj.items():
             if k.endswith("_local") and isinstance(v, str) and v:
                 p = Path(v)
                 if not p.is_absolute():
-                    p = base_dir / p
+                    p = resolved_base / p
                 out[k] = p.resolve().as_uri() if p.exists() else ""
             else:
-                out[k] = rewrite_paths_for_render(v, base_dir=base_dir)
+                out[k] = rewrite_paths_for_render(v, base_dir=resolved_base)
         return out
     if isinstance(obj, list):
-        return [rewrite_paths_for_render(x, base_dir=base_dir) for x in obj]
+        return [rewrite_paths_for_render(x, base_dir=resolved_base) for x in obj]
     return obj
 
 
@@ -91,10 +90,13 @@ def render_card_png(
     jinja_env: Environment,
     char_json: dict[str, Any],
     png_out: Path,
+    *,
+    runtime_paths: RuntimePaths | None = None,
 ) -> tuple[int, int]:
     """将单份角色结构化 JSON 渲染为 2x 高清 PNG 长图并返回像素尺寸。"""
+    paths = runtime_paths or get_runtime_paths()
     template = jinja_env.get_template("card.html")
-    render_ctx = rewrite_paths_for_render(char_json)
+    render_ctx = rewrite_paths_for_render(char_json, base_dir=paths.data_dir)
     char_info = render_ctx.get("character")
     if isinstance(char_info, dict):
         char_info["weapon_type_icon_uri"] = load_weapon_type_icon_uri(
@@ -102,8 +104,8 @@ def render_card_png(
         )
     rendered_html = template.render(**render_ctx)
 
-    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    tmp_html = OUTPUT_DIR / f"_render_tmp_{os.getpid()}_{threading.get_ident()}.html"
+    paths.output_dir.mkdir(parents=True, exist_ok=True)
+    tmp_html = paths.output_dir / f"_render_tmp_{os.getpid()}_{threading.get_ident()}.html"
     tmp_html.write_text(rendered_html, encoding="utf-8")
 
     try:
@@ -132,14 +134,16 @@ def render_single_json(
     png_out: Path | None = None,
     *,
     update_template_hash: bool = True,
+    data_dir: Path | str | None = None,
 ) -> tuple[Path, tuple[int, int]]:
     """独立渲染单个角色 JSON 为卡片 PNG（自动启停 Playwright）。"""
     jp = Path(json_path)
     if not jp.is_file():
         raise FileNotFoundError(f"角色数据文件不存在: {jp}")
 
+    paths = get_runtime_paths(data_dir)
     char_json = json.loads(jp.read_text(encoding="utf-8"))
-    target_png = Path(png_out) if png_out else (CARDS_DIR / f"{jp.stem}.png")
+    target_png = Path(png_out) if png_out else (paths.cards_dir / f"{jp.stem}.png")
     jinja_env = create_jinja_env()
     template_hash = get_template_hash()
 
@@ -150,7 +154,13 @@ def render_single_json(
                 viewport={"width": 900, "height": 1200},
                 device_scale_factor=2,
             )
-            size = render_card_png(render_page, jinja_env, char_json, target_png)
+            size = render_card_png(
+                render_page,
+                jinja_env,
+                char_json,
+                target_png,
+                runtime_paths=paths,
+            )
         finally:
             browser.close()
 
@@ -164,14 +174,17 @@ def render_single_json(
 def render_local_cards(
     char_names: list[str] | None = None,
     limit: int = 0,
+    *,
+    data_dir: Path | str | None = None,
 ) -> dict[str, int]:
     """跳过网络爬取，离线重渲染本地已同步的角色卡片 PNG。"""
-    CARDS_DIR.mkdir(parents=True, exist_ok=True)
+    paths = get_runtime_paths(data_dir)
+    paths.cards_dir.mkdir(parents=True, exist_ok=True)
     template_hash = get_template_hash()
     jinja_env = create_jinja_env()
     resolver = AliasResolver()
 
-    json_files = sorted(DATA_CHARS_DIR.glob("*.json"))
+    json_files = sorted(paths.chars_dir.glob("*.json"))
     if char_names:
         wanted = {safe_filename(resolver.resolve_name(c)) for c in char_names if c and c.strip()}
         wanted |= {safe_filename(c) for c in char_names if c and c.strip()}
@@ -193,8 +206,14 @@ def render_local_cards(
             for idx, jp in enumerate(json_files, start=1):
                 try:
                     char_json = json.loads(jp.read_text(encoding="utf-8"))
-                    png_path = CARDS_DIR / f"{jp.stem}.png"
-                    pw, ph = render_card_png(render_page, jinja_env, char_json, png_path)
+                    png_path = paths.cards_dir / f"{jp.stem}.png"
+                    pw, ph = render_card_png(
+                        render_page,
+                        jinja_env,
+                        char_json,
+                        png_path,
+                        runtime_paths=paths,
+                    )
                     char_json.setdefault("meta", {})["template_hash"] = template_hash
                     jp.write_text(
                         json.dumps(char_json, ensure_ascii=False, indent=2),

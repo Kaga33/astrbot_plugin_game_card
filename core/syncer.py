@@ -19,14 +19,9 @@ from playwright.sync_api import sync_playwright
 
 from .aliases import AliasResolver, safe_filename
 from .paths import (
-    CARDS_DIR,
-    CHAR_ASSETS_DIR,
-    DATA_CHARS_DIR,
-    KB_DOCS_DIR,
-    OUTPUT_DIR,
-    ROOT_DIR,
-    SHARED_ASSETS_DIR,
+    RuntimePaths,
     ensure_runtime_dirs,
+    get_runtime_paths,
 )
 from .renderer import (
     create_jinja_env,
@@ -176,7 +171,13 @@ def infer_rarity(name: str, default: int = 3) -> int:
     return default
 
 
-def download_image(context, url: str, target_path: Path) -> tuple[str, tuple[int, int] | None]:
+def download_image(
+    context,
+    url: str,
+    target_path: Path,
+    *,
+    data_dir: Path | None = None,
+) -> tuple[str, tuple[int, int] | None]:
     if not url:
         return "", None
     target_path.parent.mkdir(parents=True, exist_ok=True)
@@ -211,7 +212,8 @@ def download_image(context, url: str, target_path: Path) -> tuple[str, tuple[int
         target_path.unlink(missing_ok=True)
         return "", None
 
-    rel = target_path.relative_to(ROOT_DIR).as_posix()
+    base_dir = Path(data_dir).resolve() if data_dir is not None else get_runtime_paths().data_dir
+    rel = target_path.resolve().relative_to(base_dir).as_posix()
     return rel, size
 
 
@@ -221,17 +223,42 @@ def url_ext(url: str) -> str:
     return ext if ext in (".png", ".jpg", ".jpeg", ".webp", ".gif") else ".png"
 
 
-def download_shared(context, url: str, prefix: str = "img") -> tuple[str, tuple[int, int] | None]:
+def download_shared(
+    context,
+    url: str,
+    prefix: str = "img",
+    *,
+    runtime_paths: RuntimePaths | None = None,
+) -> tuple[str, tuple[int, int] | None]:
     if not url:
         return "", None
+    paths = runtime_paths or get_runtime_paths()
     h = hashlib.md5(url.split("?")[0].encode("utf-8")).hexdigest()[:12]
-    return download_image(context, url, SHARED_ASSETS_DIR / f"{prefix}_{h}{url_ext(url)}")
+    return download_image(
+        context,
+        url,
+        paths.shared_assets_dir / f"{prefix}_{h}{url_ext(url)}",
+        data_dir=paths.data_dir,
+    )
 
 
-def download_char_asset(context, entry_id: str, url: str, stem: str) -> tuple[str, tuple[int, int] | None]:
+def download_char_asset(
+    context,
+    entry_id: str,
+    url: str,
+    stem: str,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+) -> tuple[str, tuple[int, int] | None]:
     if not url:
         return "", None
-    return download_image(context, url, CHAR_ASSETS_DIR / str(entry_id) / f"{stem}{url_ext(url)}")
+    paths = runtime_paths or get_runtime_paths()
+    return download_image(
+        context,
+        url,
+        paths.char_assets_dir / str(entry_id) / f"{stem}{url_ext(url)}",
+        data_dir=paths.data_dir,
+    )
 
 
 def fetch_api_on_goto(
@@ -330,7 +357,12 @@ def parse_materials_from_html(html: str) -> list[dict[str, Any]]:
     return items
 
 
-def aggregate_materials(context, raw_items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def aggregate_materials(
+    context,
+    raw_items: list[dict[str, Any]],
+    *,
+    runtime_paths: RuntimePaths | None = None,
+) -> list[dict[str, Any]]:
     merged: OrderedDict[str, dict[str, Any]] = OrderedDict()
     for it in raw_items:
         name = it["name"]
@@ -340,7 +372,12 @@ def aggregate_materials(context, raw_items: list[dict[str, Any]]) -> list[dict[s
 
     result = []
     for name, info in merged.items():
-        local_path, _ = download_shared(context, info["icon_url"], "mat")
+        local_path, _ = download_shared(
+            context,
+            info["icon_url"],
+            "mat",
+            runtime_paths=runtime_paths,
+        )
         result.append(
             {
                 "name": name,
@@ -464,7 +501,10 @@ def parse_character_bundle(
     guide_cat_map: dict[str, int],
     entry_cache: dict[str, dict[str, Any]],
     template_hash: str,
+    *,
+    runtime_paths: RuntimePaths | None = None,
 ) -> tuple[dict[str, Any], str]:
+    paths = runtime_paths or get_runtime_paths()
     char_name = rec["name"]
     entry_id = str(rec["entryId"])
     rec_content = rec.get("content") or {}
@@ -520,10 +560,10 @@ def parse_character_bundle(
     avatar_url = rec_content.get("contentUrl") or (fig_by_name.get("基本信息") or {}).get("url") or stand_url
     camp_url = detail_role.get("campIcon") or topic_role.get("campIcon") or ""
 
-    portrait_local, portrait_size = download_char_asset(context, entry_id, banner_url, "portrait_banner")
-    portrait_stand_local, _ = download_char_asset(context, entry_id, stand_url, "portrait_stand")
-    avatar_local, _ = download_char_asset(context, entry_id, avatar_url, "avatar")
-    camp_icon_local, _ = download_char_asset(context, entry_id, camp_url, "camp_icon")
+    portrait_local, portrait_size = download_char_asset(context, entry_id, banner_url, "portrait_banner", runtime_paths=paths)
+    portrait_stand_local, _ = download_char_asset(context, entry_id, stand_url, "portrait_stand", runtime_paths=paths)
+    avatar_local, _ = download_char_asset(context, entry_id, avatar_url, "avatar", runtime_paths=paths)
+    camp_icon_local, _ = download_char_asset(context, entry_id, camp_url, "camp_icon", runtime_paths=paths)
 
     # 2. Resonance Chains
     chain_comp = find_component(detail_entry, title="共鸣链") or {}
@@ -538,7 +578,7 @@ def parse_character_bundle(
             continue
         node_num = len(chain_rows) + 1
         img_m = re.search(r'<img[^>]*src=["\']([^"\']+)["\']', tds[0])
-        icon_local, _ = download_char_asset(context, entry_id, img_m.group(1), f"chain_{node_num}") if img_m else ("", None)
+        icon_local, _ = download_char_asset(context, entry_id, img_m.group(1), f"chain_{node_num}", runtime_paths=paths) if img_m else ("", None)
         chain_rows.append(
             {
                 "node": f"{node_num}链",
@@ -615,7 +655,7 @@ def parse_character_bundle(
                 if im:
                     w_icon_url = im.group(1)
 
-            icon_local, _ = download_shared(context, w_icon_url, "wpn")
+            icon_local, _ = download_shared(context, w_icon_url, "wpn", runtime_paths=paths)
             idx = len(weapons_list)
             tier = f"首推武器 · {w_rarity}★" if idx == 0 else f"{'五星' if w_rarity == 5 else '四星' if w_rarity == 4 else '三星'}替代 · {w_rarity}★"
             weapons_list.append(
@@ -663,7 +703,7 @@ def parse_character_bundle(
                                     w_atk = m_atk.group(1)
                             elif ("：" in ln or ":" in ln) and "详细数值" not in ln:
                                 w_substat = ln.replace("：", " ").replace(":", " ").strip()
-            icon_local, _ = download_shared(context, w_icon_url, "wpn")
+            icon_local, _ = download_shared(context, w_icon_url, "wpn", runtime_paths=paths)
             weapons_list.append(
                 {
                     "name": w_name,
@@ -705,7 +745,7 @@ def parse_character_bundle(
     for idx, (_, s_name, default_lvl, icon_key) in enumerate(ranked_skills, start=1):
         lvl = "全解锁" if s_name == "固有技能" else ("Lv.10" if idx <= 2 else ("Lv.8~10" if idx <= 4 else ("Lv.6~8" if idx == 5 else "Lv.1~6")))
         url = skill_icon_map.get(icon_key, "")
-        icon_local, _ = download_char_asset(context, entry_id, url, f"skill_{idx}") if url else ("", None)
+        icon_local, _ = download_char_asset(context, entry_id, url, f"skill_{idx}", runtime_paths=paths) if url else ("", None)
         skill_priority.append({"name": s_name, "rank": idx, "level_target": lvl, "icon_local": icon_local})
 
     mech_comp = find_component(topic_entry, title="角色机制") or {}
@@ -761,7 +801,7 @@ def parse_character_bundle(
         if len(five_pc) > 95:
             five_pc = five_pc[:93] + "…"
         imgs = re.findall(r'<img[^>]*src=["\']([^"\']+)["\']', t_html)
-        icon_local, _ = download_shared(context, imgs[0], "eset") if imgs else ("", None)
+        icon_local, _ = download_shared(context, imgs[0], "eset", runtime_paths=paths) if imgs else ("", None)
         echo_sets.append(
             {
                 "name": set_name,
@@ -803,7 +843,7 @@ def parse_character_bundle(
             im = re.search(r'<img[^>]*src=["\']([^"\']+)["\']', show_cp["tabs"][0].get("content") or "")
             if im:
                 e_img_url = im.group(1)
-        e_icon_local, _ = download_shared(context, e_img_url, "echo")
+        e_icon_local, _ = download_shared(context, e_img_url, "echo", runtime_paths=paths)
         main_echo = {
             "name": e_name,
             "cost": int(e_cost_m.group(1)) if e_cost_m else "",
@@ -886,7 +926,7 @@ def parse_character_bundle(
             m_star = mc.get("star") or "5"
             m_elem = SKILL_ATTR_MAP.get(str(mc.get("skillAttr") or ""), "")
             m_av_url = mc.get("contentUrl") or ""
-            m_av_local, _ = download_shared(context, m_av_url, "mate")
+            m_av_local, _ = download_shared(context, m_av_url, "mate", runtime_paths=paths)
             role_label = info_map.get("定位", "当前角色") if mn == char_name else (f"{m_star}★ · {m_elem}" if m_elem else "推荐队友")
             members.append({"name": mn, "role": role_label, "avatar_local": m_av_local})
 
@@ -912,13 +952,13 @@ def parse_character_bundle(
     raw_asc = []
     for tab in asc_cp.get("tabs") or []:
         raw_asc.extend(parse_materials_from_html(tab.get("content") or ""))
-    ascension_90 = aggregate_materials(context, raw_asc)
+    ascension_90 = aggregate_materials(context, raw_asc, runtime_paths=paths)
 
     skill_mat_cp = find_component(detail_entry, title="技能突破材料") or {}
     raw_skill_mats = []
     for tab in skill_mat_cp.get("tabs") or []:
         raw_skill_mats.extend(parse_materials_from_html(tab.get("content") or ""))
-    skill_upgrade = aggregate_materials(context, raw_skill_mats)
+    skill_upgrade = aggregate_materials(context, raw_skill_mats, runtime_paths=paths)
 
     char_json = {
         "meta": {
@@ -1050,13 +1090,14 @@ def sync_wiki(
     render_only: bool = False,
     min_delay: float = 1.5,
     max_delay: float = 3.0,
+    data_dir: Path | str | None = None,
 ) -> dict[str, Any]:
     """执行全量/增量同步，或离线重渲染卡片；返回汇总统计字典。"""
-    ensure_runtime_dirs()
+    paths = ensure_runtime_dirs(data_dir)
     template_hash = get_template_hash()
 
     if render_only:
-        stats = render_local_cards(char_names=chars, limit=limit)
+        stats = render_local_cards(char_names=chars, limit=limit, data_dir=paths.data_dir)
         print(
             f"\n[DONE] total={stats['total']}, updated={stats['updated']}, "
             f"skipped={stats['skipped']}, failed={stats['failed']}"
@@ -1130,7 +1171,7 @@ def sync_wiki(
                 targets = [
                     r
                     for r in targets
-                    if is_char_missing_data(DATA_CHARS_DIR / f"{safe_filename(r.get('name', ''))}.json", template_hash)
+                    if is_char_missing_data(paths.chars_dir / f"{safe_filename(r.get('name', ''))}.json", template_hash)
                 ]
                 print(f"[INIT] --fix-missing matched {len(targets)} characters with missing data.")
             if limit > 0:
@@ -1142,9 +1183,9 @@ def sync_wiki(
             for idx, rec in enumerate(targets):
                 name = rec.get("name", "")
                 sname = safe_filename(name)
-                json_path = DATA_CHARS_DIR / f"{sname}.json"
-                png_path = CARDS_DIR / f"{sname}.png"
-                md_path = KB_DOCS_DIR / f"{sname}.md"
+                json_path = paths.chars_dir / f"{sname}.json"
+                png_path = paths.cards_dir / f"{sname}.png"
+                md_path = paths.kb_docs_dir / f"{sname}.md"
                 rec_upd = (rec.get("content") or {}).get("updateAt")
 
                 if not force and not fix_missing and json_path.exists() and png_path.exists() and md_path.exists():
@@ -1175,10 +1216,17 @@ def sync_wiki(
                         guide_cat_map,
                         entry_cache,
                         template_hash,
+                        runtime_paths=paths,
                     )
                     json_path.write_text(json.dumps(char_json, ensure_ascii=False, indent=2), encoding="utf-8")
                     md_path.write_text(kb_md, encoding="utf-8")
-                    pw, ph = render_card_png(render_page, jinja_env, char_json, png_path)
+                    pw, ph = render_card_png(
+                        render_page,
+                        jinja_env,
+                        char_json,
+                        png_path,
+                        runtime_paths=paths,
+                    )
                     print(f"  -> OK: {json_path.name} | {md_path.name} | {png_path.name} ({pw}x{ph})")
                     stats["updated"] += 1
                 except Exception as e:
@@ -1190,7 +1238,7 @@ def sync_wiki(
                     print(f"  [SLEEP] {delay:.2f}s")
                     time.sleep(delay)
         finally:
-            tmp_html = OUTPUT_DIR / "_render_tmp.html"
+            tmp_html = paths.output_dir / "_render_tmp.html"
             if tmp_html.exists():
                 tmp_html.unlink()
             browser.close()
@@ -1210,18 +1258,20 @@ def ensure_character_card(
     force_render: bool = False,
     force_sync: bool = False,
     allow_online_sync: bool = True,
+    data_dir: Path | str | None = None,
 ) -> tuple[str, Path]:
     """根据角色名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取生成。"""
+    paths = get_runtime_paths(data_dir)
     resolver = AliasResolver()
-    canonical, card_path = resolver.resolve_card_path(raw_name)
+    canonical, card_path = resolver.resolve_card_path(raw_name, cards_dir=paths.cards_dir)
     if not canonical:
         raise ValueError("角色名不能为空")
 
     if force_sync:
         if not allow_online_sync:
             raise PermissionError("当前未允许在线抓取同步")
-        sync_wiki(chars=[canonical], force=True)
-        resolved_name, new_card = resolver.resolve_card_path(canonical)
+        sync_wiki(chars=[canonical], force=True, data_dir=paths.data_dir)
+        resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=paths.cards_dir)
         if new_card:
             return resolved_name, new_card
         raise FileNotFoundError(f"在线同步完成，但未找到角色「{canonical}」的数据，请检查名称是否正确。")
@@ -1229,15 +1279,15 @@ def ensure_character_card(
     if not force_render and card_path is not None:
         return canonical, card_path
 
-    json_name, json_path = resolver.resolve_json_path(canonical)
+    json_name, json_path = resolver.resolve_json_path(canonical, data_chars_dir=paths.chars_dir)
     if json_path is not None:
-        target_png = CARDS_DIR / f"{json_path.stem}.png"
-        render_single_json(json_path, target_png)
+        target_png = paths.cards_dir / f"{json_path.stem}.png"
+        render_single_json(json_path, target_png, data_dir=paths.data_dir)
         return json_name, target_png
 
     if allow_online_sync:
-        sync_wiki(chars=[canonical])
-        resolved_name, new_card = resolver.resolve_card_path(canonical)
+        sync_wiki(chars=[canonical], data_dir=paths.data_dir)
+        resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=paths.cards_dir)
         if new_card:
             return resolved_name, new_card
 
@@ -1256,6 +1306,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--char", nargs="*", help="仅同步指定角色名")
     parser.add_argument("--min-delay", type=float, default=1.5, help="角色间最小随机休眠秒数")
     parser.add_argument("--max-delay", type=float, default=3.0, help="角色间最大随机休眠秒数")
+    parser.add_argument("--data-dir", default=None, help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_ww_card）")
     return parser
 
 
@@ -1269,6 +1320,7 @@ def main(argv: list[str] | None = None) -> None:
         render_only=args.render_only,
         min_delay=args.min_delay,
         max_delay=args.max_delay,
+        data_dir=args.data_dir,
     )
 
 

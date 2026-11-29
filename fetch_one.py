@@ -10,9 +10,11 @@ from typing import Any
 from PIL import Image
 from playwright.sync_api import sync_playwright
 
-BASE_DIR = Path(__file__).resolve().parent
-DATA_DIR = BASE_DIR / "data"
-ASSETS_DIR = BASE_DIR / "assets"
+from core.paths import get_runtime_paths
+
+RUNTIME_PATHS = get_runtime_paths()
+DATA_DIR = RUNTIME_PATHS.data_dir
+ASSETS_DIR = RUNTIME_PATHS.assets_dir
 
 DETAIL_URL = (
     "https://wiki.kurobbs.com/mc/item/1559521973715369984"

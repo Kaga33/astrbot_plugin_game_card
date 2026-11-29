@@ -18,7 +18,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlparse
 
-from core import AliasResolver, CARDS_DIR, DATA_CHARS_DIR, ensure_character_card
+from core import AliasResolver, RuntimePaths, ensure_character_card, get_runtime_paths
 
 _RENDER_LOCK = threading.Lock()
 
@@ -27,6 +27,7 @@ class CardHttpHandler(BaseHTTPRequestHandler):
     """处理 /card、/characters、/health 请求的轻量 HTTP 处理器。"""
 
     allow_online_sync: bool = False
+    runtime_paths: RuntimePaths | None = None
 
     def log_message(self, format: str, *args) -> None:
         print(f"[HTTP] {self.address_string()} - {format % args}")
@@ -55,14 +56,15 @@ class CardHttpHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
         qs = parse_qs(parsed.query)
+        paths = self.runtime_paths or get_runtime_paths()
 
         if path == "/health":
             self._send_json(
                 HTTPStatus.OK,
                 {
                     "status": "ok",
-                    "cards_count": len(AliasResolver.list_available_cards(CARDS_DIR)),
-                    "chars_count": len(AliasResolver.list_available_chars(DATA_CHARS_DIR)),
+                    "cards_count": len(AliasResolver.list_available_cards(paths.cards_dir)),
+                    "chars_count": len(AliasResolver.list_available_chars(paths.chars_dir)),
                     "online_sync_enabled": self.allow_online_sync,
                 },
             )
@@ -73,8 +75,8 @@ class CardHttpHandler(BaseHTTPRequestHandler):
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "characters": resolver.list_available_chars(DATA_CHARS_DIR),
-                    "cards": resolver.list_available_cards(CARDS_DIR),
+                    "characters": resolver.list_available_chars(paths.chars_dir),
+                    "cards": resolver.list_available_cards(paths.cards_dir),
                     "aliases_count": len(resolver.exact),
                 },
             )
@@ -96,6 +98,7 @@ class CardHttpHandler(BaseHTTPRequestHandler):
                         force_render=force_render,
                         force_sync=force_sync,
                         allow_online_sync=self.allow_online_sync,
+                        data_dir=paths.data_dir,
                     )
                 png_bytes = card_path.read_bytes()
             except FileNotFoundError as e:
@@ -132,12 +135,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="本地缺失角色数据时是否允许在请求时自动联网抓取并渲染",
     )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_ww_card）",
+    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
     CardHttpHandler.allow_online_sync = bool(args.allow_online_sync)
+    CardHttpHandler.runtime_paths = get_runtime_paths(args.data_dir)
     server = ThreadingHTTPServer((args.host, args.port), CardHttpHandler)
     print(f"[API] 鸣潮一图流 HTTP 服务已启动: http://{args.host}:{args.port}")
     print(f"[API] 示例请求: http://{args.host}:{args.port}/card?name=今汐")

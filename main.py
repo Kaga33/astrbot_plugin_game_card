@@ -11,18 +11,18 @@ import sys
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.star import Context, Star
+from astrbot.api.star import Context, Star, StarTools
 
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 
 try:
     from .core.aliases import AliasResolver
-    from .core.paths import ALIASES_PATH, CARDS_DIR
+    from .core.paths import ALIASES_PATH, ENV_DATA_DIR, PLUGIN_NAME, RuntimePaths
 except ImportError:
     if PLUGIN_DIR not in sys.path:
         sys.path.insert(0, PLUGIN_DIR)
     from core.aliases import AliasResolver
-    from core.paths import ALIASES_PATH, CARDS_DIR
+    from core.paths import ALIASES_PATH, ENV_DATA_DIR, PLUGIN_NAME, RuntimePaths
 
 QUERY_PATTERN = re.compile(
     r"鸣潮\s*的?\s*([^，。！？,!?\n]{1,16}?)\s*的?\s*一图流",
@@ -103,10 +103,16 @@ class WwCardPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.config = config or {}
+        self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        self.paths = RuntimePaths.from_data_dir(self.data_dir)
+        self.paths.ensure_dirs()
         self.resolver = AliasResolver(ALIASES_PATH)
         self._sync_task: asyncio.Task | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
-        logger.info(f"[ww_card] 已加载 {len(self.resolver.exact)} 条角色别名映射")
+        logger.info(
+            f"[ww_card] 已加载 {len(self.resolver.exact)} 条角色别名映射，"
+            f"持久化数据目录: {self.paths.data_dir}"
+        )
 
     def _load_aliases(self) -> None:
         if not os.path.isfile(ALIASES_PATH):
@@ -120,7 +126,7 @@ class WwCardPlugin(Star):
 
     def _resolve_card_path(self, raw_name: str) -> tuple[str, str | None]:
         """将输入角色名/外号归一化并定位本地卡片 PNG 绝对路径。"""
-        canonical, path = self.resolver.resolve_card_path(raw_name, CARDS_DIR)
+        canonical, path = self.resolver.resolve_card_path(raw_name, self.paths.cards_dir)
         return canonical, str(path) if path else None
 
     @filter.regex(QUERY_PATTERN)
@@ -176,7 +182,8 @@ class WwCardPlugin(Star):
         force: bool = False,
         extra_args: list[str] | None = None,
     ) -> None:
-        cards_dir = str(CARDS_DIR)
+        self.paths.ensure_dirs()
+        cards_dir = str(self.paths.cards_dir)
         before_cards: set[str] = set()
         if os.path.isdir(cards_dir):
             before_cards = {
@@ -195,6 +202,7 @@ class WwCardPlugin(Star):
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
+        env[ENV_DATA_DIR] = str(self.paths.data_dir)
 
         try:
             proc = await asyncio.create_subprocess_exec(
