@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import re
 import unittest
 from pathlib import Path
@@ -17,8 +18,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         meta_text = meta_path.read_text(encoding="utf-8")
         self.assertIn("name: astrbot_plugin_game_card", meta_text)
         self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", meta_text)
-        self.assertIn("version: v2.1.0", meta_text)
-        self.assertEqual(get_project_version(), "v2.1.0")
+        self.assertIn("version: v2.1.1", meta_text)
+        self.assertEqual(get_project_version(), "v2.1.1")
 
         req_path = ROOT_DIR / "requirements.txt"
         req_text = req_path.read_text(encoding="utf-8").lower()
@@ -63,6 +64,25 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             self.assertIn(img_rel, readme_text)
             img_path = ROOT_DIR / img_rel
             self.assertTrue(img_path.is_file() and img_path.stat().st_size > 0, f"预览图缺失: {img_rel}")
+
+    def test_no_stdlib_logging_imports(self) -> None:
+        for py_file in ROOT_DIR.rglob("*.py"):
+            if any(part in {".git", "__pycache__", ".pytest_cache"} for part in py_file.parts):
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name == "logging" or alias.name.startswith("logging."),
+                            f"{py_file} 不应导入内置 logging: {alias.name}",
+                        )
+                elif isinstance(node, ast.ImportFrom):
+                    mod = node.module or ""
+                    self.assertFalse(
+                        mod == "logging" or mod.startswith("logging."),
+                        f"{py_file} 不应从内置 logging 导入: {mod}",
+                    )
 
 
 if __name__ == "__main__":

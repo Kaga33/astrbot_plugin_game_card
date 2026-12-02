@@ -132,11 +132,20 @@ class TestRenameMigrationAndCompat(unittest.TestCase):
                 '{"version": "new"}', encoding="utf-8"
             )
 
-            with self.assertLogs("astrbot_plugin_game_card.paths", level="INFO") as cm:
-                migrated = migrate_legacy_plugin_data_dir(new_dir)
+            class _CaptureLogger:
+                def __init__(self) -> None:
+                    self.messages: list[str] = []
+
+                def info(self, msg: str) -> None:
+                    self.messages.append(str(msg))
+
+            fake_logger = _CaptureLogger()
+            migrated = migrate_legacy_plugin_data_dir(new_dir, logger=fake_logger)
 
             self.assertTrue(migrated)
-            self.assertTrue(any("无损迁移" in msg and "跳过新目录已有冲突文件 2 个" in msg for msg in cm.output))
+            self.assertTrue(
+                any("无损迁移" in msg and "跳过新目录已有冲突文件 2 个" in msg for msg in fake_logger.messages)
+            )
 
             # 新目录已有文件绝不被覆盖
             self.assertEqual((new_dir / "subscriptions.json").read_text(encoding="utf-8"), '{"source": "new"}')

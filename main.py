@@ -29,7 +29,6 @@ try:
         ENV_DATA_DIR,
         ENV_PYTHON,
         LEGACY_ENV_PYTHON,
-        LEGACY_PLUGIN_NAME,
         PLUGIN_NAME,
         AliasResolver,
         MultiGameAliasResolver,
@@ -55,7 +54,6 @@ except ImportError:
         ENV_DATA_DIR,
         ENV_PYTHON,
         LEGACY_ENV_PYTHON,
-        LEGACY_PLUGIN_NAME,
         PLUGIN_NAME,
         AliasResolver,
         MultiGameAliasResolver,
@@ -252,10 +250,7 @@ class GameCardPlugin(Star):
         super().__init__(context)
         self.config: dict[str, Any] = dict(config) if config else {}
         self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
-        if migrate_legacy_plugin_data_dir(self.data_dir):
-            logger.info(
-                f"[game_card] 已自动从旧数据目录 {LEGACY_PLUGIN_NAME} 无损迁移至 {self.data_dir}"
-            )
+        migrate_legacy_plugin_data_dir(self.data_dir, logger=logger)
         self.paths = RuntimePaths.from_data_dir(self.data_dir)
         self.paths.ensure_dirs()
 

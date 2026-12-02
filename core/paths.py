@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import logging
 import os
 import shutil
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 PLUGIN_NAME = "astrbot_plugin_game_card"
 LEGACY_PLUGIN_NAME = "astrbot_plugin_ww_card"
@@ -18,8 +18,6 @@ LEGACY_ENV_DATA_DIR = "WW_CARD_DATA_DIR"
 ENV_PYTHON = "GAME_CARD_PYTHON"
 LEGACY_ENV_PYTHON = "WW_CARD_PYTHON"
 DEFAULT_GAME_ID = "wuthering_waves"
-
-_LOGGER = logging.getLogger("astrbot_plugin_game_card.paths")
 
 # 插件源码根目录（仅存放只读代码、模板、内置别名表、图标与默认覆盖补丁）
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -117,6 +115,7 @@ def migrate_legacy_plugin_data_dir(
     data_dir: Path | str,
     *,
     legacy_data_dir: Path | str | None = None,
+    logger: Any | None = None,
 ) -> bool:
     """将旧插件数据目录 data/plugin_data/astrbot_plugin_ww_card 无损迁移至新目录（幂等且不覆盖新文件）。"""
     base = Path(data_dir).expanduser().resolve()
@@ -158,14 +157,16 @@ def migrate_legacy_plugin_data_dir(
         ),
         encoding="utf-8",
     )
-    _LOGGER.info(
-        "[%s] 已将旧插件数据目录 %s 无损迁移至 %s（迁移 %d 个文件，跳过新目录已有冲突文件 %d 个）",
-        PLUGIN_NAME,
-        legacy,
-        base,
-        moved,
-        skipped,
-    )
+    if logger is not None:
+        msg = (
+            f"[{PLUGIN_NAME}] 已将旧插件数据目录 {legacy} 无损迁移至 {base}"
+            f"（迁移 {moved} 个文件，跳过新目录已有冲突文件 {skipped} 个）"
+        )
+        info_fn = getattr(logger, "info", None)
+        if callable(info_fn):
+            info_fn(msg)
+        elif callable(logger):
+            logger(msg)
     return True
 
 
