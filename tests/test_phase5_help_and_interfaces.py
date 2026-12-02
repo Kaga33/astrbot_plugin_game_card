@@ -1,0 +1,290 @@
+"""Phase 5 Help 帮助卡片、多游戏查图、/一图流别名与 CLI/API 扩展离线单元测试。"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from http import HTTPStatus
+from pathlib import Path
+from unittest import mock
+
+from api_server import dispatch_api_request
+from cli import main as cli_main
+from core import (
+    RuntimePaths,
+    build_help_context,
+    build_help_html,
+    build_help_text,
+    compute_help_cache_key,
+    export_help_html,
+    get_project_version,
+    load_game_icon_data_uri,
+    load_logo_data_uri,
+)
+from core.paths import ROOT_DIR
+from tests.test_phase4_scheduler import (
+    _FakeEvent,
+    _collect_async_gen,
+    _install_astrbot_stubs,
+    _restore_modules,
+)
+
+
+class _FakeContext:
+    def __init__(self) -> None:
+        self.sent = []
+
+    async def send_message(self, umo, chain):
+        self.sent.append((umo, chain))
+
+
+class TestPhase5HelpAndInterfaces(unittest.TestCase):
+    def test_help_assets_html_cache_hash_and_text_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = RuntimePaths.from_data_dir(tmp)
+            paths.ensure_dirs()
+            paths.for_game("zzz").ensure_dirs()
+            paths.for_game("endfield").ensure_dirs()
+
+            # 写入样例本地卡片以验证统计
+            (paths.for_game("zzz").cards_dir / "星见雅.png").write_bytes(b"PNG")
+            (paths.for_game("endfield").cards_dir / "佩丽卡.png").write_bytes(b"PNG")
+
+            ver = get_project_version()
+            self.assertTrue(ver.startswith("v"))
+
+            logo_uri = load_logo_data_uri()
+            self.assertTrue(logo_uri.startswith("data:image/png;base64,"))
+
+            # 缺图自动生成首字 SVG 徽章；存在自定义 PNG 时优先内联 PNG
+            svg_icon = load_game_icon_data_uri(
+                "custom_game",
+                "测试游戏",
+                theme_rgb="56, 189, 248",
+                game_icons_dir=Path(tmp) / "icons_missing",
+            )
+            self.assertTrue(svg_icon.startswith("data:image/svg+xml;base64,"))
+
+            icons_dir = Path(tmp) / "icons_custom"
+            icons_dir.mkdir()
+            (icons_dir / "zzz.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            png_icon = load_game_icon_data_uri("zzz", "绝区零", icon_filename="zzz.png", game_icons_dir=icons_dir)
+            self.assertTrue(png_icon.startswith("data:image/png;base64,"))
+
+            ctx1 = build_help_context(runtime_paths=paths, session_subscriptions=["zzz"])
+            ctx2 = build_help_context(runtime_paths=paths, session_subscriptions=["zzz", "endfield"])
+            self.assertNotEqual(compute_help_cache_key(ctx1), compute_help_cache_key(ctx2))
+
+            html_str, cache_key = build_help_html(
+                runtime_paths=paths,
+                session_subscriptions=["zzz"],
+            )
+            self.assertEqual(len(cache_key), 16)
+            self.assertIn(ver, html_str)
+            self.assertIn("鸣潮", html_str)
+            self.assertIn("绝区零", html_str)
+            self.assertIn("明日方舟：终末地", html_str)
+            self.assertIn("已订阅推送", html_str)
+            self.assertIn("data:image/png;base64,", html_str)
+            self.assertIn("/CARD &amp; /一图流", html_str)
+
+            txt = build_help_text(runtime_paths=paths, session_subscriptions=["zzz"])
+            self.assertIn("绝区零 (zzz) [已订阅推送]", txt)
+            self.assertIn("卡片 1 张", txt)
+            self.assertIn("/card help [text]", txt)
+
+            out_html = export_help_html(Path(tmp) / "out" / "help.html", runtime_paths=paths)
+            self.assertTrue(out_html.is_file())
+            self.assertIn("多游戏角色高清一图流", out_html.read_text(encoding="utf-8"))
+
+    def test_cli_export_help_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            html_out = Path(tmp) / "help_preview.html"
+            rc = cli_main(["--data-dir", tmp, "--export-help-html", str(html_out)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(html_out.is_file())
+            self.assertIn("SUPPORTED GAMES", html_out.read_text(encoding="utf-8"))
+
+    def test_api_server_multi_game_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = RuntimePaths.from_data_dir(tmp)
+            paths.ensure_dirs()
+            paths.for_game("zzz").ensure_dirs()
+            paths.for_game("endfield").ensure_dirs()
+
+            (paths.for_game("wuthering_waves").chars_dir / "长离.json").write_text("{}", encoding="utf-8")
+            (paths.for_game("wuthering_waves").cards_dir / "长离.png").write_bytes(b"WW-PNG")
+            (paths.for_game("zzz").chars_dir / "星见雅.json").write_text("{}", encoding="utf-8")
+            (paths.for_game("zzz").cards_dir / "星见雅.png").write_bytes(b"ZZZ-PNG")
+            (paths.for_game("endfield").chars_dir / "佩丽卡.json").write_text("{}", encoding="utf-8")
+            (paths.for_game("endfield").cards_dir / "佩丽卡.png").write_bytes(b"EF-PNG")
+
+            # GET /games
+            st, _, body, _ = dispatch_api_request("/games", runtime_paths=paths)
+            self.assertEqual(st, HTTPStatus.OK)
+            games_data = json.loads(body.decode("utf-8"))["games"]
+            self.assertEqual([g["game_id"] for g in games_data], ["wuthering_waves", "zzz", "endfield"])
+            self.assertEqual(games_data[1]["cards_count"], 1)
+
+            # GET /health
+            st, _, body, _ = dispatch_api_request("/health", runtime_paths=paths)
+            self.assertEqual(st, HTTPStatus.OK)
+            health = json.loads(body.decode("utf-8"))
+            self.assertEqual(health["cards_count"], 1)
+            self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
+
+            # GET /characters?game=zzz
+            st, _, body, _ = dispatch_api_request("/characters?game=zzz", runtime_paths=paths)
+            self.assertEqual(st, HTTPStatus.OK)
+            chars_payload = json.loads(body.decode("utf-8"))
+            self.assertEqual(chars_payload["game_id"], "zzz")
+            self.assertEqual(chars_payload["cards"], ["星见雅"])
+
+            # GET /card?game=zzz&name=雅 (支持外号与 game 参数)
+            st, ctype, body, hdrs = dispatch_api_request("/card?game=zzz&name=雅", runtime_paths=paths)
+            self.assertEqual(st, HTTPStatus.OK)
+            self.assertEqual(ctype, "image/png")
+            self.assertEqual(body, b"ZZZ-PNG")
+            self.assertEqual(hdrs["X-Game-Id"], "zzz")
+
+            # GET /card?name=长离 (省略 game 时默认 wuthering_waves 兼容旧调用)
+            st, _, body, hdrs = dispatch_api_request("/card?name=长离", runtime_paths=paths)
+            self.assertEqual(st, HTTPStatus.OK)
+            self.assertEqual(body, b"WW-PNG")
+            self.assertEqual(hdrs["X-Game-Id"], "wuthering_waves")
+
+            # 非法 game / 缺 name / 不存在角色
+            st_bad_game, _, _, _ = dispatch_api_request("/card?game=unknown&name=x", runtime_paths=paths)
+            self.assertEqual(st_bad_game, HTTPStatus.BAD_REQUEST)
+            st_no_name, _, _, _ = dispatch_api_request("/card?game=zzz", runtime_paths=paths)
+            self.assertEqual(st_no_name, HTTPStatus.BAD_REQUEST)
+            st_not_found, _, _, _ = dispatch_api_request("/card?game=endfield&name=不存在", runtime_paths=paths)
+            self.assertEqual(st_not_found, HTTPStatus.NOT_FOUND)
+
+    def test_main_multi_game_queries_yituliu_alias_and_help_fallbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            paths = RuntimePaths.from_data_dir(data_dir)
+            paths.ensure_dirs()
+            paths.for_game("zzz").ensure_dirs()
+            paths.for_game("endfield").ensure_dirs()
+
+            (paths.for_game("wuthering_waves").cards_dir / "长离.png").write_bytes(b"WW-PNG")
+            (paths.for_game("zzz").cards_dir / "星见雅.png").write_bytes(b"ZZZ-PNG")
+            (paths.for_game("endfield").cards_dir / "莱万汀.png").write_bytes(b"EF-PNG")
+            # 模拟多游戏重名卡片验证冲突提示
+            (paths.for_game("wuthering_waves").cards_dir / "测试重名.png").write_bytes(b"A")
+            (paths.for_game("zzz").cards_dir / "测试重名.png").write_bytes(b"B")
+
+            saved_mods = _install_astrbot_stubs(data_dir)
+            try:
+                spec = importlib.util.spec_from_file_location("ww_card_main_p5", ROOT_DIR / "main.py")
+                assert spec and spec.loader
+                main_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(main_mod)
+
+                plugin = main_mod.WwCardPlugin(
+                    _FakeContext(),
+                    config={"enable_auto_sync": False},
+                )
+
+                # 1. 多游戏自然语言正则查图
+                for query_msg, expected_name in (
+                    ("鸣潮长离一图流", "长离.png"),
+                    ("绝区零雅一图流", "星见雅.png"),
+                    ("zzz 星见雅 的一图流", "星见雅.png"),
+                    ("终末地42姐一图流", "莱万汀.png"),
+                ):
+                    ev = _FakeEvent(umo="group:1", message_str=query_msg)
+                    res = _collect_async_gen(plugin.on_ww_card_query(ev))
+                    self.assertEqual(res[0][0], "image")
+                    self.assertTrue(res[0][1].endswith(expected_name))
+
+                # 噪音词防误触
+                ev_noise = _FakeEvent(umo="group:1", message_str="绝区零怎么一图流")
+                self.assertEqual(_collect_async_gen(plugin.on_ww_card_query(ev_noise)), [])
+
+                # 2. /card <游戏> <角色> 与省略游戏全局唯一匹配 / 重名提示
+                ev_direct = _FakeEvent(umo="group:1", message_str="/card zzz 雅")
+                res_direct = _collect_async_gen(plugin.on_card_direct_query(ev_direct))
+                self.assertEqual(res_direct[0][0], "image")
+                self.assertTrue(res_direct[0][1].endswith("星见雅.png"))
+
+                ev_unique = _FakeEvent(umo="group:1", message_str="/card 42姐")
+                res_unique = _collect_async_gen(plugin.on_card_direct_query(ev_unique))
+                self.assertEqual(res_unique[0][0], "image")
+                self.assertTrue(res_unique[0][1].endswith("莱万汀.png"))
+
+                ev_conflict = _FakeEvent(umo="group:1", message_str="/card 测试重名")
+                res_conflict = _collect_async_gen(plugin.on_card_direct_query(ev_conflict))
+                self.assertEqual(res_conflict[0][0], "plain")
+                self.assertIn("多个游戏中均有匹配", res_conflict[0][1])
+
+                # 3. /一图流 中文别名入口
+                ev_ytl_sub = _FakeEvent(umo="group:1", message_str="/一图流 sub zzz", sender_role="admin")
+                res_ytl_sub = _collect_async_gen(plugin.cmd_yituliu_alias(ev_ytl_sub))
+                self.assertIn("绝区零", res_ytl_sub[0][1])
+
+                ev_ytl_query = _FakeEvent(umo="group:1", message_str="/一图流 终末地 42姐")
+                res_ytl_query = _collect_async_gen(plugin.cmd_yituliu_alias(ev_ytl_query))
+                self.assertEqual(res_ytl_query[0][0], "image")
+
+                ev_ytl_txt = _FakeEvent(umo="group:1", message_str="/一图流 help text")
+                res_ytl_txt = _collect_async_gen(plugin.cmd_yituliu_alias(ev_ytl_txt))
+                self.assertEqual(res_ytl_txt[0][0], "plain")
+                self.assertIn("多游戏角色高清一图流", res_ytl_txt[0][1])
+
+                # 4. /card help 三层降级链：text -> cache/Playwright -> html_render -> plain text
+                ev_help_text = _FakeEvent(umo="group:1", message_str="/card help text")
+                res_ht = _collect_async_gen(plugin.card_help(ev_help_text, "text"))
+                self.assertEqual(res_ht[0][0], "plain")
+                self.assertIn("绝区零 (zzz) [已订阅推送]", res_ht[0][1])
+
+                # 第 1 层命中预置缓存 PNG
+                _, expected_key = build_help_html(
+                    runtime_paths=plugin.paths,
+                    adapters=plugin.adapters,
+                    enabled_games=plugin.enabled_games,
+                    session_subscriptions=["zzz"],
+                    enable_auto_sync=plugin.enable_auto_sync,
+                    sync_interval_minutes=plugin.sync_interval_minutes,
+                    enable_push=plugin.enable_push,
+                )
+                cached_png = plugin.paths.help_cache_dir / f"help_{expected_key}.png"
+                cached_png.write_bytes(b"HELP-PNG-CACHE")
+
+                async def _inline_to_thread(fn, *args, **kwargs):
+                    return fn(*args, **kwargs)
+
+                with mock.patch.object(main_mod.asyncio, "to_thread", _inline_to_thread):
+                    ev_help = _FakeEvent(umo="group:1", message_str="/card help")
+                    res_h1 = _collect_async_gen(plugin.card_help(ev_help, ""))
+                    self.assertEqual(res_h1[0], ("image", str(cached_png)))
+
+                    # 第 2 层：Playwright 失败时降级 html_render
+                    async def _fake_html_render(html_str, data, options=None):
+                        return "/tmp/fallback_help.png"
+
+                    plugin.html_render = _fake_html_render
+                    with mock.patch.object(main_mod, "render_help_card_png", side_effect=RuntimeError("no chromium")):
+                        res_h2 = _collect_async_gen(plugin.card_help(ev_help, ""))
+                        self.assertEqual(res_h2[0], ("image", "/tmp/fallback_help.png"))
+
+                        # 第 3 层：html_render 也失败时降级纯文本
+                        async def _broken_html_render(*_a, **_kw):
+                            raise RuntimeError("render failed")
+
+                        plugin.html_render = _broken_html_render
+                        res_h3 = _collect_async_gen(plugin.card_help(ev_help, ""))
+                        self.assertEqual(res_h3[0][0], "plain")
+                        self.assertIn("常用指令", res_h3[0][1])
+            finally:
+                sys.modules.pop("ww_card_main_p5", None)
+                _restore_modules(saved_mods)
+
+
+if __name__ == "__main__":
+    unittest.main()

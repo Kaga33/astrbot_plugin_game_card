@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=900, initial-scale=1.0" />
+<title>{% block title %}角色一图流{% endblock %}</title>
+<style>
+  :root {
+    --bg-deep: #090b10;
+    --bg-panel: #11151f;
+    --bg-card: #161b28;
+    --bg-card-2: #1c2233;
+    --border-subtle: rgba(255, 255, 255, 0.08);
+    --border-tech: rgba(255, 255, 255, 0.14);
+    --text-main: #f1f5f9;
+    --text-sub: #a3b1c6;
+    --text-muted: #6c7a91;
+
+    --accent: #f3d26b;
+    --accent-2: #ffe89e;
+    --accent-rgb: 243, 210, 107;
+    --bg-tint: rgba(243, 210, 107, 0.07);
+
+    --r5: #f0b949;
+    --r4: #b574f5;
+    --r3: #4ea8f5;
+    --r2: #4ade80;
+
+    --font-sans: 'Noto Sans SC', 'MiSans', 'Microsoft YaHei UI', sans-serif;
+    --font-display: 'Bahnschrift', 'Segoe UI', 'Noto Sans SC', sans-serif;
+    --font-mono: 'Consolas', 'Bahnschrift', monospace;
+  }
+
+  {% block theme_styles %}{% endblock %}
+
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+  }
+
+  body {
+    background: #050608;
+    color: var(--text-main);
+    font-family: var(--font-sans);
+    -webkit-font-smoothing: antialiased;
+    margin: 0;
+    padding: 0;
+  }
+
+  #card-root {
+    width: 900px;
+    background-color: var(--bg-deep);
+    background-image:
+      radial-gradient(circle at 85% 6%, rgba(var(--accent-rgb), 0.16) 0%, transparent 38%),
+      radial-gradient(circle at 10% 42%, rgba(var(--accent-rgb), 0.06) 0%, transparent 40%),
+      linear-gradient(rgba(255, 255, 255, 0.022) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
+    position: relative;
+    overflow: hidden;
+    padding-bottom: 22px;
+  }
+
+  /* Common Industrial Section Frame */
+  .section {
+    margin: 14px 22px 0;
+    background: rgba(17, 21, 31, 0.92);
+    border: 1px solid var(--border-subtle);
+    border-top: 2px solid rgba(var(--accent-rgb), 0.45);
+    border-radius: 6px;
+    padding: 15px 18px 16px;
+    position: relative;
+  }
+
+  .section::before,
+  .section::after {
+    content: "";
+    position: absolute;
+    width: 10px;
+    height: 10px;
+    border-color: var(--accent);
+    border-style: solid;
+    pointer-events: none;
+    opacity: 0.7;
+  }
+  .section::before {
+    top: -1px;
+    right: -1px;
+    border-width: 2px 2px 0 0;
+  }
+  .section::after {
+    bottom: -1px;
+    left: -1px;
+    border-width: 0 0 2px 2px;
+  }
+
+  .sec-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .sec-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .sec-bar {
+    width: 4px;
+    height: 18px;
+    background: var(--accent);
+    box-shadow: 0 0 10px rgba(var(--accent-rgb), 0.6);
+    border-radius: 1px;
+  }
+
+  .sec-title {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.8px;
+    color: var(--text-main);
+    white-space: nowrap;
+  }
+
+  .sec-code {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 1.4px;
+    color: rgba(var(--accent-rgb), 0.85);
+    text-transform: uppercase;
+    max-width: 235px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sec-sub {
+    font-size: 12px;
+    color: var(--text-sub);
+  }
+
+  .two-col {
+    margin: 14px 22px 0;
+    display: grid;
+    grid-template-columns: 382px 1fr;
+    gap: 14px;
+  }
+
+  .two-col .section {
+    margin: 0;
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .empty-hint {
+    background: rgba(9, 11, 16, 0.55);
+    border: 1px dashed rgba(255, 255, 255, 0.12);
+    border-radius: 4px;
+    padding: 16px 12px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  /* ==================== SHARED INVENTORY MATERIALS ==================== */
+  .mat-group + .mat-group {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px dashed rgba(255, 255, 255, 0.1);
+  }
+
+  .mat-group-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 9px;
+  }
+
+  .mat-group-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--accent-2);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .mat-group-title::before {
+    content: "";
+    width: 6px;
+    height: 6px;
+    background: var(--accent);
+    border-radius: 1px;
+  }
+
+  .mat-group-hint {
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .bag-grid {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 9px;
+  }
+
+  .bag-grid.cols-10 {
+    grid-template-columns: repeat(7, 1fr);
+  }
+
+  .bag-slot {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+
+  .bag-box {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 5px;
+    background: linear-gradient(180deg, #1b2232 0%, #10141e 100%);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .bag-box.r5 {
+    background: radial-gradient(circle at 50% 40%, rgba(240, 185, 73, 0.28), #121622 76%);
+    border-color: rgba(240, 185, 73, 0.45);
+  }
+  .bag-box.r4 {
+    background: radial-gradient(circle at 50% 40%, rgba(181, 116, 245, 0.24), #121622 76%);
+    border-color: rgba(181, 116, 245, 0.4);
+  }
+  .bag-box.r3 {
+    background: radial-gradient(circle at 50% 40%, rgba(78, 168, 245, 0.22), #121622 76%);
+    border-color: rgba(78, 168, 245, 0.36);
+  }
+  .bag-box.r2 {
+    background: radial-gradient(circle at 50% 40%, rgba(74, 222, 128, 0.18), #121622 76%);
+    border-color: rgba(74, 222, 128, 0.34);
+  }
+
+  .bag-box img {
+    width: 66%;
+    height: 66%;
+    object-fit: contain;
+    filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.6));
+  }
+
+  .bag-rarity-line {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3.5px;
+  }
+  .r5 .bag-rarity-line { background: var(--r5); }
+  .r4 .bag-rarity-line { background: var(--r4); }
+  .r3 .bag-rarity-line { background: var(--r3); }
+  .r2 .bag-rarity-line { background: var(--r2); }
+
+  .bag-count {
+    position: absolute;
+    right: 4px;
+    bottom: 6px;
+    padding: 1px 5px;
+    border-radius: 3px;
+    background: rgba(7, 9, 14, 0.86);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    font-family: var(--font-display);
+    font-size: 12px;
+    font-weight: 700;
+    color: #fff;
+    line-height: 1.15;
+  }
+
+  .bag-name {
+    margin-top: 4px;
+    font-size: 11px;
+    color: var(--text-sub);
+    text-align: center;
+    line-height: 1.25;
+  }
+
+  .footer {
+    margin: 14px 22px 0;
+    padding: 9px 14px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+  }
+
+  {% block extra_styles %}{% endblock %}
+</style>
+</head>
+<body>
+<div id="card-root" {% block root_attrs %}{% endblock %}>
+  {% block content %}{% endblock %}
+  {% block footer %}{% endblock %}
+</div>
+</body>
+</html>

@@ -1,0 +1,464 @@
+"""暗色工业风 Help 帮助卡片构建、SVG 图标降级、缓存哈希与纯文本兜底（零 AstrBot 依赖）。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import html
+import json
+import os
+import re
+import threading
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from playwright.sync_api import sync_playwright
+
+from .aliases import AliasResolver
+from .games.base import BaseGameAdapter
+from .paths import (
+    BUNDLED_ASSETS_DIR,
+    GAME_ICONS_DIR,
+    ROOT_DIR,
+    ROOT_LOGO_PATH,
+    TEMPLATES_DIR,
+    RuntimePaths,
+    get_runtime_paths,
+)
+from .registry import discover_adapters
+from .renderer import create_jinja_env
+
+_YAML_VERSION_RE = re.compile(r"(?m)^version:\s*['\"]?([^'\"\r\n#]+)['\"]?")
+
+_SAMPLE_CHARACTER_BY_GAME: dict[str, str] = {
+    "wuthering_waves": "鸣潮 长离 一图流",
+    "zzz": "绝区零 星见雅 一图流",
+    "endfield": "终末地 佩丽卡 一图流",
+}
+
+_FALLBACK_LOGO_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80">'
+    '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#131926"/><stop offset="100%" stop-color="#090b10"/>'
+    '</linearGradient></defs>'
+    '<rect x="3" y="3" width="74" height="74" rx="14" fill="url(#bg)" stroke="#f3d26b" stroke-width="2"/>'
+    '<rect x="18" y="20" width="32" height="42" rx="4" fill="#1c2336" stroke="#38bdf8" stroke-width="1.6"/>'
+    '<rect x="28" y="15" width="34" height="44" rx="4" fill="#161d2e" stroke="#f3d26b" stroke-width="1.8"/>'
+    '<circle cx="45" cy="36" r="6" fill="none" stroke="#f3d26b" stroke-width="1.6"/>'
+    '<circle cx="45" cy="36" r="2.2" fill="#f3d26b"/>'
+    "</svg>"
+)
+
+
+def get_project_version(metadata_path: Path = ROOT_DIR / "metadata.yaml") -> str:
+    """读取 metadata.yaml 中的版本号，缺失时安全回退 v2.0.0。"""
+    if metadata_path.is_file():
+        try:
+            text = metadata_path.read_text(encoding="utf-8")
+            m = _YAML_VERSION_RE.search(text)
+            if m and m.group(1).strip():
+                return m.group(1).strip()
+        except OSError:
+            pass
+    return "v2.0.0"
+
+
+def _encode_data_uri(raw: bytes, mime: str) -> str:
+    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}"
+
+
+def _guess_mime(path: Path) -> str:
+    suf = path.suffix.lower()
+    if suf == ".svg":
+        return "image/svg+xml"
+    if suf == ".webp":
+        return "image/webp"
+    if suf in {".jpg", ".jpeg"}:
+        return "image/jpeg"
+    return "image/png"
+
+
+def load_logo_data_uri(assets_dir: Path | None = None) -> str:
+    """将项目 Logo 编码为自包含 Base64 Data URI，缺失时自动回退矢量徽章。"""
+    base_dir = Path(assets_dir) if assets_dir is not None else BUNDLED_ASSETS_DIR
+    candidates = [
+        base_dir / "logo.png",
+        base_dir / "logo.svg",
+        ROOT_LOGO_PATH,
+    ]
+    for path in candidates:
+        if path.is_file() and path.stat().st_size > 0:
+            try:
+                return _encode_data_uri(path.read_bytes(), _guess_mime(path))
+            except OSError:
+                continue
+    return _encode_data_uri(_FALLBACK_LOGO_SVG.encode("utf-8"), "image/svg+xml")
+
+
+def _build_initial_badge_svg(game_id: str, display_name: str, theme_rgb: str) -> str:
+    label = (display_name or game_id or "?").strip()
+    initial = label[0].upper() if label else "?"
+    safe_char = html.escape(initial, quote=True)
+    rgb = theme_rgb.strip() or "243, 210, 107"
+    return (
+        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">'
+        '<defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1">'
+        '<stop offset="0%" stop-color="#1c2233"/><stop offset="100%" stop-color="#0f131d"/>'
+        "</linearGradient></defs>"
+        f'<rect x="2" y="2" width="60" height="60" rx="12" fill="url(#g)" '
+        f'stroke="rgba({rgb}, 0.72)" stroke-width="2"/>'
+        f'<circle cx="32" cy="32" r="22" fill="rgba({rgb}, 0.12)"/>'
+        f'<text x="32" y="40" text-anchor="middle" '
+        'font-family="Noto Sans SC, Microsoft YaHei UI, sans-serif" '
+        f'font-size="27" font-weight="800" fill="rgb({rgb})">{safe_char}</text>'
+        "</svg>"
+    )
+
+
+def load_game_icon_data_uri(
+    game_id: str,
+    display_name: str,
+    *,
+    icon_filename: str = "",
+    theme_rgb: str = "243, 210, 107",
+    game_icons_dir: Path | None = None,
+) -> str:
+    """加载游戏图标为 Base64 Data URI；缺失文件时生成匹配主题色的工业风首字 SVG 徽章。"""
+    icons_dir = Path(game_icons_dir) if game_icons_dir is not None else GAME_ICONS_DIR
+    clean_name = Path(icon_filename.strip()).name if icon_filename.strip() else f"{game_id}.png"
+    for cand in (icons_dir / clean_name, icons_dir / f"{game_id}.png", icons_dir / f"{game_id}.svg"):
+        if cand.is_file() and cand.stat().st_size > 0:
+            try:
+                return _encode_data_uri(cand.read_bytes(), _guess_mime(cand))
+            except OSError:
+                continue
+    svg = _build_initial_badge_svg(game_id, display_name, theme_rgb)
+    return _encode_data_uri(svg.encode("utf-8"), "image/svg+xml")
+
+
+def _build_command_groups() -> list[dict[str, Any]]:
+    return [
+        {
+            "title": "查图指令",
+            "perm_class": "",
+            "perm_label": "全员可用",
+            "items": [
+                {
+                    "usage": "<游戏> <角色> 一图流",
+                    "desc": "自然语言触发，如「鸣潮长离一图流」「绝区零雅一图流」「终末地莱万汀一图流」。",
+                },
+                {
+                    "usage": "/card <游戏> <角色>",
+                    "desc": "精确按游戏查图（等价 /一图流）；省略游戏前缀时按全局唯一匹配直出。",
+                },
+                {
+                    "usage": "/card help [text]",
+                    "desc": "渲染暗色工业风 Help 图文卡片；追加 text 参数输出纯文本帮助。",
+                },
+            ],
+        },
+        {
+            "title": "订阅与状态",
+            "perm_class": "mod",
+            "perm_label": "群管 / 私聊",
+            "items": [
+                {
+                    "usage": "/card games · /card subs",
+                    "desc": "全员可用：查看支持游戏列表、别名统计、当前会话订阅与巡检进度。",
+                },
+                {
+                    "usage": "/card sub [游戏列表 / all]",
+                    "desc": "群管/Bot管/私聊：订阅新角色就绪推送，支持批量/连写（如 鸣潮 绝区零）。",
+                },
+                {
+                    "usage": "/card unsub [游戏 / all]",
+                    "desc": "群管/Bot管/私聊：退订指定游戏或清空当前会话的自动推送订阅。",
+                },
+            ],
+        },
+        {
+            "title": "管理与同步",
+            "perm_class": "admin",
+            "perm_label": "Bot 管理员",
+            "items": [
+                {
+                    "usage": "/card sync [游戏 / all] [force]",
+                    "desc": "手动触发后台增量同步或强制重抓，完成后自动汇总同步统计结果。",
+                },
+                {
+                    "usage": "/一图流 <子指令>",
+                    "desc": "全部 /card 子指令的中文等价别名，例如「/一图流 sub zzz」。",
+                },
+                {
+                    "usage": "/更新鸣潮一图流 [force]",
+                    "desc": "向后兼容保留指令，等价于 /card sync wuthering_waves [force]。",
+                },
+            ],
+        },
+    ]
+
+
+def build_help_context(
+    *,
+    runtime_paths: RuntimePaths | None = None,
+    adapters: Sequence[BaseGameAdapter] | None = None,
+    enabled_games: Sequence[str] | None = None,
+    session_subscriptions: Sequence[str] = (),
+    enable_auto_sync: bool = True,
+    sync_interval_minutes: int = 240,
+    enable_push: bool = True,
+    metadata_path: Path = ROOT_DIR / "metadata.yaml",
+    assets_dir: Path | None = None,
+    game_icons_dir: Path | None = None,
+) -> dict[str, Any]:
+    """构建 Help 帮助卡片与纯文本兜底共享的完整渲染上下文。"""
+    paths = runtime_paths or get_runtime_paths()
+    adapter_list = list(adapters) if adapters is not None else discover_adapters()
+    enabled_set = set(enabled_games) if enabled_games is not None else {a.game_id for a in adapter_list}
+    subs_set = {str(s) for s in session_subscriptions if s}
+
+    logo_uri = load_logo_data_uri(assets_dir)
+    version = get_project_version(metadata_path)
+
+    games_ctx: list[dict[str, Any]] = []
+    for adapter in adapter_list:
+        gid = adapter.game_id
+        gp = paths.for_game(gid)
+        cards_count = len(AliasResolver.list_available_cards(gp.cards_dir))
+        theme_rgb = getattr(adapter, "default_theme_rgb", "243, 210, 107")
+        icon_uri = load_game_icon_data_uri(
+            gid,
+            adapter.display_name,
+            icon_filename=getattr(adapter, "icon_filename", ""),
+            theme_rgb=theme_rgb,
+            game_icons_dir=game_icons_dir,
+        )
+        aliases = [str(a) for a in getattr(adapter, "aliases", ()) if a]
+        if gid not in aliases:
+            aliases.append(gid)
+        sample = _SAMPLE_CHARACTER_BY_GAME.get(gid, f"{adapter.display_name} 角色名 一图流")
+        games_ctx.append(
+            {
+                "game_id": gid,
+                "display_name": adapter.display_name,
+                "aliases": aliases,
+                "cards_count": cards_count,
+                "enabled": gid in enabled_set,
+                "subscribed": gid in subs_set,
+                "theme_rgb": theme_rgb,
+                "icon_uri": icon_uri,
+                "sample_query": sample,
+            }
+        )
+
+    return {
+        "version": version,
+        "logo_uri": logo_uri,
+        "enable_auto_sync": bool(enable_auto_sync),
+        "sync_interval_minutes": int(sync_interval_minutes),
+        "enable_push": bool(enable_push),
+        "session_subs_count": len(subs_set),
+        "games": games_ctx,
+        "command_groups": _build_command_groups(),
+    }
+
+
+def _get_help_template_hash(templates_dir: Path = TEMPLATES_DIR) -> str:
+    hasher = hashlib.sha256()
+    for name in ("base.html", "help.html"):
+        p = Path(templates_dir) / name
+        if p.is_file():
+            hasher.update(p.read_bytes())
+    return hasher.hexdigest()[:16]
+
+
+def compute_help_cache_key(
+    context: dict[str, Any],
+    *,
+    templates_dir: Path = TEMPLATES_DIR,
+) -> str:
+    """基于版本号、游戏缓存数、订阅状态、配置与模板哈希计算 Help 卡片缓存键。"""
+    game_stats = sorted(
+        (g["game_id"], g["cards_count"], g["enabled"], g["subscribed"])
+        for g in context.get("games") or []
+    )
+    payload = {
+        "version": context.get("version", ""),
+        "game_stats": game_stats,
+        "enable_auto_sync": context.get("enable_auto_sync", True),
+        "sync_interval_minutes": context.get("sync_interval_minutes", 240),
+        "enable_push": context.get("enable_push", True),
+        "tpl_hash": _get_help_template_hash(templates_dir),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def build_help_html(
+    *,
+    runtime_paths: RuntimePaths | None = None,
+    adapters: Sequence[BaseGameAdapter] | None = None,
+    enabled_games: Sequence[str] | None = None,
+    session_subscriptions: Sequence[str] = (),
+    enable_auto_sync: bool = True,
+    sync_interval_minutes: int = 240,
+    enable_push: bool = True,
+    templates_dir: Path = TEMPLATES_DIR,
+) -> tuple[str, str]:
+    """渲染自包含 Help 卡片 HTML 与对应状态缓存键。"""
+    ctx = build_help_context(
+        runtime_paths=runtime_paths,
+        adapters=adapters,
+        enabled_games=enabled_games,
+        session_subscriptions=session_subscriptions,
+        enable_auto_sync=enable_auto_sync,
+        sync_interval_minutes=sync_interval_minutes,
+        enable_push=enable_push,
+    )
+    cache_key = compute_help_cache_key(ctx, templates_dir=templates_dir)
+    env = create_jinja_env(templates_dir)
+    html_str = env.get_template("help.html").render(**ctx)
+    return html_str, cache_key
+
+
+def build_help_text(
+    *,
+    runtime_paths: RuntimePaths | None = None,
+    adapters: Sequence[BaseGameAdapter] | None = None,
+    enabled_games: Sequence[str] | None = None,
+    session_subscriptions: Sequence[str] = (),
+    enable_auto_sync: bool = True,
+    sync_interval_minutes: int = 240,
+    enable_push: bool = True,
+) -> str:
+    """构建纯文本版 Help 帮助消息（用于 /card help text 及渲染失败兜底）。"""
+    ctx = build_help_context(
+        runtime_paths=runtime_paths,
+        adapters=adapters,
+        enabled_games=enabled_games,
+        session_subscriptions=session_subscriptions,
+        enable_auto_sync=enable_auto_sync,
+        sync_interval_minutes=sync_interval_minutes,
+        enable_push=enable_push,
+    )
+    lines = [
+        f"【多游戏角色高清一图流 {ctx['version']}】",
+        f"自动巡检：{'开启（每 ' + str(ctx['sync_interval_minutes']) + ' 分钟）' if ctx['enable_auto_sync'] else '关闭'}｜"
+        f"就绪推送：{'开启' if ctx['enable_push'] else '关闭'}",
+        "",
+        "支持游戏：",
+    ]
+    for g in ctx["games"]:
+        if not g["enabled"]:
+            st = "未启用"
+        elif g["subscribed"]:
+            st = "已订阅推送"
+        else:
+            st = "未订阅"
+        lines.append(
+            f"- {g['display_name']} ({g['game_id']}) [{st}]｜卡片 {g['cards_count']} 张｜别名：{' / '.join(g['aliases'][:4])}"
+        )
+
+    lines.extend(["", "常用指令（/card 与 /一图流 互通）："])
+    for grp in ctx["command_groups"]:
+        lines.append(f"[{grp['title']} · {grp['perm_label']}]")
+        for cmd in grp["items"]:
+            lines.append(f"  {cmd['usage']} — {cmd['desc']}")
+
+    return "\n".join(lines)
+
+
+def _prune_help_cache(cache_dir: Path, keep_latest: int = 20) -> None:
+    if not cache_dir.is_dir():
+        return
+    files = sorted(
+        (p for p in cache_dir.glob("help_*.png") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for stale in files[keep_latest:]:
+        stale.unlink(missing_ok=True)
+
+
+def render_help_card_png(
+    *,
+    runtime_paths: RuntimePaths | None = None,
+    adapters: Sequence[BaseGameAdapter] | None = None,
+    enabled_games: Sequence[str] | None = None,
+    session_subscriptions: Sequence[str] = (),
+    enable_auto_sync: bool = True,
+    sync_interval_minutes: int = 240,
+    enable_push: bool = True,
+    force: bool = False,
+    output_png: Path | str | None = None,
+) -> tuple[Path, bool]:
+    """使用 Playwright Chromium 渲染 2x 高清 Help 帮助卡片 PNG，返回 (文件路径, 是否命中缓存)。"""
+    paths = runtime_paths or get_runtime_paths()
+    paths.help_cache_dir.mkdir(parents=True, exist_ok=True)
+    paths.output_dir.mkdir(parents=True, exist_ok=True)
+
+    html_str, cache_key = build_help_html(
+        runtime_paths=paths,
+        adapters=adapters,
+        enabled_games=enabled_games,
+        session_subscriptions=session_subscriptions,
+        enable_auto_sync=enable_auto_sync,
+        sync_interval_minutes=sync_interval_minutes,
+        enable_push=enable_push,
+    )
+
+    target_png = Path(output_png) if output_png is not None else (paths.help_cache_dir / f"help_{cache_key}.png")
+    if not force and target_png.is_file() and target_png.stat().st_size > 0:
+        return target_png, True
+
+    tmp_html = paths.output_dir / f"_help_tmp_{os.getpid()}_{threading.get_ident()}.html"
+    tmp_html.write_text(html_str, encoding="utf-8")
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(
+                    viewport={"width": 900, "height": 1200},
+                    device_scale_factor=2,
+                )
+                page.goto(tmp_html.resolve().as_uri(), wait_until="networkidle")
+                page.evaluate("() => document.fonts.ready")
+                page.wait_for_timeout(200)
+                target_png.parent.mkdir(parents=True, exist_ok=True)
+                page.locator("#card-root").screenshot(path=str(target_png))
+            finally:
+                browser.close()
+    finally:
+        tmp_html.unlink(missing_ok=True)
+
+    _prune_help_cache(paths.help_cache_dir)
+    return target_png, False
+
+
+def export_help_html(
+    output_path: Path | str,
+    *,
+    runtime_paths: RuntimePaths | None = None,
+    adapters: Sequence[BaseGameAdapter] | None = None,
+    enabled_games: Sequence[str] | None = None,
+    session_subscriptions: Sequence[str] = (),
+    enable_auto_sync: bool = True,
+    sync_interval_minutes: int = 240,
+    enable_push: bool = True,
+) -> Path:
+    """导出单文件自包含 Help HTML 供浏览器离线检查。"""
+    html_str, _ = build_help_html(
+        runtime_paths=runtime_paths,
+        adapters=adapters,
+        enabled_games=enabled_games,
+        session_subscriptions=session_subscriptions,
+        enable_auto_sync=enable_auto_sync,
+        sync_interval_minutes=sync_interval_minutes,
+        enable_push=enable_push,
+    )
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(html_str, encoding="utf-8")
+    return out

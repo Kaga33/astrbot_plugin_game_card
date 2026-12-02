@@ -1,28 +1,34 @@
 # 项目开发规范（AGENTS.md）
 
-鸣潮全角色高清一图流插件 / 独立工具（数据源：库街区《鸣潮》WIKI）。**改动代码或模板前请遵守以下约束。**
+多游戏全角色高清一图流插件 / 独立工具（支持《鸣潮》《绝区零》《明日方舟：终末地》）。**改动代码或模板前请遵守以下约束。**
 
 ## 1. 核心约束
 
-1. **核心层严格解耦与数据持久化规范**：`core/`、`cli.py`、`api_server.py` 与 `sync_wiki.py` **严禁导入 `astrbot`**，必须保持独立可运行；全部路径统一通过 `core.paths` 动态解析，严禁写死本机绝对路径。运行时持久化数据（`chars/`、`cards/`、`kb_docs/`、下载的 `assets/` 与 `output/`）必须存储在 `data/plugin_data/astrbot_plugin_ww_card`（插件入口通过 `StarTools.get_data_dir()` 获取），不得写入插件源码目录。
-2. **卡片视觉原则**（具体色值与尺寸以 `templates/card.html` 为准）：
-   - 顶部徽章区仅保留 **星级 + 属性 + 武器类型** 三项，不添加 `damage_type` 伤害类型标签。
-   - **属性标签**沿用角色属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格，不跟随属性高亮。
+1. **核心层严格解耦与分游戏持久化**：`core/`、`cli.py`、`api_server.py` 与 `sync_wiki.py` **严禁导入 `astrbot`**；全部路径经 `core.paths` 动态解析，严禁写死本机绝对路径。新增游戏须置于 `core/games/<game_id>/` 并继承 `BaseGameAdapter`。运行时数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存于 `data/plugin_data/astrbot_plugin_ww_card`，不得写入源码目录；`overrides/` 优先级最高且不被爬虫覆盖。
+2. **鸣潮卡片视觉原则**（具体色值与尺寸以 `templates/card_ww.html` 为准）：
+   - 顶部徽章区仅保留 **星级 + 属性 + 武器类型** 三项，不添加 `damage_type` 标签。
+   - **属性标签**沿用属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格。
    - **共鸣链与技能图标**保持深底圆圈与亮显反色，确保深色背景下清晰可辨。
-3. **样式调整先离线预览**：修改 `templates/card.html` 或渲染逻辑时，优先用本地 JSON 离线重渲染 1~2 个样本角色验证效果，**严禁无故全量重爬库街区网站**。
-4. **控制单次读取量**：**严禁一次性批量读取 `chars/` 下的全部角色 JSON**；排查数据问题最多抽查 1~2 个样本，或用单行 Python 统计脚本汇总。
-5. **发布前检查**：每次功能更新准备 `git push` 前，须同步递增 `metadata.yaml` 中的 `version`，并排查确认无写死本机路径、Cookie、Token、API Key 或个人 ID 泄露。
+3. **免登录零 Token 数据源避坑红线**：
+   - 阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；
+   - **BWIKI** 连续请求须间隔 **≥1.5s** 并对 `HTTP 567`/`429` 退避，单干员页合并 `prop=wikitext|text` 一次拉取；
+   - **Prydwen** 已迁至 Next.js App Router，须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；
+   - **HoYoWiki** `zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤日文假名残留。
+4. **样式调整先离线预览**：修改模板或渲染逻辑时优先用本地 JSON 离线重渲染 1~2 个样本角色验证，**严禁无故全量重爬**。
+5. **控制单次读取量**：**严禁一次性批量读取 `chars/` 下的全部角色 JSON**；排查数据最多抽查 1~2 个样本或用单行统计脚本。
+6. **发布前检查**：每次 `git push` 前须递增 `metadata.yaml` 版本号，并确认全库无写死本机路径、Cookie、Token、API Key 泄露。
 
 ## 2. 常用验证命令
 
 ```bash
-# 仅离线重渲染单个/样本角色预览（不爬网）
+# 全量离线单测门禁（含零 astrbot 依赖与发布合规检查）
+python -m unittest discover -s tests -v
+
+# 纯 HTTP 目录探测 / 离线重渲染样本 / Help 卡片导出
+python cli.py --game all --probe
 python cli.py 长离 --refresh
 python cli.py --sync --render-only --char 长离 菲比
-
-# 全量离线刷新卡片 / 仅补抓缺失攻略页
-python cli.py --sync --render-only
-python cli.py --sync --fix-missing
+python cli.py --export-help-html help_preview.html
 ```
 
 ## 3. 维护约定

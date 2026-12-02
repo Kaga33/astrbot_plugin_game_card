@@ -1,0 +1,1652 @@
+"""《明日方舟：终末地》三层零 Token 混合数据源采集、中英词典映射与标准化拼装（零 AstrBot 依赖）。"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import re
+import time
+import urllib.parse
+import urllib.request
+from datetime import datetime
+from html import unescape
+from pathlib import Path
+from typing import Any
+
+from PIL import Image
+
+from ...paths import GameRuntimePaths
+
+BWIKI_API_URL = "https://wiki.biligame.com/zmd/api.php"
+BWIKI_REFERER = "https://wiki.biligame.com/zmd/"
+PRYDWEN_CHARS_URL = "https://www.prydwen.gg/arknights-endfield/characters"
+PRYDWEN_CHAR_URL = "https://www.prydwen.gg/arknights-endfield/characters/{slug}"
+
+DEFAULT_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+SCHEMA_VERSION = 2
+I18N_TERMS_PATH = Path(__file__).resolve().parent / "i18n_terms.json"
+
+_LAST_BWIKI_REQUEST_TS = 0.0
+
+_MASTERY_TARGETS_BY_RANK = ("专精三", "Lv.9 / 专精", "Lv.8", "Lv.7")
+_RARITY_COLOR_MAP = {
+    "6星": 6,
+    "5星": 5,
+    "4星": 4,
+    "橙色": 6,
+    "金色": 6,
+    "紫色": 5,
+    "蓝色": 4,
+    "绿色": 3,
+    "白色": 2,
+}
+_MATERIAL_RARITY_KEYWORDS = [
+    (6, ["晶核", "微粒", "纯晶", "至晶", "血菌", "D96钢样品四", "超距辉映管", "快子遴捡晶格", "三相纳米片"]),
+    (5, ["协议圆盘组", "高级作战记录", "高级认知载体", "重红柱状菌", "受蚀玉化叶"]),
+    (4, ["协议圆盘", "中级作战记录", "中红柱状菌", "轻红柱状菌", "中级认知载体"]),
+    (3, ["折金票", "初级作战记录", "初级认知载体"]),
+]
+
+
+def load_i18n_terms(path: Path = I18N_TERMS_PATH) -> dict[str, Any]:
+    """加载终末地静态中英术语与实体映射表。"""
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def clean_cjk_name(text: str) -> str:
+    """移除中文字符之间的多余空格并裁剪空白。"""
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    return re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])", "", cleaned)
+
+
+def norm_token(text: str) -> str:
+    """将中英文名称归一化为仅含小写字母、数字与汉字的检索键。"""
+    return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", clean_cjk_name(text).lower())
+
+
+def clean_html_text(raw_html: str) -> str:
+    """去除 HTML 标签并合并多余空白。"""
+    if not raw_html:
+        return ""
+    text = re.sub(r"<br\s*/?>", "\n", str(raw_html), flags=re.I)
+    text = re.sub(r"</(p|div|li|tr|h[1-6])>", "\n", text, flags=re.I)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = unescape(text).replace("\xa0", " ")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def clean_wikitext_markup(text: str) -> str:
+    """清洗 BWIKI Wikitext 模板与链接标记，输出干净纯文本。"""
+    if not text:
+        return ""
+    s = str(text)
+    s = re.sub(r"<!--.*?-->", "", s, flags=re.S)
+    s = re.sub(r"<br\s*/?>", "\n", s, flags=re.I)
+    s = re.sub(r"<[^>]+>", "", s)
+
+    # 递归剥离常见着色/异常模板，如 {{颜色|橙|失衡}} -> 失衡，{{异常|破防}} -> 破防
+    for _ in range(4):
+        updated = re.sub(r"\{\{(?:颜色|color)\|[^|{}]+\|([^{}]+)\}\}", r"\1", s, flags=re.I)
+        updated = re.sub(r"\{\{(?:异常|状态|图标|link)\|([^{}|]+)(?:\|[^{}]+)?\}\}", r"\1", updated, flags=re.I)
+        updated = re.sub(r"\[\[[^|\[\]]+\|([^\[\]]+)\]\]", r"\1", updated)
+        updated = re.sub(r"\[\[([^\[\]]+)\]\]", r"\1", updated)
+        if updated == s:
+            break
+        s = updated
+
+    # 兜底移除残留花括号模板标记
+    s = re.sub(r"\{\{[^{}]*\}\}", "", s)
+    s = s.replace("'''", "").replace("''", "")
+    lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in s.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def build_opener(proxy: str | None = None) -> urllib.request.OpenerDirector:
+    """构造支持可选代理的 urllib opener。"""
+    if proxy and str(proxy).strip():
+        p = str(proxy).strip()
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": p, "https": p}))
+    return urllib.request.build_opener()
+
+
+def http_get_text(
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    proxy: str | None = None,
+    timeout: float = 20.0,
+) -> str:
+    hdrs = {"User-Agent": DEFAULT_UA}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
+    opener = build_opener(proxy)
+    with opener.open(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def bwiki_get_json(
+    params: dict[str, Any],
+    *,
+    proxy: str | None = None,
+    timeout: float = 20.0,
+    min_interval: float = 1.6,
+) -> dict[str, Any]:
+    """带全局节流与 HTTP 567/429 指数退避的 BWIKI MediaWiki API 请求封装。"""
+    global _LAST_BWIKI_REQUEST_TS
+
+    query = urllib.parse.urlencode({**params, "format": "json"})
+    url = f"{BWIKI_API_URL}?{query}"
+
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        elapsed = time.monotonic() - _LAST_BWIKI_REQUEST_TS
+        if elapsed < min_interval:
+            time.sleep(min_interval - elapsed)
+        _LAST_BWIKI_REQUEST_TS = time.monotonic()
+
+        try:
+            raw = http_get_text(
+                url,
+                headers={"Referer": BWIKI_REFERER},
+                proxy=proxy,
+                timeout=timeout,
+            )
+            data = json.loads(raw)
+            return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            last_exc = exc
+            msg = str(exc)
+            if "567" in msg or "429" in msg or "503" in msg:
+                time.sleep(3.0 * (2**attempt))
+                continue
+            raise
+
+    if last_exc:
+        raise last_exc
+    return {}
+
+
+# ==================== Layer A: BWIKI Endfield ====================
+
+
+def parse_bwiki_operator_revisions(payload: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """解析 Category:干员 generator+revisions JSON，提取 pageid/revid/timestamp 指纹。"""
+    pages = ((payload.get("query") or {}).get("pages")) or {}
+    out: dict[str, dict[str, str]] = {}
+    for page in pages.values():
+        if not isinstance(page, dict):
+            continue
+        title = clean_cjk_name(page.get("title") or "")
+        if not title:
+            continue
+        revs = page.get("revisions") or []
+        rev0 = revs[0] if revs and isinstance(revs[0], dict) else {}
+        revid = str(rev0.get("revid") or "")
+        ts = str(rev0.get("timestamp") or "")
+        upd = f"{revid}:{ts}" if (revid or ts) else ""
+        out[title] = {
+            "pageid": str(page.get("pageid") or ""),
+            "revid": revid,
+            "timestamp": ts,
+            "update_at": upd,
+        }
+    return out
+
+
+def fetch_bwiki_operator_revisions(*, proxy: str | None = None, timeout: float = 20.0) -> dict[str, dict[str, str]]:
+    payload = bwiki_get_json(
+        {
+            "action": "query",
+            "generator": "categorymembers",
+            "gcmtitle": "Category:干员",
+            "gcmlimit": "100",
+            "prop": "revisions",
+            "rvprop": "ids|timestamp",
+        },
+        proxy=proxy,
+        timeout=timeout,
+    )
+    return parse_bwiki_operator_revisions(payload)
+
+
+def _extract_img_url_from_tag(tag_html: str) -> str:
+    """从 HTML 片段的第一个 <img> 标签优先提取 2x srcset 或 src。"""
+    m_img = re.search(r"<img\b[^>]*>", tag_html or "", re.S)
+    img_tag = m_img.group(0) if m_img else (tag_html or "")
+    m_srcset = re.search(r'srcset="([^"]+)"', img_tag)
+    if m_srcset:
+        parts = [p.strip().split()[0] for p in m_srcset.group(1).split(",") if p.strip()]
+        if parts:
+            return parts[-1]
+    m_src = re.search(r'src="([^"]+)"', img_tag)
+    return m_src.group(1) if m_src else ""
+
+
+def _upgrade_bwiki_thumb_url(url: str, *, prefer_full: bool = False) -> tuple[str, str]:
+    """将小尺寸 BWIKI 缩略图升级为高清/原图链接，并返回 (首选URL, 回退URL)。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return "", ""
+    if "/images/zmd/thumb/" in raw:
+        m = re.match(r"^(https?://[^/]+/images/zmd)/thumb/([0-9a-f]/[0-9a-f]{2}/[^/]+)/\d+px-[^/]+$", raw)
+        if m:
+            full_url = f"{m.group(1)}/{m.group(2)}"
+            if prefer_full:
+                return full_url, raw
+            # 小图（20px/30px）放大或使用原图
+            px_m = re.search(r"/(\d+)px-", raw)
+            if px_m and int(px_m.group(1)) <= 70:
+                return full_url, raw
+    return raw, raw
+
+
+def parse_bwiki_operator_index(html: str) -> list[dict[str, Any]]:
+    """解析 BWIKI《干员图鉴》prop=text HTML，提取干员基础属性与头像。"""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in re.finditer(r'<div class="zmd-icon divsort"([^>]*)>(.*?)</div>', html or "", re.S):
+        attrs_str, inner = m.group(1), m.group(2)
+        attrs = dict(re.findall(r'data-param(\d+)="([^"]*)"', attrs_str))
+        m_title = re.search(r'title="([^"]+)"', inner)
+        if not m_title:
+            continue
+        name = clean_cjk_name(m_title.group(1))
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        rar_str = attrs.get("1", "5星")
+        rar_num = _RARITY_COLOR_MAP.get(rar_str, 5)
+        m_av = re.search(r'<img[^>]*alt="[^"]*头像[^"]*"[^>]*>', inner)
+        img_url = _extract_img_url_from_tag(m_av.group(0) if m_av else inner)
+        items.append(
+            {
+                "name": name,
+                "rarity_str": rar_str,
+                "rarity": rar_num,
+                "op_class": attrs.get("2", ""),
+                "element": attrs.get("3", ""),
+                "tags": [t.strip() for t in re.split(r"[、,，]+", attrs.get("4", "")) if t.strip()],
+                "faction": attrs.get("5", ""),
+                "weapon_type": attrs.get("11", ""),
+                "main_stat": attrs.get("12", ""),
+                "sub_stat": attrs.get("13", ""),
+                "icon_url": img_url,
+            }
+        )
+    return items
+
+
+def fetch_bwiki_operator_index(*, proxy: str | None = None, timeout: float = 20.0) -> list[dict[str, Any]]:
+    data = bwiki_get_json(
+        {"action": "parse", "page": "干员图鉴", "prop": "text"},
+        proxy=proxy,
+        timeout=timeout,
+    )
+    html = ((data.get("parse") or {}).get("text") or {}).get("*", "")
+    return parse_bwiki_operator_index(html)
+
+
+def fetch_bwiki_catalog(*, proxy: str | None = None, timeout: float = 20.0) -> list[dict[str, Any]]:
+    """阶段一目录合并：结合 Category:干员 修订指纹与《干员图鉴》属性面板。"""
+    revs = fetch_bwiki_operator_revisions(proxy=proxy, timeout=timeout)
+    try:
+        idx_list = fetch_bwiki_operator_index(proxy=proxy, timeout=timeout)
+    except Exception:
+        idx_list = []
+
+    by_name: dict[str, dict[str, Any]] = {it["name"]: dict(it) for it in idx_list}
+    merged: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for name, rev in revs.items():
+        base = dict(by_name.get(name) or {"name": name, "rarity": 6 if name == "管理员" else 5})
+        base["entry_id"] = rev.get("pageid") or name
+        base["update_at"] = rev.get("update_at") or ""
+        merged.append(base)
+        seen.add(name)
+
+    for it in idx_list:
+        if it["name"] not in seen:
+            entry = dict(it)
+            entry.setdefault("entry_id", it["name"])
+            entry.setdefault("update_at", "")
+            merged.append(entry)
+
+    return merged
+
+
+def parse_bwiki_weapons_index(html: str) -> list[dict[str, Any]]:
+    """解析 BWIKI《武器图鉴》prop=text HTML（使用 data-param1 行选择器覆盖全部 77 把武器）。"""
+    items: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for m in re.finditer(r"<tr[^>]*data-param1=[^>]*>.*?</tr>", html or "", re.S):
+        tr = m.group(0)
+        tds = [
+            re.sub(r"\s+", " ", clean_html_text(td)).strip()
+            for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+        ]
+        if len(tds) < 7:
+            continue
+        name = clean_cjk_name(tds[1])
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        rar_str = tds[2]
+        rar_num = _RARITY_COLOR_MAP.get(rar_str, 5)
+        stat3_full = tds[6]
+        essence_prefix = stat3_full.split("·", 1)[0].strip() if "·" in stat3_full else stat3_full
+        img_url = _extract_img_url_from_tag(tr)
+        items.append(
+            {
+                "name": name,
+                "rarity_str": rar_str,
+                "rarity": rar_num,
+                "weapon_type": tds[3],
+                "stat1": tds[4],
+                "stat2": tds[5],
+                "stat3": stat3_full,
+                "essence_prefix": essence_prefix,
+                "icon_url": img_url,
+            }
+        )
+    return items
+
+
+def fetch_bwiki_weapons_index(*, proxy: str | None = None, timeout: float = 20.0) -> list[dict[str, Any]]:
+    data = bwiki_get_json(
+        {"action": "parse", "page": "武器图鉴", "prop": "text"},
+        proxy=proxy,
+        timeout=timeout,
+    )
+    html = ((data.get("parse") or {}).get("text") or {}).get("*", "")
+    return parse_bwiki_weapons_index(html)
+
+
+def parse_bwiki_gear_index(html: str) -> dict[str, Any]:
+    """解析 BWIKI《装备图鉴》prop=text HTML，提取套装中文效果与全部散件装备信息。"""
+    sets_by_name: dict[str, dict[str, Any]] = {}
+    pieces_by_name: dict[str, dict[str, Any]] = {}
+
+    for m in re.finditer(r"<tr[^>]*data-param1=[^>]*>.*?</tr>", html or "", re.S):
+        tr = m.group(0)
+        tds = [
+            re.sub(r"\s+", " ", clean_html_text(td)).strip()
+            for td in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)
+        ]
+        if len(tds) < 10:
+            continue
+        piece_name = clean_cjk_name(tds[0])
+        rar_str = tds[1]
+        slot = tds[2]
+        set_name = clean_cjk_name(tds[3])
+        main_stat = tds[5]
+        attrs = [x for x in (tds[6], tds[7], tds[8]) if x and x != "-"]
+        set_eff = re.sub(r"^3件套组效果[:：]\s*", "", tds[9]).strip()
+        img_url = _extract_img_url_from_tag(tr)
+
+        if piece_name:
+            pieces_by_name[piece_name] = {
+                "name": piece_name,
+                "rarity": _RARITY_COLOR_MAP.get(rar_str, 5),
+                "slot": slot,
+                "set_name": set_name,
+                "main_stat": main_stat,
+                "attrs": attrs,
+                "icon_url": img_url,
+            }
+        if set_name:
+            entry = sets_by_name.setdefault(
+                set_name,
+                {
+                    "name": set_name,
+                    "three_pc": "",
+                    "icon_url": img_url,
+                    "pieces": [],
+                },
+            )
+            if set_eff and not entry["three_pc"]:
+                entry["three_pc"] = set_eff
+            if img_url and not entry["icon_url"]:
+                entry["icon_url"] = img_url
+            if piece_name:
+                entry["pieces"].append(pieces_by_name[piece_name])
+
+    return {"sets_by_name": sets_by_name, "pieces_by_name": pieces_by_name}
+
+
+def fetch_bwiki_gear_index(*, proxy: str | None = None, timeout: float = 20.0) -> dict[str, Any]:
+    data = bwiki_get_json(
+        {"action": "parse", "page": "装备图鉴", "prop": "text"},
+        proxy=proxy,
+        timeout=timeout,
+    )
+    html = ((data.get("parse") or {}).get("text") or {}).get("*", "")
+    return parse_bwiki_gear_index(html)
+
+
+def _extract_operator_template_fields(wikitext: str) -> dict[str, str]:
+    """按行首 |key= 切分 {{干员|...}} 模板，正确保留跨行描述字段。"""
+    fields: dict[str, str] = {}
+    current_key: str | None = None
+    buf: list[str] = []
+
+    in_template = False
+    for line in (wikitext or "").splitlines():
+        stripped = line.strip()
+        if not in_template:
+            if stripped.startswith("{{干员"):
+                in_template = True
+            continue
+        if stripped == "}}" and current_key is not None:
+            fields[current_key] = "\n".join(buf).strip()
+            break
+
+        m_kv = re.match(r"^\|([^=|{}]+)=(.*)$", line)
+        if m_kv:
+            if current_key is not None:
+                fields[current_key] = "\n".join(buf).strip()
+            current_key = m_kv.group(1).strip()
+            buf = [m_kv.group(2).rstrip()]
+        elif current_key is not None:
+            buf.append(line)
+
+    if current_key is not None and current_key not in fields:
+        fields[current_key] = "\n".join(buf).strip()
+    return fields
+
+
+def parse_bwiki_operator_wikitext(wikitext: str) -> dict[str, Any]:
+    """解析 BWIKI 干员页 Wikitext，提取基础档案、技能、天赋、潜能与养成材料。"""
+    kv = _extract_operator_template_fields(wikitext)
+    if not kv:
+        return {}
+
+    rar_raw = kv.get("稀有度", "")
+    rar_num = 6 if "6" in rar_raw else (4 if "4" in rar_raw else 5)
+
+    # 简评：优先取人事简述首段非引用正文
+    summary_raw = clean_wikitext_markup(kv.get("人事简述", ""))
+    summary_lines = [ln for ln in summary_raw.splitlines() if ln and not ln.startswith("——")]
+    role_comment = summary_lines[0] if summary_lines else ""
+    if len(role_comment) > 95:
+        role_comment = role_comment[:93] + "…"
+
+    # 潜能 1~5
+    potentials: list[dict[str, Any]] = []
+    for idx in range(1, 6):
+        p_name = clean_wikitext_markup(kv.get(f"潜能{idx}", ""))
+        p_desc = clean_wikitext_markup(kv.get(f"潜能{idx}描述", "")).replace("\n", " ")
+        if len(p_desc) > 85:
+            p_desc = p_desc[:83] + "…"
+        potentials.append(
+            {
+                "node": f"{idx}潜",
+                "node_num": idx,
+                "title": p_name or f"潜能 {idx}",
+                "summary": p_desc,
+                "recommended": False,
+            }
+        )
+
+    # 天赋 1~2（优先取最高非空阶段）
+    talents: list[dict[str, str]] = []
+    for t_idx in (1, 2):
+        t_name = clean_wikitext_markup(kv.get(f"天赋{t_idx}", ""))
+        t_desc = ""
+        for stage in (3, 2, 1):
+            cand = clean_wikitext_markup(kv.get(f"天赋{t_idx}阶段{stage}", "")).replace("\n", " ")
+            if cand:
+                t_desc = cand
+                break
+        if t_name:
+            if len(t_desc) > 95:
+                t_desc = t_desc[:93] + "…"
+            talents.append({"name": t_name, "summary": t_desc})
+
+    # 4 项技能及连携技触发条件
+    combo_desc = clean_wikitext_markup(kv.get("连携技描述", ""))
+    combo_lines = [ln for ln in combo_desc.splitlines() if ln]
+    combo_trigger = combo_lines[0] if combo_lines else ""
+    if len(combo_trigger) > 85:
+        combo_trigger = combo_trigger[:83] + "…"
+
+    skills_by_slot = {
+        "Basic Attack": clean_wikitext_markup(kv.get("普攻名称", "")) or "普通攻击",
+        "Battle Skill": clean_wikitext_markup(kv.get("战技名称", "")) or "战技",
+        "Combo Skill": clean_wikitext_markup(kv.get("连携技名称", "")) or "连携技",
+        "Ultimate": clean_wikitext_markup(kv.get("终结技名称", "")) or "终结技",
+    }
+
+    def _split_mats(raw: str) -> list[str]:
+        cleaned = clean_wikitext_markup(raw)
+        return [x.strip() for x in re.split(r"[,，、/]+", cleaned) if x.strip()]
+
+    elite_mats = _split_mats(kv.get("干员精英化地图材料", "")) + _split_mats(kv.get("干员精英化副本材料", ""))
+    mastery_sources = [
+        ("普攻", _split_mats(kv.get("普攻专精地图材料", "")) + _split_mats(kv.get("普攻专精副本材料", ""))),
+        ("战技", _split_mats(kv.get("战技专精地图材料", "")) + _split_mats(kv.get("战技专精副本材料", ""))),
+        ("连携", _split_mats(kv.get("连携技专精地图材料", "")) + _split_mats(kv.get("连携技专精副本材料", ""))),
+        ("终结技", _split_mats(kv.get("终结技专精地图材料", "")) + _split_mats(kv.get("终结技专精副本材料", ""))),
+    ]
+
+    return {
+        "name": clean_cjk_name(kv.get("干员代号", "")),
+        "rarity": rar_num,
+        "op_class": clean_wikitext_markup(kv.get("职业", "")),
+        "element": clean_wikitext_markup(kv.get("属性", "")),
+        "weapon_type": clean_wikitext_markup(kv.get("武器", "")),
+        "tags": _split_mats(kv.get("TAG", "")),
+        "faction": clean_wikitext_markup(kv.get("阵营", "")),
+        "release_date": clean_wikitext_markup(kv.get("实装日期", "")),
+        "main_stat": clean_wikitext_markup(kv.get("主属性", "")),
+        "sub_stat": clean_wikitext_markup(kv.get("副属性", "")),
+        "role_comment": role_comment,
+        "potentials": potentials,
+        "talents": talents,
+        "skills_by_slot": skills_by_slot,
+        "combo_trigger": combo_trigger,
+        "elite_mats": elite_mats,
+        "mastery_sources": mastery_sources,
+    }
+
+
+def parse_bwiki_operator_images(html: str, char_name: str = "") -> dict[str, Any]:
+    """从 BWIKI 干员页 prop=text HTML 中提取立绘、图标与物品图片 URL 映射。"""
+    alt_map: dict[str, str] = {}
+    item_icons: dict[str, str] = {}
+    for m in re.finditer(r'<img[^>]*alt="([^"]*)"[^>]*>', html or "", re.S):
+        tag = m.group(0)
+        raw_alt = re.sub(r"\.png$", "", str(m.group(1) or "").strip(), flags=re.I).strip()
+        src = _extract_img_url_from_tag(tag)
+        if not raw_alt or not src:
+            continue
+        if raw_alt.startswith(("物品 ", "物品_")):
+            item_key = clean_cjk_name(raw_alt[3:])
+            if item_key and item_key not in item_icons:
+                item_icons[item_key] = src
+        key = clean_cjk_name(raw_alt)
+        if key and key not in alt_map:
+            alt_map[key] = src
+
+    portrait_url = ""
+    for cand in (f"{char_name}立绘", "立绘", f"{char_name}全身"):
+        if cand in alt_map:
+            portrait_url = alt_map[cand]
+            break
+    if not portrait_url:
+        for k, v in alt_map.items():
+            if "立绘" in k:
+                portrait_url = v
+                break
+
+    return {
+        "alt_map": alt_map,
+        "portrait_url": portrait_url,
+        "item_icons": item_icons,
+    }
+
+
+def fetch_bwiki_operator_detail(
+    char_name: str,
+    *,
+    proxy: str | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    """单次请求获取 BWIKI 干员页 Wikitext 与渲染 HTML，减少频控压力。"""
+    page_title = char_name
+    for _ in range(2):
+        data = bwiki_get_json(
+            {"action": "parse", "page": page_title, "prop": "wikitext|text"},
+            proxy=proxy,
+            timeout=timeout,
+        )
+        parse_obj = data.get("parse") or {}
+        wt = (parse_obj.get("wikitext") or {}).get("*", "")
+        html = (parse_obj.get("text") or {}).get("*", "")
+        if not wt:
+            return {}
+        redir = re.match(r"#重定向\s*\[\[([^\]]+)\]\]", wt.strip())
+        if redir:
+            page_title = redir.group(1).strip()
+            continue
+        parsed = parse_bwiki_operator_wikitext(wt)
+        imgs = parse_bwiki_operator_images(html, char_name=parsed.get("name") or char_name)
+        parsed["images"] = imgs
+        return parsed
+    return {}
+
+
+# ==================== Layer B: Prydwen Endfield RSC ====================
+
+
+def parse_prydwen_endfield_slugs(html: str) -> list[str]:
+    """从 Prydwen Endfield 目录页提取有效角色 slug（过滤时间戳哈希路径）。"""
+    raw = set(re.findall(r"/arknights-endfield/characters/([a-z0-9-]+)", html or ""))
+    return sorted(s for s in raw if not re.match(r"^\d{10,}-", s))
+
+
+def fetch_prydwen_endfield_slugs(*, proxy: str | None = None, timeout: float = 20.0) -> list[str]:
+    html = http_get_text(
+        PRYDWEN_CHARS_URL,
+        headers={"Referer": "https://www.prydwen.gg/"},
+        proxy=proxy,
+        timeout=timeout,
+    )
+    return parse_prydwen_endfield_slugs(html)
+
+
+def _extract_rsc_payload_text(html: str) -> str:
+    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', html or "", re.S)
+    parts: list[str] = []
+    for chunk in chunks:
+        try:
+            parts.append(json.loads(f'"{chunk}"'))
+        except Exception:
+            parts.append(chunk)
+    return "".join(parts)
+
+
+def parse_prydwen_endfield_rsc(html: str) -> dict[str, Any]:
+    """纯离线解析 Prydwen Endfield 角色详情页 SSR/RSC 载荷。"""
+    full_rsc = _extract_rsc_payload_text(html)
+    if not full_rsc:
+        return {}
+
+    rsc_lines: dict[str, str] = {}
+    parsed_roots: list[Any] = []
+    for line in full_rsc.split("\n"):
+        if ":" not in line:
+            continue
+        lid, rest = line.split(":", 1)
+        rsc_lines[lid.strip()] = rest
+        if len(rest) > 200 and rest.startswith(("[", "{")):
+            try:
+                parsed_roots.append(json.loads(rest))
+            except Exception:
+                continue
+
+    global_data: dict[str, Any] = {}
+    char_bundle: dict[str, Any] = {}
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if not global_data and "characters" in node and "weapons" in node and "gearSets" in node:
+                global_data.update(node)
+            if not char_bundle and "weaponRecs" in node and "gearSetRecs" in node:
+                char_bundle.update(node)
+            for v in node.values():
+                _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                _walk(item)
+
+    for root in parsed_roots:
+        _walk(root)
+
+    if not char_bundle:
+        return {}
+
+    def _resolve_ref(val: Any) -> str:
+        if isinstance(val, str) and val.startswith("$") and val != "$undefined" and len(val) <= 8:
+            return rsc_lines.get(val[1:], "")
+        return "" if val in (None, "$undefined") else str(val)
+
+    character_obj = char_bundle.get("character") or {}
+    endgame_raw = _resolve_ref(character_obj.get("endgameStats"))
+    endgame_items: list[dict[str, str]] = []
+    for li in re.findall(r"<li>(.*?)</li>", endgame_raw, flags=re.I | re.S):
+        txt = clean_html_text(li).replace("\n", " ").strip()
+        if ":" in txt:
+            lbl, val = txt.split(":", 1)
+            val = re.sub(r"\s*\([^)]+\)", "", val).strip()
+            endgame_items.append({"label": lbl.strip(), "value": val, "sub": "实战毕业参考"})
+
+    return {
+        "character": character_obj,
+        "tierRatings": char_bundle.get("tierRatings") or [],
+        "weaponRecs": char_bundle.get("weaponRecs") or [],
+        "gearSetRecs": char_bundle.get("gearSetRecs") or [],
+        "skillOrders": char_bundle.get("skillOrders") or [],
+        "teams": char_bundle.get("teams") or [],
+        "teamSetup": char_bundle.get("teamSetup"),
+        "teamRotations": char_bundle.get("teamRotations") or [],
+        "synergies": char_bundle.get("synergies") or [],
+        "dupeCalcs": char_bundle.get("dupeCalcs") or {},
+        "altPieces": char_bundle.get("altPieces") or [],
+        "endgameItems": endgame_items,
+        "global_characters": global_data.get("characters") or [],
+        "global_weapons": global_data.get("weapons") or [],
+        "global_gear_sets": global_data.get("gearSets") or [],
+        "global_gear_pieces": global_data.get("gearPieces") or [],
+    }
+
+
+def fetch_prydwen_endfield_character(
+    slug: str,
+    *,
+    proxy: str | None = None,
+    timeout: float = 20.0,
+) -> dict[str, Any]:
+    url = PRYDWEN_CHAR_URL.format(slug=slug)
+    html = http_get_text(
+        url,
+        headers={"Referer": "https://www.prydwen.gg/"},
+        proxy=proxy,
+        timeout=timeout,
+    )
+    return parse_prydwen_endfield_rsc(html)
+
+
+# ==================== Zero-Token Translation & Assembly ====================
+
+
+def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
+    """确定性词条表达式翻译（最长键优先、忽略大小写替换），零 LLM Token 消耗。"""
+    text = str(expr or "").strip()
+    if not text:
+        return ""
+    stat_map: dict[str, str] = terms.get("stats") or {}
+    text = re.sub(r"\s*>=\s*", " ≥ ", text)
+    text = re.sub(r"\s*>\s*", " > ", text)
+    text = re.sub(r"\s*=\s*", " = ", text)
+    for en_key in sorted(stat_map.keys(), key=len, reverse=True):
+        zh_val = stat_map[en_key]
+        pattern = re.compile(r"(?<![A-Za-z])" + re.escape(en_key) + r"(?![A-Za-z%])", re.I)
+        text = pattern.sub(zh_val, text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _strip_bwiki_stat_tier(stat_label: str) -> str:
+    return re.sub(r"(?:提升)?·(?:大|中|小)$", "", str(stat_label or "")).strip()
+
+
+def build_endfield_dictionaries(
+    bwiki_catalog: list[dict[str, Any]],
+    bwiki_weapons: list[dict[str, Any]],
+    bwiki_gear: dict[str, Any],
+    terms: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """构建零 Token 中英实体与结构指纹词典。"""
+    terms = terms or {}
+    op_by_name = {op["name"]: op for op in bwiki_catalog if op.get("name")}
+    wp_by_name = {w["name"]: w for w in bwiki_weapons if w.get("name")}
+
+    # 结构指纹索引：(rarity, weapon_type_zh, stat1_base, stat2_base) -> list[weapon]
+    wp_by_fp: dict[tuple[int, str, str, str], list[dict[str, Any]]] = {}
+    for w in bwiki_weapons:
+        fp = (
+            int(w.get("rarity") or 5),
+            str(w.get("weapon_type") or ""),
+            _strip_bwiki_stat_tier(w.get("stat1", "")),
+            _strip_bwiki_stat_tier(w.get("stat2", "")),
+        )
+        wp_by_fp.setdefault(fp, []).append(w)
+
+    char_en_to_zh: dict[str, str] = {}
+    for k, zh in (terms.get("character_overrides") or {}).items():
+        char_en_to_zh[norm_token(k)] = clean_cjk_name(zh)
+
+    wp_en_to_zh: dict[str, str] = {}
+    for k, zh in (terms.get("weapon_overrides") or {}).items():
+        wp_en_to_zh[norm_token(k)] = clean_cjk_name(zh)
+
+    set_en_to_zh: dict[str, str] = {}
+    for k, zh in (terms.get("gear_sets") or {}).items():
+        set_en_to_zh[norm_token(k)] = clean_cjk_name(zh)
+
+    return {
+        "op_by_name": op_by_name,
+        "wp_by_name": wp_by_name,
+        "wp_by_fp": wp_by_fp,
+        "gear_sets_by_name": (bwiki_gear or {}).get("sets_by_name") or {},
+        "gear_pieces_by_name": (bwiki_gear or {}).get("pieces_by_name") or {},
+        "char_en_to_zh": char_en_to_zh,
+        "wp_en_to_zh": wp_en_to_zh,
+        "set_en_to_zh": set_en_to_zh,
+    }
+
+
+def resolve_prydwen_slug(
+    char_name: str,
+    bwiki_op: dict[str, Any],
+    prydwen_slugs: list[str],
+    terms: dict[str, Any],
+) -> str:
+    """根据干员中文名在 Prydwen 目录匹配对应 slug。"""
+    if not prydwen_slugs:
+        return ""
+    slug_set = set(prydwen_slugs)
+    target = clean_cjk_name(char_name)
+    for k, zh in (terms.get("character_overrides") or {}).items():
+        if clean_cjk_name(zh) == target:
+            cand = k.lower().replace(" ", "-")
+            if cand in slug_set:
+                return cand
+    norm_slugs = {norm_token(s): s for s in prydwen_slugs}
+    for k, zh in (terms.get("character_overrides") or {}).items():
+        if clean_cjk_name(zh) == target and norm_token(k) in norm_slugs:
+            return norm_slugs[norm_token(k)]
+    return ""
+
+
+def _resolve_weapon_zh(
+    en_name: str,
+    g_wp: dict[str, Any],
+    dicts: dict[str, Any],
+    terms: dict[str, Any],
+) -> dict[str, Any]:
+    """通过静态词典 + 结构指纹将 Prydwen 武器映射至 BWIKI 中文武器。"""
+    wp_by_name: dict[str, dict[str, Any]] = dicts.get("wp_by_name") or {}
+    wp_en_to_zh: dict[str, str] = dicts.get("wp_en_to_zh") or {}
+
+    zh_name = wp_en_to_zh.get(norm_token(en_name), "")
+    if zh_name and zh_name in wp_by_name:
+        return wp_by_name[zh_name]
+
+    # 结构指纹自动匹配兜底（适用于未来新增武器）
+    if g_wp:
+        rar = int(g_wp.get("Rarity") or 5)
+        wtype_zh = (terms.get("weapon_types") or {}).get(str(g_wp.get("Type") or ""), "")
+        s1_zh = translate_stat_expr(str(g_wp.get("Stat_1_Type") or ""), terms).replace("攻击力", "攻击")
+        s2_zh = translate_stat_expr(str(g_wp.get("Stat_2_Type") or ""), terms).replace("攻击力", "攻击")
+        s2_zh = s2_zh.replace("生命值", "生命")
+        fp = (rar, wtype_zh, s1_zh, s2_zh)
+        cands = (dicts.get("wp_by_fp") or {}).get(fp) or []
+        if len(cands) == 1:
+            return cands[0]
+
+    return {"name": zh_name or en_name}
+
+
+def _resolve_operator_info(
+    slug_or_name: str,
+    dicts: dict[str, Any],
+    global_chars_by_slug: dict[str, dict[str, Any]],
+    terms: dict[str, Any],
+) -> dict[str, Any]:
+    raw = str(slug_or_name or "").strip()
+    g_char = global_chars_by_slug.get(raw) or {}
+    en_name = str(g_char.get("name") or raw).strip()
+
+    char_en_to_zh: dict[str, str] = dicts.get("char_en_to_zh") or {}
+    zh_name = (
+        char_en_to_zh.get(norm_token(raw))
+        or char_en_to_zh.get(norm_token(en_name))
+        or clean_cjk_name(raw)
+    )
+    b_op = (dicts.get("op_by_name") or {}).get(zh_name) or {}
+    op_cls = b_op.get("op_class") or (terms.get("classes") or {}).get(str(g_char.get("class") or ""), "")
+    elem = b_op.get("element") or (terms.get("elements") or {}).get(str(g_char.get("element") or ""), "")
+    role = " · ".join(x for x in (op_cls, elem) if x) or "协同干员"
+    avatar_url = b_op.get("icon_url") or str(g_char.get("smallImage") or "")
+    return {
+        "name": zh_name,
+        "role": role,
+        "avatar_url": avatar_url,
+    }
+
+
+def _asset_referer(url: str) -> str:
+    if "prydwen.gg" in url:
+        return "https://www.prydwen.gg/"
+    return BWIKI_REFERER
+
+
+def _download_image_png(
+    url: str,
+    dest_path: Path,
+    *,
+    fallback_url: str = "",
+    referer: str = BWIKI_REFERER,
+    proxy: str | None = None,
+    timeout: float = 20.0,
+) -> bool:
+    if not url and not fallback_url:
+        return False
+    if dest_path.is_file() and dest_path.stat().st_size > 0:
+        return True
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    opener = build_opener(proxy)
+    for candidate in [u for u in (url, fallback_url) if u]:
+        try:
+            req = urllib.request.Request(
+                candidate,
+                headers={"User-Agent": DEFAULT_UA, "Referer": referer or _asset_referer(candidate)},
+            )
+            with opener.open(req, timeout=timeout) as resp:
+                raw = resp.read()
+            with Image.open(io.BytesIO(raw)) as im:
+                if im.mode not in ("RGB", "RGBA"):
+                    im = im.convert("RGBA")
+                im.save(dest_path, format="PNG")
+            if dest_path.is_file() and dest_path.stat().st_size > 0:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def _localize_asset(
+    url: str,
+    rel_path: str,
+    game_paths: GameRuntimePaths | None,
+    *,
+    prefer_full: bool = False,
+    proxy: str | None = None,
+) -> str:
+    if not url or game_paths is None:
+        return ""
+    primary, fallback = _upgrade_bwiki_thumb_url(url, prefer_full=prefer_full)
+    dest = game_paths.data_dir / rel_path
+    ok = _download_image_png(
+        primary,
+        dest,
+        fallback_url=fallback if fallback != primary else "",
+        referer=_asset_referer(primary),
+        proxy=proxy,
+    )
+    return rel_path if ok else ""
+
+
+def _infer_material_rarity(name: str) -> int:
+    for r, kws in _MATERIAL_RARITY_KEYWORDS:
+        if any(k in (name or "") for k in kws):
+            return r
+    return 4
+
+
+def _parse_pct_float(val: Any) -> float:
+    m = re.search(r"(\d+(?:\.\d+)?)", str(val or ""))
+    return float(m.group(1)) if m else 0.0
+
+
+def _localize_gear_piece_name(raw_piece: str, dicts: dict[str, Any], terms: dict[str, Any]) -> dict[str, Any]:
+    """将 Prydwen 推荐散件英文名翻译/匹配为中文装备名与图标。"""
+    piece_str = str(raw_piece or "").strip()
+    g_pieces = dicts.get("gear_pieces_by_name") or {}
+    set_en_to_zh: dict[str, str] = dicts.get("set_en_to_zh") or {}
+    slot_map: dict[str, str] = terms.get("gear_slot_types") or {}
+
+    # 匹配所属套装中文名
+    matched_set = ""
+    for en_set, zh_set in sorted(set_en_to_zh.items(), key=lambda x: len(x[0]), reverse=True):
+        if en_set and en_set in norm_token(piece_str):
+            matched_set = zh_set
+            break
+
+    # 检测部位关键词
+    slot_zh = ""
+    low = piece_str.lower()
+    if any(k in low for k in ("armor", "heavy", "light", "suit", "coat", "plate", "cuirass", "vest")):
+        slot_zh = "护甲"
+    elif any(k in low for k in ("glove", "gauntlet", "fist", "hand", "sleeve", "bracer")):
+        slot_zh = "护手"
+    elif any(k in low for k in ("calibrator", "chip", "kit", "lamp", "radar", "badge", "ring", "slab", "charm", "sensor")):
+        slot_zh = "配件"
+
+    if matched_set:
+        for gp in g_pieces.values():
+            if gp.get("set_name") == matched_set and (not slot_zh or gp.get("slot") == slot_zh):
+                return gp
+
+    display = f"{matched_set}{slot_zh or '组件'}" if matched_set else piece_str
+    for en_s, zh_s in slot_map.items():
+        if en_s.lower() in low and not matched_set:
+            display = f"{zh_s}散件"
+            break
+    return {"name": display, "slot": slot_zh or "装备", "set_name": matched_set, "icon_url": ""}
+
+
+def assemble_endfield_character(
+    catalog_op: dict[str, Any],
+    bwiki_detail: dict[str, Any] | None,
+    prydwen_data: dict[str, Any] | None,
+    dicts: dict[str, Any],
+    terms: dict[str, Any],
+    *,
+    template_hash: str = "",
+    catalog_update_at: str = "",
+    game_paths: GameRuntimePaths | None = None,
+    proxy: str | None = None,
+) -> tuple[dict[str, Any], str]:
+    """零 Token 合并 Layer A (BWIKI) + Layer B (Prydwen) 数据为终末地标准 JSON 与 KB Markdown。"""
+    bwiki_detail = bwiki_detail or {}
+    prydwen_data = prydwen_data or {}
+
+    char_name = clean_cjk_name(bwiki_detail.get("name") or catalog_op.get("name") or "")
+    sname = re.sub(r'[\\/:*?"<>|]+', "_", char_name).strip()
+    p_char = prydwen_data.get("character") or {}
+
+    rarity = int(bwiki_detail.get("rarity") or catalog_op.get("rarity") or p_char.get("rarity") or 5)
+    element = bwiki_detail.get("element") or catalog_op.get("element") or ""
+    if not element and p_char.get("element"):
+        element = (terms.get("elements") or {}).get(str(p_char["element"]), str(p_char["element"]))
+    element_key = (terms.get("element_key_map") or {}).get(element, "electric")
+
+    op_class = bwiki_detail.get("op_class") or catalog_op.get("op_class") or ""
+    if not op_class and p_char.get("class"):
+        op_class = (terms.get("classes") or {}).get(str(p_char["class"]), str(p_char["class"]))
+
+    weapon_type = bwiki_detail.get("weapon_type") or catalog_op.get("weapon_type") or ""
+    if not weapon_type and p_char.get("weaponType"):
+        weapon_type = (terms.get("weapon_types") or {}).get(str(p_char["weaponType"]), str(p_char["weaponType"]))
+
+    faction = bwiki_detail.get("faction") or catalog_op.get("faction") or "终末地工业"
+    main_stat = bwiki_detail.get("main_stat") or catalog_op.get("main_stat") or ""
+    sub_stat = bwiki_detail.get("sub_stat") or catalog_op.get("sub_stat") or ""
+    release_date = bwiki_detail.get("release_date") or ""
+    en_name = str(p_char.get("name") or "").upper()
+    if not en_name:
+        for k, zh in (terms.get("character_overrides") or {}).items():
+            if clean_cjk_name(zh) == char_name and " " in k or (k[:1].isupper() and clean_cjk_name(zh) == char_name):
+                en_name = k.upper()
+                break
+
+    # 定位标签（最多 3 个中文标签）
+    role_tags: list[str] = []
+    for tr in prydwen_data.get("tierRatings") or []:
+        cat = str(tr.get("category") or "").strip()
+        zh_cat = (terms.get("categories") or {}).get(cat)
+        if zh_cat and zh_cat not in role_tags:
+            role_tags.append(zh_cat)
+    for t in bwiki_detail.get("tags") or catalog_op.get("tags") or []:
+        if t and t not in role_tags:
+            role_tags.append(t)
+    for t in (op_class, element):
+        if t and t not in role_tags:
+            role_tags.append(t)
+    role_tags = role_tags[:3]
+
+    role_comment = bwiki_detail.get("role_comment") or ""
+
+    # 图片资产本地化
+    imgs = bwiki_detail.get("images") or {}
+    alt_map: dict[str, str] = imgs.get("alt_map") or {}
+    item_icons: dict[str, str] = imgs.get("item_icons") or {}
+
+    portrait_url = imgs.get("portrait_url") or catalog_op.get("icon_url") or str(p_char.get("thumbnailUrl") or "")
+    avatar_url = catalog_op.get("icon_url") or str(p_char.get("thumbnailUrl") or "") or portrait_url
+
+    portrait_local = _localize_asset(portrait_url, f"assets/chars/{sname}/portrait.png", game_paths, proxy=proxy)
+    avatar_local = _localize_asset(avatar_url, f"assets/chars/{sname}/avatar.png", game_paths, proxy=proxy)
+
+    el_hash = hashlib.md5(element.encode("utf-8")).hexdigest()[:8] if element else "none"
+    cls_hash = hashlib.md5(op_class.encode("utf-8")).hexdigest()[:8] if op_class else "none"
+    element_icon_local = _localize_asset(
+        alt_map.get(element, ""),
+        f"assets/shared/elem_{el_hash}.png",
+        game_paths,
+        prefer_full=True,
+        proxy=proxy,
+    )
+    class_icon_local = _localize_asset(
+        alt_map.get(op_class, ""),
+        f"assets/shared/class_{cls_hash}.png",
+        game_paths,
+        prefer_full=True,
+        proxy=proxy,
+    )
+
+    # 潜能 1~5 与关键节点标星
+    dupe_calcs = prydwen_data.get("dupeCalcs") or {}
+    rec_nodes: set[int] = set()
+    gains: list[tuple[int, float]] = []
+    for n in range(1, 6):
+        solo = float(dupe_calcs.get(f"Pot_{n}_solo") or 0.0)
+        team = float(dupe_calcs.get(f"Pot_{n}_team") or 0.0)
+        best = max(solo, team)
+        if best > 100.0:
+            gains.append((n, best - 100.0))
+    if gains:
+        # 计算相邻阶数增量，挑选提升最显著的 1~2 个潜能
+        prev_val = 0.0
+        deltas: list[tuple[int, float]] = []
+        for n, g in sorted(gains):
+            deltas.append((n, g - prev_val))
+            prev_val = g
+        deltas.sort(key=lambda x: x[1], reverse=True)
+        for n, delta in deltas[:2]:
+            if delta >= 3.5:
+                rec_nodes.add(n)
+
+    raw_pots = bwiki_detail.get("potentials") or []
+    if not rec_nodes and raw_pots:
+        kw_scores: list[tuple[int, int]] = []
+        for p in raw_pots:
+            desc = p.get("summary", "")
+            sc = sum(1 for kw in ("持续时间", "能量", "冷却", "技力", "暴击", "提高", "弹射", "+") if kw in desc)
+            kw_scores.append((int(p.get("node_num") or 0), sc))
+        kw_scores.sort(key=lambda x: (x[1], -x[0]), reverse=True)
+        for n, sc in kw_scores[:2]:
+            if n and sc > 0:
+                rec_nodes.add(n)
+    if not rec_nodes:
+        rec_nodes = {1, 3} if rarity >= 6 else {1, 2}
+
+    potentials: list[dict[str, Any]] = []
+    for idx in range(1, 6):
+        src = raw_pots[idx - 1] if idx - 1 < len(raw_pots) else {}
+        potentials.append(
+            {
+                "node": f"{idx}潜",
+                "node_num": idx,
+                "title": src.get("title") or f"潜能 {idx}",
+                "summary": src.get("summary") or "",
+                "recommended": idx in rec_nodes,
+            }
+        )
+    rec_str = " / ".join(f"{n}潜" for n in sorted(rec_nodes))
+    potential_summary = (
+        f"推荐关键潜能：{rec_str}（{'0潜机制完整，按抽取预算补强关键潜能' if rarity >= 6 else '日常抽取易补全关键潜能'}）。"
+    )
+
+    # 推荐武器与基质词条方向
+    global_weapons_by_name = {
+        norm_token(w.get("Name") or ""): w for w in (prydwen_data.get("global_weapons") or [])
+    }
+    weapon_items: list[dict[str, Any]] = []
+    seen_weapons: set[str] = set()
+    essence_stat1: list[str] = []
+    essence_stat2: list[str] = []
+    essence_prefixes: list[str] = []
+
+    for idx, wr in enumerate(prydwen_data.get("weaponRecs") or []):
+        en_wp = str(wr.get("Weapon") or "").strip()
+        if not en_wp or norm_token(en_wp) in seen_weapons:
+            continue
+        seen_weapons.add(norm_token(en_wp))
+        g_wp = global_weapons_by_name.get(norm_token(en_wp)) or {}
+        bw_wp = _resolve_weapon_zh(en_wp, g_wp, dicts, terms)
+        zh_wp = bw_wp.get("name") or en_wp
+        w_rar = int(bw_wp.get("rarity") or g_wp.get("Rarity") or (6 if idx == 0 and rarity == 6 else 5))
+        pct = _parse_pct_float(wr.get("Percentage_top") or wr.get("Percentage_bottom"))
+
+        arch_en = str(wr.get("Archetype") or "Default").strip()
+        arch_zh = (terms.get("archetypes") or {}).get(arch_en, "")
+        if idx == 0 and (pct >= 99.0 or w_rar == 6):
+            tier_label = f"首推武器 · {w_rar}★"
+        elif w_rar >= 6:
+            tier_label = f"6★优选 · {pct:.1f}%" if pct else "6★优选"
+        else:
+            tier_label = f"{w_rar}★替代 · {pct:.1f}%" if pct else f"{w_rar}★替代"
+
+        s1_zh = _strip_bwiki_stat_tier(bw_wp.get("stat1", "")) or translate_stat_expr(g_wp.get("Stat_1_Type", ""), terms)
+        s2_zh = _strip_bwiki_stat_tier(bw_wp.get("stat2", "")) or translate_stat_expr(g_wp.get("Stat_2_Type", ""), terms)
+        s3_zh = bw_wp.get("stat3") or ""
+        ess_p = bw_wp.get("essence_prefix") or ""
+        if s1_zh and s1_zh not in essence_stat1:
+            essence_stat1.append(s1_zh)
+        if s2_zh and s2_zh not in essence_stat2:
+            essence_stat2.append(s2_zh)
+        if ess_p and ess_p not in essence_prefixes:
+            essence_prefixes.append(ess_p)
+
+        atk_90 = str(g_wp.get("ATK") or "")
+        main_stat_txt = " / ".join(x for x in (s1_zh, s2_zh) if x)
+        note_parts = []
+        if arch_zh and arch_zh != "通用推荐":
+            note_parts.append(arch_zh)
+        if s3_zh:
+            note_parts.append(f"基质词条 {s3_zh}")
+        if pct and idx > 0:
+            note_parts.append(f"相对专武输出约 {pct:.1f}%")
+        if not note_parts:
+            note_parts.append(f"适配{op_class or '干员'}定位")
+
+        w_hash = hashlib.md5(zh_wp.encode("utf-8")).hexdigest()[:8]
+        w_icon_local = _localize_asset(
+            bw_wp.get("icon_url") or str(g_wp.get("image") or ""),
+            f"assets/shared/weapon_{w_hash}.png",
+            game_paths,
+            proxy=proxy,
+        )
+        weapon_items.append(
+            {
+                "name": zh_wp,
+                "rarity": w_rar,
+                "tier": tier_label,
+                "atk_90": atk_90,
+                "main_stat": main_stat_txt,
+                "note": " · ".join(note_parts),
+                "icon_local": w_icon_local,
+            }
+        )
+        if len(weapon_items) >= 4:
+            break
+
+    order_text = " > ".join(w["name"] for w in weapon_items[:3]) if weapon_items else "待补充"
+    ess_parts = []
+    if essence_stat1:
+        ess_parts.append("/".join(essence_stat1[:2]))
+    if essence_stat2:
+        ess_parts.append("/".join(essence_stat2[:2]))
+    if essence_prefixes:
+        ess_parts.append("/".join(essence_prefixes[:2]))
+    essence_guide = "推荐基质刷取方向：" + " · ".join(ess_parts) if ess_parts else "推荐基质方向：匹配主能力与对应伤害词条。"
+
+    # 技能加点顺序与图标
+    skill_name_map: dict[str, str] = terms.get("skills") or {}
+    bw_skill_titles = bwiki_detail.get("skills_by_slot") or {}
+    ordered_slots: list[str] = []
+    raw_so = str(((prydwen_data.get("skillOrders") or [{}])[0]).get("Order") or "")
+    if raw_so:
+        clean_so = clean_html_text(raw_so).replace("\n", " ")
+        for tok in re.split(r"\s*(?:>=|>|=|≥)\s*", clean_so):
+            t_clean = tok.strip()
+            if t_clean in skill_name_map and t_clean not in ordered_slots:
+                ordered_slots.append(t_clean)
+    for fb_slot in ("Ultimate", "Battle Skill", "Combo Skill", "Basic Attack"):
+        if fb_slot not in ordered_slots:
+            ordered_slots.append(fb_slot)
+
+    skill_priority: list[dict[str, Any]] = []
+    for idx, slot_en in enumerate(ordered_slots[:4], start=1):
+        slot_zh = skill_name_map.get(slot_en, slot_en)
+        sk_title = bw_skill_titles.get(slot_en) or slot_zh
+        sk_hash = hashlib.md5(sk_title.encode("utf-8")).hexdigest()[:8]
+        sk_icon_local = _localize_asset(
+            alt_map.get(sk_title, ""),
+            f"assets/chars/{sname}/skill_{sk_hash}.png",
+            game_paths,
+            prefer_full=True,
+            proxy=proxy,
+        )
+        skill_priority.append(
+            {
+                "slot": slot_zh,
+                "name": sk_title,
+                "rank": idx,
+                "level_target": _MASTERY_TARGETS_BY_RANK[min(idx - 1, len(_MASTERY_TARGETS_BY_RANK) - 1)],
+                "icon_local": sk_icon_local,
+            }
+        )
+    skill_prio_text = " > ".join(s["slot"] for s in skill_priority)
+
+    # 满级参考面板（优先 Prydwen endgameItems，否则回退 character.stats Lv.90 基础面板）
+    grad_items: list[dict[str, Any]] = []
+    for idx, eg in enumerate(prydwen_data.get("endgameItems") or []):
+        zh_lbl = translate_stat_expr(eg.get("label", ""), terms)
+        val_txt = str(eg.get("value") or "").strip()
+        if zh_lbl and val_txt:
+            grad_items.append({"label": zh_lbl, "value": val_txt, "sub": "实战毕业参考", "highlight": idx < 2})
+        if len(grad_items) >= 4:
+            break
+
+    p_stats = p_char.get("stats") or {}
+    if not grad_items and p_stats:
+        stat_key_map = {"Strength": "str_max", "Agility": "agi_max", "Intellect": "int_max", "Will": "will_max"}
+        ms_en = str(p_stats.get("main_stat") or "")
+        ss_en = str(p_stats.get("sub_stat") or "")
+        ms_zh = main_stat or translate_stat_expr(ms_en, terms)
+        ss_zh = sub_stat or translate_stat_expr(ss_en, terms)
+        ms_val = p_stats.get(stat_key_map.get(ms_en, ""), "")
+        ss_val = p_stats.get(stat_key_map.get(ss_en, ""), "")
+        if ms_zh and ms_val:
+            grad_items.append({"label": f"主能力 · {ms_zh}", "value": str(ms_val), "sub": "Lv.90 基础属性", "highlight": True})
+        if p_stats.get("atk_max"):
+            grad_items.append({"label": "Lv.90 基础攻击", "value": str(p_stats["atk_max"]), "sub": "不含武器与装备", "highlight": True})
+        if ss_zh and ss_val:
+            grad_items.append({"label": f"副能力 · {ss_zh}", "value": str(ss_val), "sub": "Lv.90 基础属性", "highlight": False})
+        if p_stats.get("hp_max"):
+            grad_items.append({"label": "Lv.90 基础生命", "value": str(p_stats["hp_max"]), "sub": "不含武器与装备", "highlight": False})
+
+    # 装备套装与散件推荐
+    gear_sets_by_name: dict[str, dict[str, Any]] = dicts.get("gear_sets_by_name") or {}
+    set_en_to_zh: dict[str, str] = dicts.get("set_en_to_zh") or {}
+
+    gear_sets: list[dict[str, Any]] = []
+    gear_pieces: list[dict[str, Any]] = []
+    seen_sets: set[str] = set()
+    seen_pieces: set[str] = set()
+
+    for idx, gr in enumerate(prydwen_data.get("gearSetRecs") or []):
+        en_set = str(gr.get("Set") or "").strip()
+        is_none_set = not en_set or en_set.lower() in ("none", "no set", "rainbow", "n/a", "-")
+        zh_set = "" if is_none_set else set_en_to_zh.get(norm_token(en_set), en_set)
+
+        if not is_none_set and norm_token(en_set) not in seen_sets and len(gear_sets) < 2:
+            seen_sets.add(norm_token(en_set))
+            bw_set = gear_sets_by_name.get(zh_set) or {}
+            eff_zh = bw_set.get("three_pc") or ""
+            if len(eff_zh) > 95:
+                eff_zh = eff_zh[:93] + "…"
+            s_hash = hashlib.md5(zh_set.encode("utf-8")).hexdigest()[:8]
+            s_icon = _localize_asset(
+                bw_set.get("icon_url", ""),
+                f"assets/shared/gearset_{s_hash}.png",
+                game_paths,
+                proxy=proxy,
+            )
+            perc_team = _parse_pct_float(gr.get("Perc_team") or gr.get("Perc_solo"))
+            tag_txt = (
+                f"3件套首选 · {perc_team:.0f}%"
+                if len(gear_sets) == 0 and perc_team
+                else ("3件套首选" if len(gear_sets) == 0 else "备选套装")
+            )
+            gear_sets.append(
+                {
+                    "name": zh_set,
+                    "tag": tag_txt,
+                    "three_pc": eff_zh or "匹配干员核心输出/辅助循环的 3 件套方案。",
+                    "icon_local": s_icon,
+                }
+            )
+
+        # 解析推荐具体 3 件装备散件（如 Gear 字段）
+        raw_gear_list = str(gr.get("Gear") or "")
+        for p_tok in [x.strip() for x in raw_gear_list.split(",") if x.strip()]:
+            p_info = _localize_gear_piece_name(p_tok, dicts, terms)
+            p_name = p_info["name"]
+            if not p_name or p_name in seen_pieces or len(gear_pieces) >= 4:
+                continue
+            seen_pieces.add(p_name)
+            p_hash = hashlib.md5(p_name.encode("utf-8")).hexdigest()[:8]
+            p_icon = _localize_asset(
+                p_info.get("icon_url", ""),
+                f"assets/shared/gearpiece_{p_hash}.png",
+                game_paths,
+                proxy=proxy,
+            )
+            gear_pieces.append(
+                {
+                    "name": p_name,
+                    "slot": p_info.get("slot") or "装备",
+                    "set_name": p_info.get("set_name") or zh_set or "散件",
+                    "icon_local": p_icon,
+                }
+            )
+
+    # 词条培养优先级方向（规范化简写避免“攻击”与“攻击力”重复）
+    _stat_alias = {"攻击": "攻击力", "生命": "生命值", "防御": "防御力", "暴击": "暴击率"}
+    stat_focus: list[str] = []
+    for cand in (main_stat, sub_stat, *(essence_stat2[:2]), "攻击力", "暴击率", "终结技充能效率"):
+        norm_cand = _stat_alias.get(cand, cand)
+        if norm_cand and norm_cand not in stat_focus:
+            stat_focus.append(norm_cand)
+        if len(stat_focus) >= 5:
+            break
+
+    # 4 人连携配队
+    global_chars_by_slug = {str(c.get("slug") or ""): c for c in (prydwen_data.get("global_characters") or [])}
+    team_items: list[dict[str, Any]] = []
+    seen_team_keys: set[tuple[str, ...]] = set()
+
+    def _add_team(member_entries: list[tuple[str, str]], tag: str, note: str) -> None:
+        resolved_members: list[dict[str, Any]] = []
+        for slug_or_name, wp_en in member_entries:
+            if not slug_or_name:
+                continue
+            info = _resolve_operator_info(slug_or_name, dicts, global_chars_by_slug, terms)
+            m_sname = re.sub(r'[\\/:*?"<>|]+', "_", info["name"]).strip()
+            av_local = _localize_asset(
+                info["avatar_url"],
+                f"assets/chars/{m_sname}/avatar.png",
+                game_paths,
+                proxy=proxy,
+            )
+            wp_zh = ""
+            if wp_en:
+                wp_zh = (dicts.get("wp_en_to_zh") or {}).get(norm_token(wp_en), wp_en)
+            resolved_members.append(
+                {
+                    "name": info["name"],
+                    "role": info["role"],
+                    "weapon": wp_zh,
+                    "avatar_local": av_local,
+                }
+            )
+
+        # 当前干员置于首位，严格保留最多 4 名队友
+        resolved_members.sort(key=lambda m: 0 if m["name"] == char_name else 1)
+        resolved_members = resolved_members[:4]
+        if len(resolved_members) < 2:
+            return
+        t_key = tuple(sorted(m["name"] for m in resolved_members))
+        if t_key in seen_team_keys:
+            return
+        seen_team_keys.add(t_key)
+
+        wp_hint = " / ".join(f"{m['name']}({m['weapon']})" for m in resolved_members if m.get("weapon"))
+        team_items.append(
+            {
+                "name": " · ".join(m["name"] for m in resolved_members),
+                "tag": tag,
+                "members": resolved_members,
+                "note": note,
+                "weapon_hint": wp_hint,
+            }
+        )
+
+    for idx, t in enumerate(prydwen_data.get("teams") or [], start=1):
+        members = [
+            (str(t.get(f"Member_{i}_Name") or ""), str(t.get(f"Member_{i}_Weapon") or ""))
+            for i in range(1, 5)
+            if t.get(f"Member_{i}_Name")
+        ]
+        t_title = str(t.get("Name") or "").strip()
+        tag = t_title if t_title else ("主力配队" if idx == 1 else f"推荐配队 #{idx}")
+        note = clean_html_text(t.get("Writeup") or "").replace("\n", " ")
+        if len(note) > 85:
+            note = note[:83] + "…"
+        if not note:
+            note = f"围绕{char_name}的连携技与异常爆发构筑的 4 人实战编队。"
+        _add_team(members, tag, note)
+        if len(team_items) >= 4:
+            break
+
+    # 若 teams 为空，优先用 teamSetup，其次用 synergies 组合成 4 人协同编队（如佩丽卡）
+    if not team_items and isinstance(prydwen_data.get("teamSetup"), dict):
+        ts = prydwen_data["teamSetup"]
+        members = [
+            (str(ts.get(f"Member_{i}_Name") or ""), str(ts.get(f"Member_{i}_Weapon") or ""))
+            for i in range(1, 5)
+            if ts.get(f"Member_{i}_Name")
+        ]
+        _add_team(members, "实战轴配队", f"基于{char_name}核心机制构建的 4 人循环阵容。")
+
+    if not team_items and prydwen_data.get("synergies"):
+        syn_slugs = [str(s.get("Synergy") or "").strip() for s in prydwen_data["synergies"] if s.get("Synergy")]
+        if syn_slugs:
+            mates = [(char_name, "")] + [(s, "") for s in syn_slugs[:3]]
+            _add_team(mates, "机制协同推荐", "基于属性附着、增幅与连携技触发条件自动组建。")
+
+    # 干员精英化与专精材料（不伪造 ×0 数量，展示用途标签）
+    elite_mats: list[dict[str, Any]] = []
+    seen_el: set[str] = set()
+    for m_name in bwiki_detail.get("elite_mats") or []:
+        if m_name in seen_el:
+            continue
+        seen_el.add(m_name)
+        m_hash = hashlib.md5(m_name.encode("utf-8")).hexdigest()[:8]
+        m_icon = _localize_asset(
+            item_icons.get(m_name, ""),
+            f"assets/shared/mat_{m_hash}.png",
+            game_paths,
+            proxy=proxy,
+        )
+        elite_mats.append(
+            {
+                "name": m_name,
+                "count": 0,
+                "tag": "精英化",
+                "rarity": _infer_material_rarity(m_name),
+                "icon_local": m_icon,
+            }
+        )
+    # 补充页面中通用货币/经验材料
+    for std_name, std_tag in (("协议圆盘组", "突破"), ("高级作战记录", "升级"), ("折金票", "货币")):
+        if std_name not in seen_el and std_name in item_icons:
+            seen_el.add(std_name)
+            m_hash = hashlib.md5(std_name.encode("utf-8")).hexdigest()[:8]
+            m_icon = _localize_asset(
+                item_icons.get(std_name, ""),
+                f"assets/shared/mat_{m_hash}.png",
+                game_paths,
+                proxy=proxy,
+            )
+            elite_mats.append(
+                {
+                    "name": std_name,
+                    "count": 0,
+                    "tag": std_tag,
+                    "rarity": _infer_material_rarity(std_name),
+                    "icon_local": m_icon,
+                }
+            )
+
+    mastery_bucket: dict[str, dict[str, Any]] = {}
+    for sk_tag, m_list in bwiki_detail.get("mastery_sources") or []:
+        for m_name in m_list:
+            if m_name not in mastery_bucket:
+                mastery_bucket[m_name] = {"name": m_name, "tags": []}
+            if sk_tag not in mastery_bucket[m_name]["tags"]:
+                mastery_bucket[m_name]["tags"].append(sk_tag)
+
+    mastery_mats: list[dict[str, Any]] = []
+    for m_name, info in mastery_bucket.items():
+        m_tags = info["tags"]
+        tag_label = "全技能专精" if len(m_tags) >= 4 else "·".join(m_tags[:2])
+        m_hash = hashlib.md5(m_name.encode("utf-8")).hexdigest()[:8]
+        m_icon = _localize_asset(
+            item_icons.get(m_name, ""),
+            f"assets/shared/mat_{m_hash}.png",
+            game_paths,
+            proxy=proxy,
+        )
+        mastery_mats.append(
+            {
+                "name": m_name,
+                "count": 0,
+                "tag": tag_label,
+                "rarity": _infer_material_rarity(m_name),
+                "icon_local": m_icon,
+            }
+        )
+    mastery_mats.sort(key=lambda x: (-int(x.get("rarity") or 4), x["name"]))
+
+    fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    card_json: dict[str, Any] = {
+        "meta": {
+            "game_id": "endfield",
+            "entry_id": str(catalog_op.get("entry_id") or char_name),
+            "catalog_update_at": catalog_update_at or catalog_op.get("update_at") or "",
+            "template_hash": template_hash,
+            "schema_version": SCHEMA_VERSION,
+            "fetched_at": fetched_at,
+        },
+        "character": {
+            "name": char_name,
+            "en_name": en_name,
+            "title": " · ".join(x for x in (faction, f"主{main_stat}/副{sub_stat}" if main_stat and sub_stat else "") if x),
+            "version": release_date,
+            "rarity": rarity,
+            "element": element,
+            "element_key": element_key,
+            "op_class": op_class,
+            "weapon_type": weapon_type,
+            "faction": faction,
+            "main_stat": main_stat,
+            "sub_stat": sub_stat,
+            "role_tags": role_tags,
+            "role_comment": role_comment,
+            "portrait_local": portrait_local,
+            "avatar_local": avatar_local,
+            "element_icon_local": element_icon_local,
+            "class_icon_local": class_icon_local,
+            "potentials": potentials,
+            "potential_summary": potential_summary,
+        },
+        "weapons": {
+            "order_text": order_text,
+            "essence_guide": essence_guide,
+            "items": weapon_items,
+        },
+        "skills": {
+            "priority_text": skill_prio_text,
+            "priority": skill_priority,
+            "talents": bwiki_detail.get("talents") or [],
+            "combo_trigger": bwiki_detail.get("combo_trigger") or "",
+        },
+        "graduation_stats": {
+            "note": "展示 90 级满突破基础面板与推荐主副能力方向。",
+            "items": grad_items,
+        },
+        "gear": {
+            "sets": gear_sets,
+            "pieces": gear_pieces,
+            "stat_focus": stat_focus,
+            "note": "装备推荐按 3 件同套组触发核心效果并搭配最佳散件属性。",
+        },
+        "teams": {
+            "general_note": f"4 人连携配队注重元素附着、异常反应与{char_name}连携技触发节奏。",
+            "items": team_items,
+        },
+        "materials": {
+            "elite_materials": elite_mats[:7],
+            "mastery_materials": mastery_mats[:7],
+            "summary_note": "注：材料按 BWIKI 干员图鉴精英化及技能专精所需地图/副本素材汇总。",
+        },
+    }
+
+    kb_md = build_endfield_kb_markdown(card_json)
+    return card_json, kb_md
+
+
+def build_endfield_kb_markdown(card_json: dict[str, Any]) -> str:
+    """生成可供知识库检索的终末地干员攻略 Markdown。"""
+    ch = card_json.get("character") or {}
+    wp = card_json.get("weapons") or {}
+    sk = card_json.get("skills") or {}
+    gr = card_json.get("gear") or {}
+    tm = card_json.get("teams") or {}
+
+    lines = [
+        f"# {ch.get('name', '')}（明日方舟：终末地干员一图流）",
+        "",
+        f"- **稀有度**：{ch.get('rarity', 5)}★",
+        f"- **属性**：{ch.get('element', '')}",
+        f"- **职业 / 武器**：{ch.get('op_class', '')} / {ch.get('weapon_type', '')}",
+        f"- **阵营**：{ch.get('faction', '')}",
+        f"- **主/副能力**：{ch.get('main_stat', '')} / {ch.get('sub_stat', '')}",
+        "",
+        "## 干员潜能",
+        ch.get("potential_summary", ""),
+    ]
+    for p in ch.get("potentials") or []:
+        rec = "【推荐】" if p.get("recommended") else ""
+        lines.append(f"- **{p.get('node')} · {p.get('title')}**{rec}：{p.get('summary', '')}")
+
+    lines.extend(["", "## 武器与基质推荐", f"- 推荐顺序：{wp.get('order_text', '')}", f"- {wp.get('essence_guide', '')}"])
+    for w in wp.get("items") or []:
+        lines.append(f"- **{w.get('name')}**（{w.get('tier', '')}）：{w.get('main_stat', '')} | {w.get('note', '')}")
+
+    lines.extend(["", "## 技能与天赋", f"- 加点优先级：{sk.get('priority_text', '')}"])
+    if sk.get("combo_trigger"):
+        lines.append(f"- 连携触发：{sk.get('combo_trigger')}")
+    for tl in sk.get("talents") or []:
+        lines.append(f"- 天赋 **{tl.get('name')}**：{tl.get('summary', '')}")
+
+    lines.extend(["", "## 装备套装与词条"])
+    for gs in gr.get("sets") or []:
+        lines.append(f"- **{gs.get('name')}**（{gs.get('tag', '')}）：{gs.get('three_pc', '')}")
+    if gr.get("stat_focus"):
+        lines.append("- 词条优先级：" + " > ".join(gr["stat_focus"]))
+
+    lines.extend(["", "## 4 人连携配队"])
+    for t in tm.get("items") or []:
+        lines.append(f"- **{t.get('name')}**（{t.get('tag', '')}）：{t.get('note', '')}")
+
+    return "\n".join(lines).strip() + "\n"

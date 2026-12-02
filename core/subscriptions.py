@@ -1,0 +1,557 @@
+"""多游戏会话订阅持久化、目标解析、权限校验与巡检推送状态机（零 AstrBot 依赖）。"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from .aliases import normalize_key
+from .models import CatalogEntry
+from .paths import get_runtime_paths
+
+_ALL_TOKENS = frozenset({"all", "全部", "所有", "全选", "*"})
+_ADMIN_ROLES = frozenset({"admin", "owner", "administrator", "creator", "群主", "管理员"})
+_SUB_STATUSES = frozenset({"seeded", "watching", "ready", "pushed", "expired"})
+
+
+def _now_iso(now: datetime | None = None) -> str:
+    dt = now or datetime.now(timezone.utc).astimezone()
+    return dt.isoformat(timespec="seconds")
+
+
+def _parse_iso(ts: str) -> datetime | None:
+    raw = str(ts or "").strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def can_manage_subscription(
+    *,
+    is_private: bool,
+    is_bot_admin: bool,
+    sender_role: str = "",
+) -> bool:
+    """判定当前事件发送者是否有权管理当前会话的游戏订阅（决策 A4）。"""
+    if is_private or is_bot_admin:
+        return True
+    role = str(sender_role or "").strip().lower()
+    return role in _ADMIN_ROLES
+
+
+@dataclass(frozen=True)
+class ParsedSubscriptionTargets:
+    """批量游戏订阅参数解析结果。"""
+
+    game_ids: list[str] = field(default_factory=list)
+    unknown_tokens: list[str] = field(default_factory=list)
+    disabled_games: list[str] = field(default_factory=list)
+    is_all: bool = False
+
+
+def _segment_concat_tokens(
+    raw_token: str,
+    token_pairs: list[tuple[str, str]],
+) -> list[str] | None:
+    """尝试对无空格连写字符串（如 '鸣潮绝区零'）按别名长度降序做完全切分。"""
+    norm_str = normalize_key(raw_token)
+    if not norm_str:
+        return None
+
+    # token_pairs 已按规范化长度降序排列: [(norm_alias, game_id), ...]
+    n = len(norm_str)
+    memo: dict[int, list[str] | None] = {}
+
+    def _dfs(pos: int) -> list[str] | None:
+        if pos == n:
+            return []
+        if pos in memo:
+            return memo[pos]
+        for alias_norm, gid in token_pairs:
+            if norm_str.startswith(alias_norm, pos):
+                rest = _dfs(pos + len(alias_norm))
+                if rest is not None:
+                    res = [gid, *rest]
+                    memo[pos] = res
+                    return res
+        memo[pos] = None
+        return None
+
+    return _dfs(0)
+
+
+def parse_subscription_targets(
+    raw_args: str,
+    *,
+    adapters: Sequence[Any] | None = None,
+    enabled_games: Sequence[str] | None = None,
+    default_games: Sequence[str] | None = None,
+) -> ParsedSubscriptionTargets:
+    """解析批量或连写订阅目标，如 '鸣潮 绝区零'、'mc,zzz,zmd'、'鸣潮绝区零' 或 'all'。"""
+    from .registry import discover_adapters, resolve_game_id
+
+    adapter_list = list(adapters) if adapters is not None else discover_adapters()
+    registered_ids = [a.game_id for a in adapter_list]
+    if enabled_games is not None:
+        enabled_set = {g for g in enabled_games if g in registered_ids}
+        ordered_enabled = [g for g in registered_ids if g in enabled_set]
+    else:
+        enabled_set = set(registered_ids)
+        ordered_enabled = list(registered_ids)
+
+    raw = str(raw_args or "").strip()
+    if not raw:
+        defaults = list(default_games) if default_games is not None else ordered_enabled
+        picked = [g for g in defaults if g in enabled_set]
+        if not picked:
+            picked = list(ordered_enabled)
+        return ParsedSubscriptionTargets(game_ids=picked, is_all=False)
+
+    parts = [p.strip() for p in re.split(r"[\s,，、/+]+", raw) if p.strip()]
+    if any(p.lower() in _ALL_TOKENS for p in parts):
+        return ParsedSubscriptionTargets(game_ids=list(ordered_enabled), is_all=True)
+
+    # 构造别名完全切分表（用于无空格连写如 "鸣潮绝区零"）
+    alias_pairs: list[tuple[str, str]] = []
+    for adapter in adapter_list:
+        for tok in (adapter.game_id, adapter.display_name, *adapter.aliases):
+            nt = normalize_key(tok)
+            if nt:
+                alias_pairs.append((nt, adapter.game_id))
+    alias_pairs.sort(key=lambda x: len(x[0]), reverse=True)
+
+    game_ids: list[str] = []
+    disabled_games: list[str] = []
+    unknown_tokens: list[str] = []
+
+    def _add_gid(gid: str) -> None:
+        if gid in enabled_set:
+            if gid not in game_ids:
+                game_ids.append(gid)
+        else:
+            if gid not in disabled_games:
+                disabled_games.append(gid)
+
+    for tok in parts:
+        direct = resolve_game_id(tok, adapters=adapter_list)
+        if direct:
+            _add_gid(direct)
+            continue
+        segmented = _segment_concat_tokens(tok, alias_pairs)
+        if segmented:
+            for gid in segmented:
+                _add_gid(gid)
+        else:
+            unknown_tokens.append(tok)
+
+    return ParsedSubscriptionTargets(
+        game_ids=game_ids,
+        unknown_tokens=unknown_tokens,
+        disabled_games=disabled_games,
+        is_all=False,
+    )
+
+
+class SubscriptionStore:
+    """会话（群聊/私聊）游戏订阅持久化存储。"""
+
+    VERSION = 1
+
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path) if path is not None else get_runtime_paths().subscriptions_path
+        self._data: dict[str, Any] = {"version": self.VERSION, "sessions": {}}
+        self.reload()
+
+    def reload(self) -> dict[str, Any]:
+        if self.path.is_file() and self.path.stat().st_size > 0:
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
+                    self._data = {
+                        "version": int(loaded.get("version") or self.VERSION),
+                        "sessions": dict(loaded["sessions"]),
+                    }
+                    return self._data
+            except Exception:
+                pass
+        self._data = {"version": self.VERSION, "sessions": {}}
+        return self._data
+
+    def save(self) -> None:
+        _atomic_write_json(self.path, self._data)
+
+    def get_session_games(self, umo: str) -> list[str]:
+        rec = (self._data.get("sessions") or {}).get(str(umo), {})
+        games = rec.get("games") or []
+        return [str(g) for g in games if g]
+
+    def subscribe(
+        self,
+        umo: str,
+        game_ids: Sequence[str],
+        *,
+        updated_by: str = "",
+        now: datetime | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """为指定会话新增游戏订阅，返回 (本次新增列表, 最新完整订阅列表)。"""
+        key = str(umo).strip()
+        if not key:
+            return [], []
+        sessions = self._data.setdefault("sessions", {})
+        rec = sessions.get(key) or {"games": []}
+        current = [str(g) for g in (rec.get("games") or []) if g]
+
+        added: list[str] = []
+        for gid in game_ids:
+            g = str(gid).strip()
+            if g and g not in current:
+                current.append(g)
+                added.append(g)
+
+        if added or key not in sessions:
+            sessions[key] = {
+                "games": current,
+                "updated_at": _now_iso(now),
+                "updated_by": str(updated_by or ""),
+            }
+            self.save()
+        return added, current
+
+    def unsubscribe(
+        self,
+        umo: str,
+        game_ids: Sequence[str] | None = None,
+        *,
+        updated_by: str = "",
+        now: datetime | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """退订指定游戏或清空该会话全部订阅，返回 (本次移除列表, 剩余订阅列表)。"""
+        key = str(umo).strip()
+        sessions = self._data.setdefault("sessions", {})
+        rec = sessions.get(key)
+        if not rec:
+            return [], []
+
+        current = [str(g) for g in (rec.get("games") or []) if g]
+        if game_ids is None:
+            removed = list(current)
+            sessions.pop(key, None)
+            self.save()
+            return removed, []
+
+        remove_set = {str(g).strip() for g in game_ids if g}
+        removed = [g for g in current if g in remove_set]
+        remaining = [g for g in current if g not in remove_set]
+
+        if removed:
+            if remaining:
+                sessions[key] = {
+                    "games": remaining,
+                    "updated_at": _now_iso(now),
+                    "updated_by": str(updated_by or ""),
+                }
+            else:
+                sessions.pop(key, None)
+            self.save()
+
+        return removed, remaining
+
+    def list_subscribers(self, game_id: str) -> list[str]:
+        """返回订阅了指定 game_id 的全部会话 umo。"""
+        gid = str(game_id).strip()
+        if not gid:
+            return []
+        sessions = self._data.get("sessions") or {}
+        return [
+            umo
+            for umo, rec in sessions.items()
+            if isinstance(rec, dict) and gid in (rec.get("games") or [])
+        ]
+
+    def list_all_sessions(self) -> dict[str, dict[str, Any]]:
+        return dict(self._data.get("sessions") or {})
+
+
+@dataclass(frozen=True)
+class CatalogDiff:
+    """阶段一纯 HTTP 目录探测与推送状态机比对结果。"""
+
+    game_id: str
+    is_first_seed: bool = False
+    baseline_seeded_count: int = 0
+    new_entries: list[CatalogEntry] = field(default_factory=list)
+    watching_entries: list[CatalogEntry] = field(default_factory=list)
+    updated_entries: list[CatalogEntry] = field(default_factory=list)
+    expired_ids: list[str] = field(default_factory=list)
+
+    @property
+    def has_sync_targets(self) -> bool:
+        return bool(self.new_entries or self.watching_entries or self.updated_entries)
+
+
+class PushStateStore:
+    """巡检基线、攻略就绪观察队列与已推送防重持久化存储。"""
+
+    VERSION = 1
+
+    def __init__(self, path: Path | str | None = None):
+        self.path = Path(path) if path is not None else get_runtime_paths().push_state_path
+        self._data: dict[str, Any] = {"version": self.VERSION, "games": {}}
+        self.reload()
+
+    def reload(self) -> dict[str, Any]:
+        if self.path.is_file() and self.path.stat().st_size > 0:
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("games"), dict):
+                    self._data = {
+                        "version": int(loaded.get("version") or self.VERSION),
+                        "games": dict(loaded["games"]),
+                    }
+                    return self._data
+            except Exception:
+                pass
+        self._data = {"version": self.VERSION, "games": {}}
+        return self._data
+
+    def save(self) -> None:
+        _atomic_write_json(self.path, self._data)
+
+    def _game_node(self, game_id: str) -> dict[str, Any]:
+        games = self._data.setdefault("games", {})
+        node = games.get(game_id)
+        if not isinstance(node, dict):
+            node = {
+                "baseline_seeded": False,
+                "seeded_at": "",
+                "last_probe_at": "",
+                "entries": {},
+            }
+            games[game_id] = node
+        node.setdefault("entries", {})
+        return node
+
+    def is_baseline_seeded(self, game_id: str) -> bool:
+        return bool(self._game_node(game_id).get("baseline_seeded"))
+
+    def seed_baseline(
+        self,
+        game_id: str,
+        entries: Sequence[CatalogEntry],
+        *,
+        now: datetime | None = None,
+    ) -> int:
+        """首次初始化游戏基线：全部既有角色静默标为 seeded，绝不向群聊补推老角色。"""
+        ts = _now_iso(now)
+        node = self._game_node(game_id)
+        entry_map = node["entries"]
+        for entry in entries:
+            eid = str(entry.entry_id or entry.name).strip()
+            if not eid:
+                continue
+            entry_map[eid] = {
+                "entry_id": eid,
+                "name": entry.name,
+                "status": "seeded",
+                "update_at": str(entry.update_at or ""),
+                "first_seen_at": ts,
+                "last_checked_at": ts,
+                "pushed_at": "",
+                "missing_fields": [],
+            }
+        node["baseline_seeded"] = True
+        node["seeded_at"] = ts
+        node["last_probe_at"] = ts
+        self.save()
+        return len(entry_map)
+
+    def diff_catalog(
+        self,
+        game_id: str,
+        entries: Sequence[CatalogEntry],
+        *,
+        now: datetime | None = None,
+        watch_ttl_days: int = 14,
+    ) -> CatalogDiff:
+        """比对阶段一探测目录与持久化状态，产出待同步/复检/更新条目列表。"""
+        dt_now = now or datetime.now(timezone.utc).astimezone()
+        ts = _now_iso(dt_now)
+        node = self._game_node(game_id)
+
+        if not node.get("baseline_seeded"):
+            seeded_count = self.seed_baseline(game_id, entries, now=dt_now)
+            return CatalogDiff(
+                game_id=game_id,
+                is_first_seed=True,
+                baseline_seeded_count=seeded_count,
+            )
+
+        entry_map = node["entries"]
+        new_entries: list[CatalogEntry] = []
+        watching_entries: list[CatalogEntry] = []
+        updated_entries: list[CatalogEntry] = []
+        expired_ids: list[str] = []
+
+        ttl = timedelta(days=max(1, int(watch_ttl_days)))
+
+        for entry in entries:
+            eid = str(entry.entry_id or entry.name).strip()
+            if not eid:
+                continue
+            existing = entry_map.get(eid)
+            if not isinstance(existing, dict):
+                entry_map[eid] = {
+                    "entry_id": eid,
+                    "name": entry.name,
+                    "status": "watching",
+                    "update_at": str(entry.update_at or ""),
+                    "first_seen_at": ts,
+                    "last_checked_at": ts,
+                    "pushed_at": "",
+                    "missing_fields": [],
+                }
+                new_entries.append(entry)
+                continue
+
+            status = str(existing.get("status") or "seeded")
+            if status not in _SUB_STATUSES:
+                status = "seeded"
+
+            if status == "watching":
+                first_dt = _parse_iso(existing.get("first_seen_at", ""))
+                if first_dt is not None and (dt_now - first_dt) > ttl:
+                    existing["status"] = "expired"
+                    existing["last_checked_at"] = ts
+                    expired_ids.append(eid)
+                else:
+                    existing["name"] = entry.name or existing.get("name", "")
+                    existing["last_checked_at"] = ts
+                    watching_entries.append(entry)
+            elif status in ("seeded", "pushed"):
+                new_upd = str(entry.update_at or "")
+                old_upd = str(existing.get("update_at") or "")
+                if new_upd and new_upd != old_upd:
+                    existing["name"] = entry.name or existing.get("name", "")
+                    updated_entries.append(entry)
+
+        node["last_probe_at"] = ts
+        self.save()
+        return CatalogDiff(
+            game_id=game_id,
+            is_first_seed=False,
+            new_entries=new_entries,
+            watching_entries=watching_entries,
+            updated_entries=updated_entries,
+            expired_ids=expired_ids,
+        )
+
+    def record_sync_outcome(
+        self,
+        game_id: str,
+        entry: CatalogEntry,
+        *,
+        ready: bool,
+        missing_fields: Sequence[str] = (),
+        push_readiness_required: bool = True,
+        is_new_or_watching: bool = True,
+        now: datetime | None = None,
+    ) -> str:
+        """根据阶段二抓取与攻略就绪校验结果更新角色状态，返回最新 status。"""
+        ts = _now_iso(now)
+        node = self._game_node(game_id)
+        entry_map = node["entries"]
+        eid = str(entry.entry_id or entry.name).strip()
+        rec = entry_map.get(eid) or {
+            "entry_id": eid,
+            "name": entry.name,
+            "status": "watching",
+            "update_at": str(entry.update_at or ""),
+            "first_seen_at": ts,
+            "last_checked_at": ts,
+            "pushed_at": "",
+            "missing_fields": [],
+        }
+
+        rec["name"] = entry.name or rec.get("name", "")
+        rec["update_at"] = str(entry.update_at or rec.get("update_at") or "")
+        rec["last_checked_at"] = ts
+        rec["missing_fields"] = [str(m) for m in missing_fields]
+
+        prev_status = str(rec.get("status") or "seeded")
+        if is_new_or_watching and prev_status in ("watching", "ready"):
+            if ready or not push_readiness_required:
+                rec["status"] = "ready"
+            else:
+                rec["status"] = "watching"
+        elif prev_status not in _SUB_STATUSES:
+            rec["status"] = "seeded"
+
+        entry_map[eid] = rec
+        self.save()
+        return str(rec["status"])
+
+    def mark_pushed(
+        self,
+        game_id: str,
+        entry_id: str,
+        *,
+        now: datetime | None = None,
+    ) -> bool:
+        """将就绪角色标记为已推送（防止后续轮次重复发送）。"""
+        ts = _now_iso(now)
+        node = self._game_node(game_id)
+        rec = (node.get("entries") or {}).get(str(entry_id).strip())
+        if not isinstance(rec, dict):
+            return False
+        rec["status"] = "pushed"
+        rec["pushed_at"] = ts
+        rec["last_checked_at"] = ts
+        self.save()
+        return True
+
+    def get_pending_ready_items(self, game_id: str) -> list[dict[str, Any]]:
+        """返回处于 ready 但尚未完成 mark_pushed 的角色记录。"""
+        node = self._game_node(game_id)
+        entries = node.get("entries") or {}
+        return [
+            dict(rec)
+            for rec in entries.values()
+            if isinstance(rec, dict) and rec.get("status") == "ready"
+        ]
+
+    def get_game_summary(self, game_id: str) -> dict[str, Any]:
+        """汇总指定游戏的基线状态与各状态条目计数。"""
+        node = self._game_node(game_id)
+        counts = {"seeded": 0, "watching": 0, "ready": 0, "pushed": 0, "expired": 0}
+        for rec in (node.get("entries") or {}).values():
+            if not isinstance(rec, dict):
+                continue
+            st = str(rec.get("status") or "seeded")
+            counts[st] = counts.get(st, 0) + 1
+        return {
+            "baseline_seeded": bool(node.get("baseline_seeded")),
+            "seeded_at": str(node.get("seeded_at") or ""),
+            "last_probe_at": str(node.get("last_probe_at") or ""),
+            "total": sum(counts.values()),
+            "counts": counts,
+        }

@@ -1,12 +1,18 @@
-"""角色名称归一化、别名解析与本地卡片/JSON 文件定位。"""
+"""角色名称归一化、多游戏作用域别名解析与本地卡片/JSON 文件定位。"""
 
 from __future__ import annotations
 
 import json
 import re
+from collections.abc import Sequence
 from pathlib import Path
 
-from .paths import ALIASES_PATH, get_runtime_paths
+from .paths import (
+    ALIASES_PATH,
+    DEFAULT_GAME_ID,
+    RuntimePaths,
+    get_runtime_paths,
+)
 
 
 def normalize_key(text: str) -> str:
@@ -20,10 +26,16 @@ def safe_filename(name: str) -> str:
 
 
 class AliasResolver:
-    """基于 aliases.json 的角色外号/简称归一化解析器。"""
+    """基于 aliases.json 的角色外号/简称归一化解析器（支持单文件或多文件合并）。"""
 
-    def __init__(self, aliases_path: Path = ALIASES_PATH):
-        self.aliases_path = Path(aliases_path)
+    def __init__(self, aliases_path: Path | Sequence[Path] | None = ALIASES_PATH):
+        if aliases_path is None:
+            self.aliases_paths: list[Path] = []
+        elif isinstance(aliases_path, (str, Path)):
+            self.aliases_paths = [Path(aliases_path)]
+        else:
+            self.aliases_paths = [Path(p) for p in aliases_path if p]
+        self.aliases_path: Path = self.aliases_paths[0] if self.aliases_paths else ALIASES_PATH
         self.exact: dict[str, str] = {}
         self.lower: dict[str, str] = {}
         self.norm: dict[str, str] = {}
@@ -34,17 +46,18 @@ class AliasResolver:
         self.exact.clear()
         self.lower.clear()
         self.norm.clear()
-        if not self.aliases_path.is_file():
-            return 0
-        data = json.loads(self.aliases_path.read_text(encoding="utf-8"))
-        if isinstance(data, dict):
-            for alias, canonical in data.items():
-                a = str(alias).strip()
-                c = str(canonical).strip()
-                if a and c:
-                    self.exact[a] = c
-                    self.lower[a.lower()] = c
-                    self.norm[normalize_key(a)] = c
+        for path in self.aliases_paths:
+            if not path.is_file():
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                for alias, canonical in data.items():
+                    a = str(alias).strip()
+                    c = str(canonical).strip()
+                    if a and c:
+                        self.exact[a] = c
+                        self.lower[a.lower()] = c
+                        self.norm[normalize_key(a)] = c
         return len(self.exact)
 
     def resolve_name(self, raw_name: str) -> str:
@@ -124,3 +137,59 @@ class AliasResolver:
         if not d.is_dir():
             return []
         return sorted(p.stem for p in d.glob("*.json") if p.is_file() and p.stat().st_size > 0)
+
+
+class MultiGameAliasResolver:
+    """按 game_id 隔离作用域的多游戏别名与本地卡片解析器。"""
+
+    def __init__(self, resolvers: dict[str, AliasResolver] | None = None):
+        self._resolvers: dict[str, AliasResolver] = dict(resolvers or {})
+
+    @classmethod
+    def from_adapters(cls, adapters: Sequence) -> MultiGameAliasResolver:
+        """基于已注册游戏适配器构建分游戏作用域的解析器集合。"""
+        mapping: dict[str, AliasResolver] = {}
+        for adapter in adapters:
+            mapping[adapter.game_id] = adapter.get_resolver()
+        return cls(mapping)
+
+    def get_resolver(self, game_id: str) -> AliasResolver:
+        gid = (game_id or DEFAULT_GAME_ID).strip() or DEFAULT_GAME_ID
+        if gid not in self._resolvers:
+            fallback = [ALIASES_PATH] if gid == DEFAULT_GAME_ID else []
+            self._resolvers[gid] = AliasResolver(fallback)
+        return self._resolvers[gid]
+
+    def reload_all(self) -> dict[str, int]:
+        """重载全部游戏别名表并返回各游戏加载条目数。"""
+        return {gid: res.reload() for gid, res in self._resolvers.items()}
+
+    def resolve_name(self, game_id: str, raw_name: str) -> str:
+        return self.get_resolver(game_id).resolve_name(raw_name)
+
+    def resolve_card_path(
+        self,
+        game_id: str,
+        raw_name: str,
+        runtime_paths: RuntimePaths | None = None,
+    ) -> tuple[str, Path | None]:
+        paths = runtime_paths or get_runtime_paths()
+        game_paths = paths.for_game(game_id)
+        return self.get_resolver(game_id).resolve_card_path(raw_name, game_paths.cards_dir)
+
+    def resolve_any_game(
+        self,
+        raw_name: str,
+        runtime_paths: RuntimePaths | None = None,
+        *,
+        enabled_games: Sequence[str] | None = None,
+    ) -> list[tuple[str, str, Path]]:
+        """在多个游戏作用域内搜索匹配卡片，返回 [(game_id, canonical_name, card_path)]。"""
+        paths = runtime_paths or get_runtime_paths()
+        candidates = list(enabled_games) if enabled_games is not None else list(self._resolvers.keys())
+        hits: list[tuple[str, str, Path]] = []
+        for gid in candidates:
+            canonical, card_path = self.resolve_card_path(gid, raw_name, paths)
+            if card_path is not None:
+                hits.append((gid, canonical, card_path))
+        return hits

@@ -1,0 +1,490 @@
+{% extends "base.html" %}
+
+{% block title %}多游戏角色一图流 - 帮助中心 ({{ version }}){% endblock %}
+
+{% block extra_styles %}
+  .help-hero {
+    padding: 24px 26px 20px;
+    background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.14) 0%, rgba(15, 20, 32, 0.96) 55%, rgba(10, 13, 20, 0.98) 100%);
+    border-bottom: 2px solid rgba(var(--accent-rgb), 0.55);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+
+  .help-brand {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    min-width: 0;
+  }
+
+  .help-logo-wrap {
+    width: 74px;
+    height: 74px;
+    border-radius: 12px;
+    background: rgba(12, 16, 26, 0.92);
+    border: 1.5px solid rgba(var(--accent-rgb), 0.55);
+    box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.2);
+    padding: 4px;
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .help-logo-wrap img {
+    width: 100%;
+    height: 100%;
+    border-radius: 8px;
+    object-fit: cover;
+  }
+
+  .help-kicker {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 1.6px;
+    color: var(--accent-2);
+    text-transform: uppercase;
+  }
+
+  .kicker-dot {
+    width: 7px;
+    height: 7px;
+    background: var(--accent);
+    transform: rotate(45deg);
+    box-shadow: 0 0 8px var(--accent);
+  }
+
+  .help-title-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 6px;
+    flex-wrap: wrap;
+  }
+
+  .help-title {
+    font-size: 30px;
+    font-weight: 800;
+    letter-spacing: 1px;
+    color: #ffffff;
+  }
+
+  .ver-pill {
+    font-family: var(--font-mono);
+    font-size: 12px;
+    font-weight: 700;
+    padding: 2px 9px;
+    border-radius: 3px;
+    background: rgba(var(--accent-rgb), 0.18);
+    border: 1px solid rgba(var(--accent-rgb), 0.55);
+    color: var(--accent-2);
+  }
+
+  .help-subtitle {
+    margin-top: 6px;
+    font-size: 13px;
+    color: var(--text-sub);
+  }
+
+  .help-status-panel {
+    flex-shrink: 0;
+    background: rgba(9, 12, 18, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-left: 3px solid var(--accent);
+    border-radius: 5px;
+    padding: 10px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    min-width: 215px;
+  }
+
+  .status-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 12px;
+    color: var(--text-sub);
+  }
+
+  .status-badge {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 3px;
+    background: rgba(74, 222, 128, 0.14);
+    border: 1px solid rgba(74, 222, 128, 0.45);
+    color: #86efac;
+  }
+
+  .status-badge.off {
+    background: rgba(148, 163, 184, 0.12);
+    border-color: rgba(148, 163, 184, 0.35);
+    color: #94a3b8;
+  }
+
+  /* ==================== GAMES MATRIX ==================== */
+  .games-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+  }
+
+  .game-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-top: 2.5px solid rgba(var(--g-rgb), 0.78);
+    border-radius: 5px;
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .game-head {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .game-icon {
+    width: 46px;
+    height: 46px;
+    border-radius: 8px;
+    background: rgba(var(--g-rgb), 0.12);
+    border: 1px solid rgba(var(--g-rgb), 0.48);
+    padding: 3px;
+    object-fit: contain;
+    flex-shrink: 0;
+  }
+
+  .game-name-wrap {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .game-name {
+    font-size: 15px;
+    font-weight: 800;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .game-id {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: rgb(var(--g-rgb));
+    margin-top: 1px;
+  }
+
+  .game-meta-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .cache-pill {
+    font-size: 11px;
+    color: var(--text-sub);
+    background: rgba(9, 11, 16, 0.6);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 3px;
+    padding: 2px 7px;
+  }
+
+  .cache-pill strong { color: #fff; }
+
+  .sub-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 3px;
+    background: rgba(148, 163, 184, 0.12);
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    color: #94a3b8;
+  }
+
+  .sub-pill.active {
+    background: rgba(var(--g-rgb), 0.18);
+    border-color: rgba(var(--g-rgb), 0.6);
+    color: #ffffff;
+  }
+
+  .sub-pill.disabled {
+    background: rgba(248, 113, 113, 0.12);
+    border-color: rgba(248, 113, 113, 0.35);
+    color: #fca5a5;
+  }
+
+  .alias-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .alias-chip {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 2px 6px;
+    border-radius: 3px;
+    background: rgba(var(--g-rgb), 0.10);
+    border: 1px solid rgba(var(--g-rgb), 0.32);
+    color: #e2e8f0;
+  }
+
+  .game-example {
+    margin-top: auto;
+    font-size: 11px;
+    color: var(--text-sub);
+    background: rgba(9, 11, 16, 0.55);
+    border-left: 2px solid rgba(var(--g-rgb), 0.6);
+    padding: 4px 8px;
+    border-radius: 0 3px 3px 0;
+  }
+
+  /* ==================== COMMAND REFERENCE ==================== */
+  .cmd-groups {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 12px;
+  }
+
+  .cmd-col {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .cmd-col-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 7px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .cmd-col-title {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: var(--accent-2);
+  }
+
+  .perm-tag {
+    font-size: 10px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--text-sub);
+  }
+
+  .perm-tag.mod {
+    background: rgba(56, 189, 248, 0.14);
+    border-color: rgba(56, 189, 248, 0.4);
+    color: #7dd3fc;
+  }
+
+  .perm-tag.admin {
+    background: rgba(245, 158, 11, 0.16);
+    border-color: rgba(245, 158, 11, 0.45);
+    color: #fcd34d;
+  }
+
+  .cmd-item {
+    background: rgba(9, 11, 16, 0.52);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 4px;
+    padding: 7px 9px;
+  }
+
+  .cmd-usage {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: #ffffff;
+    word-break: break-all;
+  }
+
+  .cmd-desc {
+    margin-top: 3px;
+    font-size: 11px;
+    line-height: 1.42;
+    color: var(--text-sub);
+  }
+
+  /* ==================== TIPS STRIP ==================== */
+  .tips-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+  }
+
+  .tip-box {
+    background: rgba(9, 11, 16, 0.56);
+    border: 1px dashed rgba(var(--accent-rgb), 0.32);
+    border-radius: 4px;
+    padding: 9px 11px;
+    font-size: 11.5px;
+    line-height: 1.48;
+    color: var(--text-sub);
+  }
+
+  .tip-box strong {
+    color: var(--accent-2);
+  }
+{% endblock %}
+
+{% block content %}
+  <header class="help-hero">
+    <div class="help-brand">
+      <div class="help-logo-wrap">
+        <img src="{{ logo_uri }}" alt="Project Logo" />
+      </div>
+      <div>
+        <div class="help-kicker">
+          <span class="kicker-dot"></span>
+          <span>MULTI-GAME GUIDE CARD // HELP MATRIX</span>
+        </div>
+        <div class="help-title-row">
+          <h1 class="help-title">多游戏角色高清一图流</h1>
+          <span class="ver-pill">{{ version }}</span>
+        </div>
+        <div class="help-subtitle">零 Token 自动巡检 · 高清攻略长图直出 · 新角色攻略就绪自动推送</div>
+      </div>
+    </div>
+
+    <div class="help-status-panel">
+      <div class="status-line">
+        <span>后台零 Token 巡检</span>
+        <span class="status-badge {% if not enable_auto_sync %}off{% endif %}">
+          {% if enable_auto_sync %}每 {{ sync_interval_minutes }} 分钟{% else %}已关闭{% endif %}
+        </span>
+      </div>
+      <div class="status-line">
+        <span>新角色就绪推送</span>
+        <span class="status-badge {% if not enable_push %}off{% endif %}">
+          {% if enable_push %}已开启{% else %}已关闭{% endif %}
+        </span>
+      </div>
+      <div class="status-line">
+        <span>当前会话订阅</span>
+        <span class="status-badge {% if session_subs_count == 0 %}off{% endif %}">
+          {{ session_subs_count }} 款游戏
+        </span>
+      </div>
+    </div>
+  </header>
+
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">支持游戏与订阅状态</h2>
+      </div>
+      <span class="sec-code">SUPPORTED GAMES // {{ games | length }} TITLES</span>
+    </div>
+
+    <div class="games-grid">
+      {% for g in games %}
+      <div class="game-card" style="--g-rgb: {{ g.theme_rgb }};">
+        <div class="game-head">
+          <img class="game-icon" src="{{ g.icon_uri }}" alt="{{ g.display_name }}" />
+          <div class="game-name-wrap">
+            <div class="game-name">{{ g.display_name }}</div>
+            <div class="game-id">{{ g.game_id }}</div>
+          </div>
+        </div>
+
+        <div class="game-meta-row">
+          <span class="cache-pill">本地卡片 <strong>{{ g.cards_count }}</strong> 张</span>
+          {% if not g.enabled %}
+          <span class="sub-pill disabled">全局未启用</span>
+          {% elif g.subscribed %}
+          <span class="sub-pill active">已订阅推送</span>
+          {% else %}
+          <span class="sub-pill">未订阅</span>
+          {% endif %}
+        </div>
+
+        <div class="alias-row">
+          {% for al in g.aliases[:4] %}
+          <span class="alias-chip">{{ al }}</span>
+          {% endfor %}
+        </div>
+
+        <div class="game-example">示例：{{ g.sample_query }}</div>
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">指令速查手册</h2>
+      </div>
+      <span class="sec-code">COMMANDS // /CARD &amp; /一图流</span>
+    </div>
+
+    <div class="cmd-groups">
+      {% for grp in command_groups %}
+      <div class="cmd-col">
+        <div class="cmd-col-head">
+          <span class="cmd-col-title">{{ grp.title }}</span>
+          <span class="perm-tag {{ grp.perm_class }}">{{ grp.perm_label }}</span>
+        </div>
+        {% for cmd in grp['items'] %}
+        <div class="cmd-item">
+          <div class="cmd-usage">{{ cmd.usage }}</div>
+          <div class="cmd-desc">{{ cmd.desc }}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">使用提示与自动追更机制</h2>
+      </div>
+      <span class="sec-code">TIPS &amp; PIPELINE</span>
+    </div>
+
+    <div class="tips-grid">
+      <div class="tip-box">
+        <strong>智能外号与快捷查图：</strong>支持各游戏常用简称（如「鲨鱼妹」「光主」「42姐」）。不带游戏前缀执行 <code>/card 角色名</code> 时，若全局唯一命中将直接出图；重名时提示补充游戏前缀。
+      </div>
+      <div class="tip-box">
+        <strong>攻略就绪自动推送：</strong>后台采用纯 HTTP 目录巡检，发现新角色后先确认武器/套装/配队核心字段齐全再推送，首次初始化绝不刷屏补推历史老角色；传入 <code>/card help text</code> 可获取纯文本帮助。
+      </div>
+    </div>
+  </section>
+{% endblock %}
+
+{% block footer %}
+  <footer class="footer">
+    <span>SOURCES: KURO WIKI // MIHOYO OBC &amp; HOYOWIKI // BWIKI // PRYDWEN</span>
+    <span>REPO: Kaga33/astrbot_plugin_ww_card</span>
+  </footer>
+{% endblock %}

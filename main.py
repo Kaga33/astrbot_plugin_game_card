@@ -1,4 +1,4 @@
-"""鸣潮角色一图流 - AstrBot 插件入口"""
+"""多游戏角色高清一图流 - AstrBot 插件入口"""
 
 from __future__ import annotations
 
@@ -8,28 +8,138 @@ import re
 import shutil
 import subprocess
 import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
 from astrbot.api.star import Context, Star, StarTools
 
+try:
+    import astrbot.api.message_components as Comp
+except ImportError:  # pragma: no cover - test stub fallback
+    Comp = None  # type: ignore[assignment]
+
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 
 try:
-    from .core.aliases import AliasResolver
-    from .core.paths import ALIASES_PATH, ENV_DATA_DIR, PLUGIN_NAME, RuntimePaths
+    from .core import (
+        DEFAULT_GAME_ID,
+        ENV_DATA_DIR,
+        PLUGIN_NAME,
+        AliasResolver,
+        MultiGameAliasResolver,
+        PushStateStore,
+        ReadyPushItem,
+        RuntimePaths,
+        SubscriptionStore,
+        UpdateScheduler,
+        build_help_html,
+        build_help_text,
+        can_manage_subscription,
+        discover_adapters,
+        parse_subscription_targets,
+        render_help_card_png,
+        resolve_game_id,
+    )
 except ImportError:
     if PLUGIN_DIR not in sys.path:
         sys.path.insert(0, PLUGIN_DIR)
-    from core.aliases import AliasResolver
-    from core.paths import ALIASES_PATH, ENV_DATA_DIR, PLUGIN_NAME, RuntimePaths
+    from core import (
+        DEFAULT_GAME_ID,
+        ENV_DATA_DIR,
+        PLUGIN_NAME,
+        AliasResolver,
+        MultiGameAliasResolver,
+        PushStateStore,
+        ReadyPushItem,
+        RuntimePaths,
+        SubscriptionStore,
+        UpdateScheduler,
+        build_help_html,
+        build_help_text,
+        can_manage_subscription,
+        discover_adapters,
+        parse_subscription_targets,
+        render_help_card_png,
+        resolve_game_id,
+    )
 
-QUERY_PATTERN = re.compile(
-    r"鸣潮\s*的?\s*([^，。！？,!?\n]{1,16}?)\s*的?\s*一图流",
+MULTI_QUERY_PATTERN = re.compile(
+    r"(鸣潮|mc|ww|绝区零|zzz|终末地|zmd|endfield)\s*的?\s*([^，。！？,!?\n]{1,18}?)\s*的?\s*一图流",
+    re.IGNORECASE,
+)
+QUERY_PATTERN = MULTI_QUERY_PATTERN
+CARD_DIRECT_QUERY_PATTERN = re.compile(
+    r"^[/!！.]?(?:card)\s+(?!(?:help|games|subs|sub|unsub|sync)\b)(.+)$",
     re.IGNORECASE,
 )
 CHAT_NOISE_WORDS = ("有没有", "怎么", "为什么", "什么", "哪里", "吗", "呢")
 _CACHED_SYNC_PYTHON: str | None = None
+_DEFAULT_GAMES = ["wuthering_waves", "zzz", "endfield"]
+_HELP_RENDER_OPTIONS: dict[str, Any] = {
+    "type": "png",
+    "full_page": True,
+    "viewport_width": 900,
+    "device_scale_factor_level": "ultra",
+}
+_HELP_RENDER_COMPAT_OPTIONS: dict[str, Any] = {
+    "type": "png",
+    "full_page": True,
+}
+
+
+def _build_subcmd_patterns(subcommand: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    escaped = re.escape(subcommand)
+    boundary = r"(?:^|(?<=[\s\]】)）>:：/!！.]))(?:[/!！.]?\s*)?"
+    primary = re.compile(rf"{boundary}(?:card|一图流)\s+{escaped}\b\s*", re.IGNORECASE)
+    fallback = re.compile(rf"{boundary}{escaped}\b\s*", re.IGNORECASE)
+    return primary, fallback
+
+
+_SUB_PATTERNS = _build_subcmd_patterns("sub")
+_UNSUB_PATTERNS = _build_subcmd_patterns("unsub")
+_SYNC_PATTERNS = _build_subcmd_patterns("sync")
+_HELP_PATTERNS = _build_subcmd_patterns("help")
+
+
+def _extract_command_tail(
+    event: AstrMessageEvent,
+    patterns: tuple[re.Pattern[str], re.Pattern[str]],
+) -> str:
+    raw = str(getattr(event, "message_str", "") or "").strip()
+    if not raw and hasattr(event, "get_message_str"):
+        raw = str(event.get_message_str() or "").strip()
+    if not raw:
+        return ""
+    for pattern in patterns:
+        match = pattern.search(raw)
+        if match is not None:
+            return raw[match.end() :].strip()
+    return ""
+
+
+def _parse_int_config(raw: Any, default: int, *, min_value: int = 0) -> int:
+    if raw is None or isinstance(raw, bool):
+        return max(min_value, default)
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return max(min_value, default)
+    return max(min_value, value)
+
+
+def _parse_game_list_config(raw: Any, fallback: list[str]) -> list[str]:
+    if isinstance(raw, list):
+        items = [str(x).strip() for x in raw if str(x).strip()]
+        if items:
+            return items
+    elif isinstance(raw, str) and raw.strip():
+        items = [x.strip() for x in re.split(r"[\s,，、]+", raw) if x.strip()]
+        if items:
+            return items
+    return list(fallback)
 
 
 def _python_has_runtime(exe: str) -> bool:
@@ -55,7 +165,7 @@ def _python_has_runtime(exe: str) -> bool:
         return False
 
 
-def _discover_python_candidates() -> list[str]:
+def _discover_python_candidates(configured_python: str = "") -> list[str]:
     """按优先级收集可能已安装 Playwright Chromium 运行时的 Python 路径。"""
     candidates: list[str] = []
 
@@ -63,6 +173,7 @@ def _discover_python_candidates() -> list[str]:
         if path and os.path.isfile(path) and path not in candidates:
             candidates.append(path)
 
+    _add(configured_python.strip() if configured_python else "")
     _add(os.environ.get("WW_CARD_PYTHON"))
     _add(sys.executable)
     _add(shutil.which("python3"))
@@ -85,178 +196,667 @@ def _discover_python_candidates() -> list[str]:
     return candidates
 
 
-def _select_sync_python() -> str:
+def _select_sync_python(configured_python: str = "") -> str:
     """选择已就绪 jinja2、Pillow 与 Playwright Chromium 的 Python 解释器。"""
     global _CACHED_SYNC_PYTHON
+    if configured_python and os.path.isfile(configured_python) and _python_has_runtime(configured_python):
+        _CACHED_SYNC_PYTHON = configured_python
+        return configured_python
     if _CACHED_SYNC_PYTHON and os.path.isfile(_CACHED_SYNC_PYTHON):
         return _CACHED_SYNC_PYTHON
-    for candidate in _discover_python_candidates():
+    for candidate in _discover_python_candidates(configured_python):
         if _python_has_runtime(candidate):
             _CACHED_SYNC_PYTHON = candidate
             return candidate
     return sys.executable
 
 
+def _extract_sender_role(event: Any) -> str:
+    msg_obj = getattr(event, "message_obj", None)
+    sender = getattr(msg_obj, "sender", None) if msg_obj is not None else None
+    role = getattr(sender, "role", None) if sender is not None else None
+    if role:
+        return str(role)
+    raw_msg = getattr(msg_obj, "raw_message", None) if msg_obj is not None else None
+    if isinstance(raw_msg, dict):
+        raw_sender = raw_msg.get("sender")
+        if isinstance(raw_sender, dict) and raw_sender.get("role"):
+            return str(raw_sender["role"])
+    return ""
+
+
+def _build_push_message_chain(text: str, image_path: Path) -> MessageChain:
+    chain = MessageChain().message(text)
+    path_str = str(image_path)
+    if hasattr(chain, "file_image"):
+        chain.file_image(path_str)
+    elif Comp is not None and hasattr(Comp, "Image") and hasattr(chain, "chain"):
+        chain.chain.append(Comp.Image.fromFileSystem(path_str))
+    return chain
+
+
 class WwCardPlugin(Star):
-    """鸣潮角色一图流查图与自动同步插件。"""
+    """多游戏角色一图流查图、自动巡检与就绪推送插件。"""
 
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
-        self.config = config or {}
+        self.config: dict[str, Any] = dict(config) if config else {}
         self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         self.paths = RuntimePaths.from_data_dir(self.data_dir)
         self.paths.ensure_dirs()
-        self.resolver = AliasResolver(ALIASES_PATH)
-        self._sync_task: asyncio.Task | None = None
+
+        self.adapters = discover_adapters()
+        registered_ids = [a.game_id for a in self.adapters]
+        self.enabled_games = [
+            g for g in _parse_game_list_config(self.config.get("enabled_games"), _DEFAULT_GAMES)
+            if g in registered_ids
+        ] or list(registered_ids)
+        self.default_games = [
+            g for g in _parse_game_list_config(self.config.get("default_games"), self.enabled_games)
+            if g in self.enabled_games
+        ] or list(self.enabled_games)
+        self.enable_auto_sync = bool(self.config.get("enable_auto_sync", True))
+        self.sync_interval_minutes = _parse_int_config(
+            self.config.get("sync_interval_minutes", 240), 240, min_value=30
+        )
+        self.enable_push = bool(self.config.get("enable_push", True))
+        self.push_readiness_required = bool(self.config.get("push_readiness_required", True))
+        self.http_proxy = str(self.config.get("http_proxy") or "").strip()
+        self.sync_python_path = str(self.config.get("sync_python_path") or "").strip()
+
+        self.multi_resolver = MultiGameAliasResolver.from_adapters(self.adapters)
+        self.resolver = self.multi_resolver.get_resolver(DEFAULT_GAME_ID)
+        self.sub_store = SubscriptionStore(self.paths.subscriptions_path)
+        self.push_state = PushStateStore(self.paths.push_state_path)
+
+        self._sync_lock = asyncio.Lock()
+        self._sync_task: asyncio.Task[Any] | None = None
+        self._patrol_task: asyncio.Task[Any] | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
+
         logger.info(
-            f"[ww_card] 已加载 {len(self.resolver.exact)} 条角色别名映射，"
+            f"[ww_card] 已加载 {len(self.adapters)} 款游戏适配器 ({', '.join(self.enabled_games)})，"
             f"持久化数据目录: {self.paths.data_dir}"
         )
 
-    def _load_aliases(self) -> None:
-        if not os.path.isfile(ALIASES_PATH):
-            logger.warning(f"[ww_card] 别名文件不存在: {ALIASES_PATH}")
-            return
-        try:
-            count = self.resolver.reload()
-            logger.info(f"[ww_card] 已加载 {count} 条角色别名映射")
-        except Exception as e:
-            logger.error(f"[ww_card] 加载别名文件失败: {e}")
+        if self.enable_auto_sync:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                self._ensure_patrol_task()
 
-    def _resolve_card_path(self, raw_name: str) -> tuple[str, str | None]:
+    def _ensure_patrol_task(self) -> None:
+        if self.enable_auto_sync and (self._patrol_task is None or self._patrol_task.done()):
+            self._patrol_task = asyncio.create_task(self._patrol_loop())
+
+    async def initialize(self) -> None:
+        self._ensure_patrol_task()
+
+    def _adapter_display_map(self) -> dict[str, str]:
+        return {a.game_id: a.display_name for a in self.adapters}
+
+    def _format_games_label(self, game_ids: Sequence[str]) -> str:
+        names = self._adapter_display_map()
+        return "、".join(f"{names.get(g, g)}({g})" for g in game_ids)
+
+    def _load_aliases(self) -> None:
+        try:
+            counts = self.multi_resolver.reload_all()
+            logger.info(f"[ww_card] 已重载多游戏别名映射: {counts}")
+        except Exception as e:
+            logger.error(f"[ww_card] 重载别名文件失败: {e}")
+
+    def _resolve_card_path(
+        self,
+        raw_name: str,
+        game_id: str = DEFAULT_GAME_ID,
+    ) -> tuple[str, str | None]:
         """将输入角色名/外号归一化并定位本地卡片 PNG 绝对路径。"""
-        canonical, path = self.resolver.resolve_card_path(raw_name, self.paths.cards_dir)
+        canonical, path = self.multi_resolver.resolve_card_path(game_id, raw_name, self.paths)
         return canonical, str(path) if path else None
 
-    @filter.regex(QUERY_PATTERN)
+    def _check_subscription_permission(self, event: AstrMessageEvent) -> bool:
+        is_private = bool(event.is_private_chat()) if hasattr(event, "is_private_chat") else False
+        is_bot_admin = bool(event.is_admin()) if hasattr(event, "is_admin") else False
+        sender_role = _extract_sender_role(event)
+        return can_manage_subscription(
+            is_private=is_private,
+            is_bot_admin=is_bot_admin,
+            sender_role=sender_role,
+        )
+
+    def _subprocess_sync_executor(
+        self,
+        adapter: Any,
+        char_names: list[str],
+        *,
+        data_dir: Path,
+        proxy: str | None = None,
+        force: bool = True,
+    ) -> dict[str, Any]:
+        """阶段二按需调用外部 Playwright Python 进程同步指定增量角色（避免在宿主进程常驻浏览器）。"""
+        py_exe = _select_sync_python(self.sync_python_path)
+        cmd = [py_exe, "cli.py", "--game", adapter.game_id, "--sync"]
+        if force:
+            cmd.append("--force")
+        if char_names:
+            cmd.append("--char")
+            cmd.extend(char_names)
+        if proxy:
+            cmd.extend(["--proxy", proxy])
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env[ENV_DATA_DIR] = str(data_dir)
+
+        proc = subprocess.run(
+            cmd,
+            cwd=PLUGIN_DIR,
+            env=env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            err_msg = (proc.stderr or proc.stdout or "").strip()[-300:]
+            logger.warning(f"[ww_card] 阶段二同步 {adapter.game_id} 返回 {proc.returncode}: {err_msg}")
+        return {"returncode": proc.returncode}
+
+    async def _push_ready_items(self, ready_items: Sequence[ReadyPushItem]) -> int:
+        """向订阅了对应游戏的会话节流推送新就绪的一图流卡片。"""
+        sent_count = 0
+        for item in ready_items:
+            subscribers = self.sub_store.list_subscribers(item.game_id)
+            if self.enable_push and subscribers:
+                chain = _build_push_message_chain(item.summary_text, item.card_path)
+                for umo in subscribers:
+                    try:
+                        await self.context.send_message(umo, chain)
+                        sent_count += 1
+                    except Exception as exc:
+                        logger.warning(f"[ww_card] 推送 {item.char_name} 到 {umo} 失败: {exc}")
+                    await asyncio.sleep(1.5)
+
+            # 无论当前有无订阅者均记录为已推送，避免后续新建订阅时向新群补推历史老角色
+            self.push_state.mark_pushed(item.game_id, item.entry_id)
+        return sent_count
+
+    async def run_patrol_once(
+        self,
+        *,
+        scheduler: UpdateScheduler | None = None,
+    ) -> dict[str, Any]:
+        """执行一轮全游戏两阶段巡检，并在就绪时自动触发推送。"""
+        async with self._sync_lock:
+            sched = scheduler or UpdateScheduler(
+                runtime_paths=self.paths,
+                push_state=self.push_state,
+                adapters=self.adapters,
+                sync_executor=self._subprocess_sync_executor,
+            )
+            report = await asyncio.to_thread(
+                sched.run_cycle,
+                enabled_games=self.enabled_games,
+                proxy=self.http_proxy or None,
+                push_readiness_required=self.push_readiness_required,
+            )
+            self._load_aliases()
+            pushed = 0
+            if report.ready_items:
+                pushed = await self._push_ready_items(report.ready_items)
+            return {
+                "games": len(report.game_reports),
+                "ready": len(report.ready_items),
+                "pushed": pushed,
+                "report": report,
+            }
+
+    async def _patrol_loop(self) -> None:
+        try:
+            await asyncio.sleep(30)
+            while True:
+                try:
+                    res = await self.run_patrol_once()
+                    logger.info(
+                        f"[ww_card] 自动巡检完成: 检查 {res['games']} 款游戏, "
+                        f"就绪 {res['ready']} 名, 推送 {res['pushed']} 条"
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    logger.warning(f"[ww_card] 自动巡检本轮异常: {exc}")
+                await asyncio.sleep(self.sync_interval_minutes * 60)
+        except asyncio.CancelledError:
+            logger.info("[ww_card] 后台自动巡检协程已停止")
+
+    @filter.regex(MULTI_QUERY_PATTERN)
     async def on_ww_card_query(self, event: AstrMessageEvent):
-        """监听“鸣潮 xx 一图流”消息并回复本地高清一图流图片。"""
+        """监听「<游戏> xx 一图流」自然语言消息并回复本地高清一图流图片。"""
         msg = event.get_message_str().strip()
-        match = QUERY_PATTERN.search(msg)
+        match = MULTI_QUERY_PATTERN.search(msg)
         if not match:
             return
 
-        raw_name = match.group(1).strip()
-        canonical, card_path = self._resolve_card_path(raw_name)
+        game_token = match.group(1).strip()
+        raw_name = match.group(2).strip()
+        game_id = resolve_game_id(game_token, adapters=self.adapters) or DEFAULT_GAME_ID
+        canonical, card_path = self._resolve_card_path(raw_name, game_id=game_id)
 
         if card_path:
-            logger.info(f"[ww_card] 命中查询: {raw_name} -> {canonical} ({card_path})")
+            logger.info(f"[ww_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
             event.stop_event()
             yield event.image_result(card_path)
             return
 
-        if len(raw_name) <= 10 and not any(w in raw_name for w in CHAT_NOISE_WORDS):
+        if len(raw_name) <= 12 and not any(w in raw_name for w in CHAT_NOISE_WORDS):
+            gname = self._adapter_display_map().get(game_id, game_id)
+            hint = (
+                "请检查角色名或尝试常见简称；漂泊者请区分形态，例如：光主、暗主、风主、雷主。"
+                if game_id == DEFAULT_GAME_ID
+                else "请检查角色名或常见外号，或等待后台自动同步完成后再试。"
+            )
             event.stop_event()
             yield event.plain_result(
-                f"未找到角色「{raw_name}」的一图流卡片（归一化名称：{canonical}）。\n"
-                "请检查角色名或尝试常见简称；漂泊者请区分形态，例如：光主、暗主、风主、雷主。"
+                f"未找到《{gname}》角色「{raw_name}」的一图流卡片（归一化名称：{canonical}）。\n{hint}"
             )
+
+    async def _handle_card_query(self, event: AstrMessageEvent, raw_query: str) -> Any:
+        """统一处理 /card <游戏> <角色>、/card <角色> 与 /一图流 查图请求。"""
+        query = str(raw_query or "").strip()
+        if not query:
+            async for res in self._reply_help(event, ""):
+                yield res
+            return
+
+        parts = query.split(None, 1)
+        first_gid = resolve_game_id(parts[0], adapters=self.adapters)
+        names_map = self._adapter_display_map()
+
+        if first_gid and len(parts) == 2 and parts[1].strip():
+            raw_name = parts[1].strip()
+            canonical, card_path = self._resolve_card_path(raw_name, game_id=first_gid)
+            if card_path:
+                event.stop_event()
+                yield event.image_result(card_path)
+                return
+            gname = names_map.get(first_gid, first_gid)
+            yield event.plain_result(
+                f"未找到《{gname}》角色「{raw_name}」（归一化：{canonical}）的本地一图流卡片。"
+            )
+            return
+
+        # 未显式指定游戏前缀时，在已启用游戏中跨作用域精确检索
+        hits = self.multi_resolver.resolve_any_game(
+            query,
+            self.paths,
+            enabled_games=self.enabled_games,
+        )
+        if len(hits) == 1:
+            _, _, hit_path = hits[0]
+            event.stop_event()
+            yield event.image_result(str(hit_path))
+            return
+        if len(hits) > 1:
+            choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname, _ in hits)
+            yield event.plain_result(
+                f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
+            )
+            return
+
+        yield event.plain_result(
+            f"未找到角色「{query}」的本地一图流卡片，可尝试附带游戏前缀（如：/card zzz 星见雅）。"
+        )
+
+    async def _reply_help(self, event: AstrMessageEvent, mode: str = "") -> Any:
+        """三层渲染降级输出 Help 卡片：缓存/Playwright PNG -> AstrBot html_render -> 纯文本。"""
+        resolved_mode = str(mode or "").strip().lower()
+        session_subs = self.sub_store.get_session_games(event.unified_msg_origin)
+        help_kwargs = {
+            "runtime_paths": self.paths,
+            "adapters": self.adapters,
+            "enabled_games": self.enabled_games,
+            "session_subscriptions": session_subs,
+            "enable_auto_sync": self.enable_auto_sync,
+            "sync_interval_minutes": self.sync_interval_minutes,
+            "enable_push": self.enable_push,
+        }
+
+        if resolved_mode in {"text", "txt", "plain", "纯文本"}:
+            yield event.plain_result(build_help_text(**help_kwargs))
+            return
+
+        # 第 1 层：命中 help_cache 或内置 Playwright 渲染
+        try:
+            png_path, _ = await asyncio.to_thread(render_help_card_png, **help_kwargs)
+            if png_path.is_file() and png_path.stat().st_size > 0:
+                yield event.image_result(str(png_path))
+                return
+        except Exception as exc:
+            logger.warning(f"[ww_card] 内置 Playwright 渲染 Help 卡片失败，尝试宿主降级: {exc}")
+
+        # 第 2 层：尝试 AstrBot 宿主 html_render
+        renderer = getattr(self, "html_render", None)
+        if callable(renderer):
+            html_str, _ = build_help_html(**help_kwargs)
+            for opts in (_HELP_RENDER_OPTIONS, _HELP_RENDER_COMPAT_OPTIONS):
+                try:
+                    img_url = await renderer(html_str, {}, options=dict(opts))
+                    if img_url:
+                        yield event.image_result(img_url)
+                        return
+                except Exception as exc:
+                    logger.warning(f"[ww_card] html_render 渲染 Help 失败: {exc}")
+
+        # 第 3 层：纯文本兜底
+        yield event.plain_result(build_help_text(**help_kwargs))
+
+    @filter.regex(CARD_DIRECT_QUERY_PATTERN)
+    async def on_card_direct_query(self, event: AstrMessageEvent) -> Any:
+        """支持 /card <游戏> <角色> 与 /card <角色> 快捷查图。"""
+        msg = (event.get_message_str() if hasattr(event, "get_message_str") else getattr(event, "message_str", "")).strip()
+        m = CARD_DIRECT_QUERY_PATTERN.match(msg)
+        if not m:
+            return
+        async for res in self._handle_card_query(event, m.group(1)):
+            yield res
+
+    @filter.command_group("card")
+    def card_group(self) -> None:
+        """多游戏角色高清一图流指令组"""
+
+    @card_group.command("help")
+    async def card_help(self, event: AstrMessageEvent, mode: str = "") -> Any:
+        """显示多游戏一图流帮助卡片（支持 /card help text 输出纯文本）"""
+        resolved_mode = mode or _extract_command_tail(event, _HELP_PATTERNS)
+        async for res in self._reply_help(event, resolved_mode):
+            yield res
+
+    @filter.command("一图流")
+    async def cmd_yituliu_alias(self, event: AstrMessageEvent) -> Any:
+        """/card 指令组的中文别名入口（支持 /一图流 help/games/subs/sub/unsub/sync/<游戏> <角色>）。"""
+        raw = (event.get_message_str() if hasattr(event, "get_message_str") else getattr(event, "message_str", "")).strip()
+        tail = re.sub(r"^[/!！.]?一图流\s*", "", raw, count=1).strip()
+        if not tail:
+            async for res in self._reply_help(event, ""):
+                yield res
+            return
+
+        parts = tail.split(None, 1)
+        sub = parts[0].lower()
+        rest = parts[1].strip() if len(parts) > 1 else ""
+
+        if sub == "help":
+            async for res in self._reply_help(event, rest):
+                yield res
+            return
+        if sub == "games":
+            async for res in self.card_games(event):
+                yield res
+            return
+        if sub == "subs":
+            async for res in self.card_subs(event):
+                yield res
+            return
+        if sub == "sub":
+            async for res in self.card_sub(event):
+                yield res
+            return
+        if sub == "unsub":
+            async for res in self.card_unsub(event):
+                yield res
+            return
+        if sub == "sync":
+            is_admin = bool(event.is_admin()) if hasattr(event, "is_admin") else False
+            if not is_admin:
+                yield event.plain_result("权限不足：仅 Bot 管理员可执行同步指令。")
+                return
+            async for res in self.card_sync(event):
+                yield res
+            return
+
+        async for res in self._handle_card_query(event, tail):
+            yield res
+
+    @card_group.command("games")
+    async def card_games(self, event: AstrMessageEvent) -> Any:
+        """查看当前支持的所有游戏、别名与本地已缓存卡片统计"""
+        lines = ["当前支持的角色一图流游戏："]
+        for adapter in self.adapters:
+            gid = adapter.game_id
+            enabled_txt = "已启用" if gid in self.enabled_games else "未启用"
+            cards_count = len(AliasResolver.list_available_cards(self.paths.for_game(gid).cards_dir))
+            aliases_txt = " / ".join(adapter.aliases)
+            lines.append(
+                f"- {adapter.display_name} ({gid}) [{enabled_txt}]｜本地卡片：{cards_count} 张｜别名：{aliases_txt}"
+            )
+        yield event.plain_result("\n".join(lines))
+
+    @card_group.command("subs")
+    async def card_subs(self, event: AstrMessageEvent) -> Any:
+        """查看当前会话已订阅的游戏及自动巡检状态"""
+        subs = self.sub_store.get_session_games(event.unified_msg_origin)
+        subs_txt = self._format_games_label(subs) if subs else "暂无（未订阅任何游戏）"
+        lines = [
+            f"当前会话已订阅推送：{subs_txt}",
+            f"自动巡检：{'开启' if self.enable_auto_sync else '关闭'}（间隔 {self.sync_interval_minutes} 分钟）",
+            f"自动推送：{'开启' if self.enable_push else '关闭'}｜攻略就绪门控：{'严格' if self.push_readiness_required else '宽松'}",
+        ]
+        for gid in self.enabled_games:
+            summary = self.push_state.get_game_summary(gid)
+            c = summary["counts"]
+            name = self._adapter_display_map().get(gid, gid)
+            baseline = "已初始化" if summary["baseline_seeded"] else "待首轮初始化"
+            lines.append(
+                f"- {name}：基线{baseline}｜观察中 {c.get('watching', 0)}｜已推送 {c.get('pushed', 0)}"
+            )
+        yield event.plain_result("\n".join(lines))
+
+    @card_group.command("sub")
+    async def card_sub(self, event: AstrMessageEvent) -> Any:
+        """订阅指定或全部游戏的新角色一图流自动推送（群管/Bot管/私聊可用）"""
+        if not self._check_subscription_permission(event):
+            yield event.plain_result("权限不足：群聊中仅群管理员、群主或 Bot 管理员可修改自动推送订阅。")
+            return
+
+        tail = _extract_command_tail(event, _SUB_PATTERNS)
+        parsed = parse_subscription_targets(
+            tail,
+            adapters=self.adapters,
+            enabled_games=self.enabled_games,
+            default_games=self.default_games,
+        )
+        if not parsed.game_ids:
+            err_parts: list[str] = []
+            if parsed.unknown_tokens:
+                err_parts.append(f"未识别的游戏：{', '.join(parsed.unknown_tokens)}")
+            if parsed.disabled_games:
+                err_parts.append(f"未启用的游戏：{', '.join(parsed.disabled_games)}")
+            err_parts.append(f"当前可订阅：{self._format_games_label(self.enabled_games)}")
+            yield event.plain_result("\n".join(err_parts))
+            return
+
+        uid = str(event.get_sender_id() or "") if hasattr(event, "get_sender_id") else ""
+        added, current = self.sub_store.subscribe(
+            event.unified_msg_origin,
+            parsed.game_ids,
+            updated_by=uid,
+        )
+        msg_lines = [f"当前会话已订阅推送：{self._format_games_label(current)}"]
+        if added:
+            msg_lines.insert(0, f"本次新增订阅：{self._format_games_label(added)}")
+        else:
+            msg_lines.insert(0, "所选游戏已在当前会话订阅列表中。")
+        if parsed.unknown_tokens:
+            msg_lines.append(f"已忽略未识别项：{', '.join(parsed.unknown_tokens)}")
+        if parsed.disabled_games:
+            msg_lines.append(f"已跳过未启用游戏：{', '.join(parsed.disabled_games)}")
+        if not self.enable_push:
+            msg_lines.append("提示：当前全局 enable_push=false，请在插件配置中开启后生效。")
+        yield event.plain_result("\n".join(msg_lines))
+
+    @card_group.command("unsub")
+    async def card_unsub(self, event: AstrMessageEvent) -> Any:
+        """退订指定游戏或清空当前会话的自动推送订阅（群管/Bot管/私聊可用）"""
+        if not self._check_subscription_permission(event):
+            yield event.plain_result("权限不足：群聊中仅群管理员、群主或 Bot 管理员可取消自动推送订阅。")
+            return
+
+        tail = _extract_command_tail(event, _UNSUB_PATTERNS)
+        uid = str(event.get_sender_id() or "") if hasattr(event, "get_sender_id") else ""
+        if not tail or tail.lower() in {"all", "全部", "所有", "*"}:
+            removed, _ = self.sub_store.unsubscribe(event.unified_msg_origin, None, updated_by=uid)
+            if removed:
+                yield event.plain_result(f"已清空当前会话订阅（移除：{self._format_games_label(removed)}）。")
+            else:
+                yield event.plain_result("当前会话暂未订阅任何游戏推送。")
+            return
+
+        parsed = parse_subscription_targets(tail, adapters=self.adapters)
+        targets = list(dict.fromkeys([*parsed.game_ids, *parsed.disabled_games]))
+        if not targets:
+            yield event.plain_result(f"未识别到要退订的游戏：{tail}")
+            return
+
+        removed, remaining = self.sub_store.unsubscribe(
+            event.unified_msg_origin,
+            targets,
+            updated_by=uid,
+        )
+        if not removed:
+            yield event.plain_result("当前会话未订阅上述游戏。")
+            return
+        if remaining:
+            yield event.plain_result(
+                f"已退订：{self._format_games_label(removed)}\n"
+                f"当前仍保留：{self._format_games_label(remaining)}"
+            )
+        else:
+            yield event.plain_result(f"已退订：{self._format_games_label(removed)}，当前会话已无订阅。")
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @card_group.command("sync")
+    async def card_sync(self, event: AstrMessageEvent) -> Any:
+        """管理员指令：手动触发指定游戏或全部游戏的后台增量同步"""
+        if self._sync_task and not self._sync_task.done():
+            yield event.plain_result("后台同步任务正在运行中，请等待当前任务完成后再试。")
+            return
+
+        tail = _extract_command_tail(event, _SYNC_PATTERNS)
+        tokens = [t for t in re.split(r"[\s,，、]+", tail) if t]
+        force = False
+        game_tokens: list[str] = []
+        for tok in tokens:
+            if tok.lower() in {"force", "--force", "强制", "全量"}:
+                force = True
+            else:
+                game_tokens.append(tok)
+
+        if not game_tokens or any(t.lower() in {"all", "全部"} for t in game_tokens):
+            target_games = list(self.enabled_games)
+        else:
+            target_games = []
+            for gt in game_tokens:
+                gid = resolve_game_id(gt, adapters=self.adapters)
+                if gid and gid not in target_games:
+                    target_games.append(gid)
+            if not target_games:
+                yield event.plain_result(f"未识别的游戏标识：{' '.join(game_tokens)}")
+                return
+
+        umo = event.unified_msg_origin
+        self._sync_task = asyncio.create_task(
+            self._run_multi_sync_background(umo=umo, game_ids=target_games, force=force)
+        )
+        mode_text = "全量强制重刷" if force else "增量同步"
+        yield event.plain_result(
+            f"已启动后台{mode_text}任务：{self._format_games_label(target_games)}，完成后将发送汇总结果。"
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("更新鸣潮一图流")
     async def cmd_update_ww_cards(self, event: AstrMessageEvent, arg: str = ""):
-        """管理员指令：后台异步增量同步库街区鸣潮一图流数据。"""
+        """管理员指令（向后兼容保留）：后台异步增量同步库街区鸣潮一图流数据。"""
         if self._sync_task and not self._sync_task.done():
             yield event.plain_result("鸣潮一图流后台同步正在运行中，请等待本轮完成后再试。")
-            return
-
-        core_syncer = os.path.join(PLUGIN_DIR, "core", "syncer.py")
-        if not os.path.isfile(core_syncer):
-            yield event.plain_result(f"同步核心模块不存在：{core_syncer}")
             return
 
         force = arg.strip().lower() in ("force", "--force", "强制", "全量")
         umo = event.unified_msg_origin
         self._sync_task = asyncio.create_task(
-            self._run_sync_background(umo=umo, force=force)
+            self._run_multi_sync_background(umo=umo, game_ids=[DEFAULT_GAME_ID], force=force)
         )
         mode_text = "全量强制重刷" if force else "增量同步"
         yield event.plain_result(
             f"已启动鸣潮一图流后台{mode_text}任务，期间不影响正常聊天，完成后会自动发送更新结果。"
         )
 
-    async def _run_sync_background(
+    async def _run_multi_sync_background(
         self,
         umo: str,
+        game_ids: Sequence[str],
         force: bool = False,
-        extra_args: list[str] | None = None,
     ) -> None:
         self.paths.ensure_dirs()
-        cards_dir = str(self.paths.cards_dir)
-        before_cards: set[str] = set()
-        if os.path.isdir(cards_dir):
-            before_cards = {
-                os.path.splitext(f)[0]
-                for f in os.listdir(cards_dir)
-                if f.lower().endswith(".png")
-            }
-
-        py_exe = await asyncio.to_thread(_select_sync_python)
-        cmd = [py_exe, "-m", "core.syncer"]
-        if force:
-            cmd.append("--force")
-        if extra_args:
-            cmd.extend(extra_args)
-
+        py_exe = await asyncio.to_thread(_select_sync_python, self.sync_python_path)
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env[ENV_DATA_DIR] = str(self.paths.data_dir)
 
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=PLUGIN_DIR,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
-            )
-            self._sync_proc = proc
-            stdout_b, stderr_b = await proc.communicate()
-            stdout_text = stdout_b.decode("utf-8", errors="replace")
-            stderr_text = stderr_b.decode("utf-8", errors="replace")
+        summary_lines: list[str] = []
+        names_map = self._adapter_display_map()
 
-            ok_names = re.findall(r"->\s*OK:\s*(.+?)\.json\b", stdout_text)
-            added = [n for n in ok_names if n not in before_cards]
-            updated = [n for n in ok_names if n in before_cards]
-            done_match = re.search(
-                r"\[DONE\]\s*total=(\d+),\s*updated=(\d+),\s*skipped=(\d+),\s*failed=(\d+)",
-                stdout_text,
-            )
+        async with self._sync_lock:
+            try:
+                for gid in game_ids:
+                    gname = names_map.get(gid, gid)
+                    cmd = [py_exe, "cli.py", "--game", gid, "--sync"]
+                    if force:
+                        cmd.append("--force")
+                    if self.http_proxy:
+                        cmd.extend(["--proxy", self.http_proxy])
 
-            self._load_aliases()
-
-            if proc.returncode == 0:
-                lines = ["鸣潮一图流同步完成："]
-                if done_match:
-                    total, upd_cnt, skip_cnt, fail_cnt = done_match.groups()
-                    lines.append(
-                        f"- 统计：共 {total} 名角色｜新增/更新 {upd_cnt}｜跳过未变动 {skip_cnt}｜失败 {fail_cnt}"
+                    proc = await asyncio.create_subprocess_exec(
+                        *cmd,
+                        cwd=PLUGIN_DIR,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                        env=env,
                     )
-                if added:
-                    lines.append(f"- 本次新增（{len(added)}）：{'、'.join(added)}")
-                if updated:
-                    lines.append(f"- 本次更新（{len(updated)}）：{'、'.join(updated)}")
-                if not added and not updated:
-                    lines.append("- 本次无新增或变更角色，全部已是最新。")
-                report = "\n".join(lines)
-            else:
-                err_tail = (stderr_text.strip() or stdout_text.strip())[-400:]
-                report = (
-                    f"鸣潮一图流同步失败（退出码 {proc.returncode}）。\n"
-                    f"已处理：{len(ok_names)} 名角色。\n"
-                    f"错误摘要：\n{err_tail}"
-                )
-        except asyncio.CancelledError:
-            if self._sync_proc and self._sync_proc.returncode is None:
-                self._sync_proc.terminate()
-            raise
-        except Exception as e:
-            logger.exception(f"[ww_card] 后台同步异常: {e}")
-            report = f"鸣潮一图流同步异常：{e}"
-        finally:
-            self._sync_proc = None
+                    self._sync_proc = proc
+                    stdout_b, stderr_b = await proc.communicate()
+                    stdout_text = stdout_b.decode("utf-8", errors="replace")
+                    stderr_text = stderr_b.decode("utf-8", errors="replace")
+                    done_match = re.search(
+                        r"\[DONE\]\s*total=(\d+),\s*updated=(\d+),\s*skipped=(\d+),\s*failed=(\d+)",
+                        stdout_text,
+                    )
+                    if proc.returncode == 0 and done_match:
+                        total, upd_cnt, skip_cnt, fail_cnt = done_match.groups()
+                        summary_lines.append(
+                            f"- {gname}：共 {total}｜新增/更新 {upd_cnt}｜跳过 {skip_cnt}｜失败 {fail_cnt}"
+                        )
+                    elif proc.returncode == 0:
+                        summary_lines.append(f"- {gname}：同步完成")
+                    else:
+                        err_tail = (stderr_text.strip() or stdout_text.strip())[-250:]
+                        summary_lines.append(f"- {gname}：失败（退出码 {proc.returncode}）{err_tail}")
+                self._load_aliases()
+                report = "一图流同步完成：\n" + "\n".join(summary_lines)
+            except asyncio.CancelledError:
+                if self._sync_proc and self._sync_proc.returncode is None:
+                    self._sync_proc.terminate()
+                raise
+            except Exception as e:
+                logger.exception(f"[ww_card] 后台同步异常: {e}")
+                report = f"一图流后台同步异常：{e}"
+            finally:
+                self._sync_proc = None
 
         try:
             await self.context.send_message(umo, MessageChain().message(report))
@@ -269,5 +869,12 @@ class WwCardPlugin(Star):
                 self._sync_proc.terminate()
             except Exception:
                 pass
-        if self._sync_task and not self._sync_task.done():
-            self._sync_task.cancel()
+        for task in (self._patrol_task, self._sync_task):
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        self._patrol_task = None
+        self._sync_task = None

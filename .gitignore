@@ -30,8 +30,12 @@ data/cmd_config.json
 data/t2i_templates/
 data/temp/
 
+# Editor & agent ignore files
+.antigravityignore
+
 # Downloaded character/material images (auto-fetched on sync)
 assets/chars/
 assets/shared/
 assets/*.png
+!assets/logo.png
 assets/*.webp

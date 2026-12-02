@@ -1,0 +1,372 @@
+"""《绝区零》一图流游戏适配器（零 AstrBot 依赖）。"""
+
+from __future__ import annotations
+
+import json
+import random
+import time
+from pathlib import Path
+from typing import Any, ClassVar
+
+from playwright.sync_api import sync_playwright
+
+from ...aliases import normalize_key, safe_filename
+from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
+from ...paths import TEMPLATES_DIR, get_runtime_paths
+from ...renderer import (
+    create_jinja_env,
+    get_template_hash,
+    render_card_png,
+    render_local_cards,
+    render_single_json,
+)
+from ..base import BaseGameAdapter
+from .sources import (
+    SCHEMA_VERSION,
+    _resolve_prydwen_slug,
+    assemble_zzz_character,
+    build_en_zh_dictionaries,
+    build_zzz_kb_markdown,
+    fetch_bwiki_agent_fallback,
+    fetch_hoyowiki_agent_detail,
+    fetch_hoyowiki_dictionaries,
+    fetch_obc_catalog,
+    fetch_prydwen_catalog_slugs,
+    fetch_prydwen_character,
+    load_i18n_terms,
+)
+
+
+def is_zzz_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
+    """判断本地绝区零角色 JSON 是否缺失核心攻略数据或模板过期。"""
+    if not json_path.is_file() or json_path.stat().st_size == 0:
+        return True
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    meta = data.get("meta") or {}
+    if meta.get("template_hash") != expected_template_hash:
+        return True
+    if not (data.get("w_engines") or {}).get("items"):
+        return True
+    dd = data.get("drive_discs") or {}
+    if not (dd.get("four_pc") or dd.get("main_stats")):
+        return True
+    if not (data.get("teams") or {}).get("items"):
+        return True
+    return False
+
+
+class ZzzAdapter(BaseGameAdapter):
+    """基于米游社 OBC + HoYoWiki + Prydwen 零 Token 混合管线的《绝区零》适配器。"""
+
+    game_id: ClassVar[str] = "zzz"
+    display_name: ClassVar[str] = "绝区零"
+    aliases: ClassVar[tuple[str, ...]] = ("绝区零", "zzz", "绝")
+    template_name: ClassVar[str] = "card_zzz.html"
+    icon_filename: ClassVar[str] = "zzz.png"
+    default_theme_rgb: ClassVar[str] = "255, 196, 46"
+    schema_version: ClassVar[int] = SCHEMA_VERSION
+
+    def probe_catalog(
+        self,
+        *,
+        proxy: str | None = None,
+        timeout: float = 15.0,
+    ) -> list[CatalogEntry]:
+        """阶段一：纯 HTTP 请求米游社观测枢绝区零目录接口，无需启动浏览器。"""
+        catalog = fetch_obc_catalog(proxy=proxy, timeout=timeout)
+        entries: list[CatalogEntry] = []
+        for agent in catalog.get("agents", []):
+            entries.append(
+                CatalogEntry(
+                    entry_id=str(agent.get("content_id") or ""),
+                    name=str(agent.get("name") or ""),
+                    update_at=str(agent.get("update_at") or ""),
+                    rarity=int(agent.get("rarity") or 5),
+                    element=str(agent.get("element") or ""),
+                    icon_url=str(agent.get("icon_url") or ""),
+                    raw=agent,
+                )
+            )
+        return entries
+
+    def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
+        """校验绝区零音擎、驱动盘与配队核心攻略字段是否就绪。"""
+        missing: list[str] = []
+        engines = (char_json.get("w_engines") or {}).get("items") or []
+        if not engines:
+            missing.append("w_engines")
+
+        discs = char_json.get("drive_discs") or {}
+        has_disc = bool((discs.get("four_pc") or []) or (discs.get("main_stats") or []))
+        if not has_disc:
+            missing.append("drive_discs")
+
+        teams = char_json.get("teams") or {}
+        has_team = bool((teams.get("items") or []) or (teams.get("general_note") or "").strip())
+        if not has_team:
+            missing.append("teams")
+
+        return ReadinessResult(ready=len(missing) == 0, missing_fields=missing)
+
+    def sync_all(
+        self,
+        *,
+        chars: list[str] | None = None,
+        limit: int = 0,
+        force: bool = False,
+        fix_missing: bool = False,
+        render_only: bool = False,
+        min_delay: float = 1.5,
+        max_delay: float = 3.0,
+        data_dir: Path | str | None = None,
+        proxy: str | None = None,
+    ) -> dict[str, Any]:
+        """执行《绝区零》全量/增量同步，或离线重渲染卡片；返回汇总统计字典。"""
+        root_paths = get_runtime_paths(data_dir)
+        game_paths = root_paths.for_game(self.game_id)
+        game_paths.ensure_dirs()
+        template_hash = get_template_hash(self.get_template_path())
+
+        if render_only:
+            stats = render_local_cards(
+                char_names=chars,
+                limit=limit,
+                data_dir=root_paths.data_dir,
+                game_id=self.game_id,
+                template_name=self.template_name,
+            )
+            print(
+                f"\n[DONE] total={stats['total']}, updated={stats['updated']}, "
+                f"skipped={stats['skipped']}, failed={stats['failed']}"
+            )
+            if stats["failed"] > 0:
+                raise SystemExit(1)
+            return stats
+
+        terms = load_i18n_terms()
+        print("[INIT] Fetching miHoYo OBC ZZZ catalog...")
+        obc_catalog = fetch_obc_catalog(proxy=proxy)
+        agents = obc_catalog.get("agents") or []
+        print(f"[INIT] Discovered {len(agents)} ZZZ agents in OBC catalog.")
+
+        hoyo_lists: dict[str, dict[str, list[dict[str, Any]]]] = {}
+        try:
+            print("[INIT] Fetching HoYoWiki EN/ZH dictionaries...")
+            hoyo_lists = fetch_hoyowiki_dictionaries(proxy=proxy)
+        except Exception as e:
+            print(f"[WARN] HoYoWiki dictionary fetch failed (fallback active): {e}")
+
+        dicts = build_en_zh_dictionaries(hoyo_lists, obc_catalog, terms)
+
+        prydwen_slugs: list[str] = []
+        try:
+            print("[INIT] Fetching Prydwen ZZZ character catalog...")
+            prydwen_slugs = fetch_prydwen_catalog_slugs(proxy=proxy)
+            print(f"[INIT] Discovered {len(prydwen_slugs)} Prydwen slugs.")
+        except Exception as e:
+            print(f"[WARN] Prydwen catalog fetch failed (fallback active): {e}")
+
+        resolver = self.get_resolver()
+        wanted_norm: set[str] = set()
+        if chars:
+            for c in chars:
+                if c and c.strip():
+                    wanted_norm.add(normalize_key(c))
+                    wanted_norm.add(normalize_key(resolver.resolve_name(c)))
+
+        targets = agents
+        if wanted_norm:
+            targets = [a for a in targets if normalize_key(a.get("name", "")) in wanted_norm]
+        if fix_missing:
+            targets = [
+                a
+                for a in targets
+                if is_zzz_char_missing_data(
+                    game_paths.chars_dir / f"{safe_filename(a.get('name', ''))}.json",
+                    template_hash,
+                )
+            ]
+            print(f"[INIT] --fix-missing matched {len(targets)} ZZZ agents.")
+        if limit > 0:
+            targets = targets[:limit]
+
+        stats = {"total": len(targets), "updated": 0, "skipped": 0, "failed": 0}
+        if not targets:
+            return stats
+
+        jinja_env = create_jinja_env(TEMPLATES_DIR)
+        launch_kwargs: dict[str, Any] = {"headless": True}
+        if proxy:
+            launch_kwargs["proxy"] = {"server": proxy}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(**launch_kwargs)
+            try:
+                render_page = browser.new_page(
+                    viewport={"width": 900, "height": 1200},
+                    device_scale_factor=2,
+                )
+
+                for idx, agent in enumerate(targets):
+                    name = agent.get("name", "")
+                    sname = safe_filename(name)
+                    json_path = game_paths.chars_dir / f"{sname}.json"
+                    png_path = game_paths.cards_dir / f"{sname}.png"
+                    md_path = game_paths.kb_docs_dir / f"{sname}.md"
+                    rec_upd = agent.get("update_at")
+
+                    if not force and not fix_missing and json_path.exists() and png_path.exists() and md_path.exists():
+                        if json_path.stat().st_size > 0 and png_path.stat().st_size > 0 and md_path.stat().st_size > 0:
+                            try:
+                                old = json.loads(json_path.read_text(encoding="utf-8"))
+                                meta = old.get("meta") or {}
+                                if (
+                                    meta.get("catalog_update_at") == rec_upd
+                                    and meta.get("template_hash") == template_hash
+                                    and meta.get("schema_version") == SCHEMA_VERSION
+                                ):
+                                    print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
+                                    stats["skipped"] += 1
+                                    continue
+                            except Exception:
+                                pass
+
+                    print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (obc_id={agent.get('content_id')})...")
+                    try:
+                        hoyo_ep = (dicts.get("agents_zh_to_ep") or {}).get(name, "")
+                        hoyo_detail: dict[str, Any] = {}
+                        if hoyo_ep:
+                            try:
+                                hoyo_detail = fetch_hoyowiki_agent_detail(
+                                    hoyo_ep,
+                                    materials_by_ep_id=dicts.get("materials_by_ep_id"),
+                                    obc_mats_by_norm=dicts.get("obc_mats_by_norm"),
+                                    proxy=proxy,
+                                )
+                            except Exception as e:
+                                print(f"  -> [WARN] HoYoWiki detail failed for {name}: {e}")
+
+                        bwiki_data: dict[str, Any] = {}
+                        if not hoyo_detail:
+                            try:
+                                bwiki_data = fetch_bwiki_agent_fallback(name, proxy=proxy)
+                            except Exception as e:
+                                print(f"  -> [WARN] BWIKI fallback failed for {name}: {e}")
+
+                        prydwen_data: dict[str, Any] = {}
+                        p_slug = _resolve_prydwen_slug(name, agent, dicts, prydwen_slugs, terms)
+                        if p_slug:
+                            try:
+                                prydwen_data = fetch_prydwen_character(p_slug, proxy=proxy)
+                            except Exception as e:
+                                print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
+
+                        char_json, kb_md = assemble_zzz_character(
+                            agent,
+                            hoyo_detail,
+                            prydwen_data,
+                            bwiki_data,
+                            dicts,
+                            terms,
+                            template_hash=template_hash,
+                            catalog_update_at=str(rec_upd or ""),
+                            game_paths=game_paths,
+                            proxy=proxy,
+                        )
+                        char_json = apply_char_overrides(
+                            char_json,
+                            self.game_id,
+                            name,
+                            runtime_overrides_dir=root_paths.overrides_dir,
+                        )
+                        if (char_json.get("meta") or {}).get("overrides_applied"):
+                            kb_md = build_zzz_kb_markdown(char_json)
+
+                        json_path.write_text(json.dumps(char_json, ensure_ascii=False, indent=2), encoding="utf-8")
+                        md_path.write_text(kb_md, encoding="utf-8")
+                        pw, ph = render_card_png(
+                            render_page,
+                            jinja_env,
+                            char_json,
+                            png_path,
+                            runtime_paths=game_paths,
+                            template_name=self.template_name,
+                            game_id=self.game_id,
+                            adapter=self,
+                        )
+                        print(f"  -> OK: {json_path.name} | {md_path.name} | {png_path.name} ({pw}x{ph})")
+                        stats["updated"] += 1
+                    except Exception as e:
+                        print(f"  -> [ERROR] {name}: {e}")
+                        stats["failed"] += 1
+
+                    if idx < len(targets) - 1:
+                        delay = random.uniform(min_delay, max_delay)
+                        print(f"  [SLEEP] {delay:.2f}s")
+                        time.sleep(delay)
+            finally:
+                browser.close()
+
+        print(
+            f"\n[DONE] total={stats['total']}, updated={stats['updated']}, "
+            f"skipped={stats['skipped']}, failed={stats['failed']}"
+        )
+        if stats["failed"] > 0:
+            raise SystemExit(1)
+        return stats
+
+    def ensure_character_card(
+        self,
+        raw_name: str,
+        *,
+        force_render: bool = False,
+        force_sync: bool = False,
+        allow_online_sync: bool = True,
+        data_dir: Path | str | None = None,
+        proxy: str | None = None,
+    ) -> tuple[str, Path]:
+        """根据绝区零代理人名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取生成。"""
+        root_paths = get_runtime_paths(data_dir)
+        game_paths = root_paths.for_game(self.game_id)
+        resolver = self.get_resolver()
+        canonical, card_path = resolver.resolve_card_path(raw_name, cards_dir=game_paths.cards_dir)
+        if not canonical:
+            raise ValueError("角色名不能为空")
+
+        if force_sync:
+            if not allow_online_sync:
+                raise PermissionError("当前未允许在线抓取同步")
+            self.sync_all(chars=[canonical], force=True, data_dir=root_paths.data_dir, proxy=proxy)
+            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
+            if new_card:
+                return resolved_name, new_card
+            raise FileNotFoundError(f"在线同步完成，但未找到角色「{canonical}」的数据，请检查名称是否正确。")
+
+        if not force_render and card_path is not None:
+            return canonical, card_path
+
+        json_name, json_path = resolver.resolve_json_path(canonical, data_chars_dir=game_paths.chars_dir)
+        if json_path is not None:
+            target_png = game_paths.cards_dir / f"{json_path.stem}.png"
+            render_single_json(
+                json_path,
+                target_png,
+                data_dir=root_paths.data_dir,
+                game_id=self.game_id,
+                template_name=self.template_name,
+            )
+            return json_name, target_png
+
+        if allow_online_sync:
+            self.sync_all(chars=[canonical], data_dir=root_paths.data_dir, proxy=proxy)
+            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
+            if new_card:
+                return resolved_name, new_card
+
+        raise FileNotFoundError(
+            f"未找到角色「{raw_name}」（归一化：{canonical}）的本地数据或卡片；"
+            "请先执行全量/单角色同步，或确认角色名称。"
+        )

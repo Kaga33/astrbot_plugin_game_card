@@ -1,0 +1,1413 @@
+{% extends "base.html" %}
+
+{% block title %}{{ character.name }} - 鸣潮角色一图流{% endblock %}
+
+{% block theme_styles %}
+  /* Element theme overrides */
+  #card-root[data-element="spectro"] {
+    --accent: #f3d26b;
+    --accent-2: #fff0b3;
+    --accent-rgb: 243, 210, 107;
+    --bg-tint: rgba(243, 210, 107, 0.08);
+  }
+  #card-root[data-element="havoc"] {
+    --accent: #d95b96;
+    --accent-2: #f79ac6;
+    --accent-rgb: 217, 91, 150;
+    --bg-tint: rgba(217, 91, 150, 0.08);
+  }
+  #card-root[data-element="fusion"] {
+    --accent: #f06543;
+    --accent-2: #ffa085;
+    --accent-rgb: 240, 101, 67;
+    --bg-tint: rgba(240, 101, 67, 0.08);
+  }
+  #card-root[data-element="glacio"] {
+    --accent: #4ec8f0;
+    --accent-2: #9ee6fc;
+    --accent-rgb: 78, 200, 240;
+    --bg-tint: rgba(78, 200, 240, 0.08);
+  }
+  #card-root[data-element="electro"] {
+    --accent: #a66bff;
+    --accent-2: #cfb0ff;
+    --accent-rgb: 166, 107, 255;
+    --bg-tint: rgba(166, 107, 255, 0.08);
+  }
+  #card-root[data-element="aero"] {
+    --accent: #45d9a8;
+    --accent-2: #94f2d2;
+    --accent-rgb: 69, 217, 168;
+    --bg-tint: rgba(69, 217, 168, 0.08);
+  }
+{% endblock %}
+
+{% block extra_styles %}
+  /* ==================== 1. HERO SECTION ==================== */
+  .hero {
+    position: relative;
+    width: 900px;
+    overflow: hidden;
+    background: #0c0f18;
+    border-bottom: 2px solid rgba(var(--accent-rgb), 0.55);
+  }
+
+  .hero-stage {
+    position: relative;
+    height: 410px;
+    overflow: hidden;
+  }
+
+  .hero-bg-splash {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 60% 35%;
+    opacity: 0.34;
+    filter: saturate(1.08) contrast(1.06);
+    transform: scale(1.06);
+  }
+
+  .hero-scrim {
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(90deg, rgba(9, 11, 16, 0.96) 0%, rgba(9, 11, 16, 0.84) 44%, rgba(9, 11, 16, 0.22) 78%, rgba(9, 11, 16, 0.55) 100%),
+      linear-gradient(180deg, rgba(9, 11, 16, 0.35) 0%, rgba(9, 11, 16, 0.05) 45%, rgba(9, 11, 16, 0.96) 100%);
+    z-index: 1;
+  }
+
+  .hero-glow {
+    position: absolute;
+    right: 65px;
+    top: 30px;
+    width: 340px;
+    height: 340px;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(var(--accent-rgb), 0.24) 0%, transparent 68%);
+    z-index: 1;
+    pointer-events: none;
+  }
+
+  .hero-stand-wrap {
+    position: absolute;
+    right: 8px;
+    top: 6px;
+    width: 445px;
+    height: 408px;
+    z-index: 2;
+    pointer-events: none;
+    overflow: hidden;
+  }
+
+  .hero-stand {
+    width: 100%;
+    height: 600px;
+    object-fit: contain;
+    object-position: top center;
+    filter: drop-shadow(0 8px 24px rgba(0, 0, 0, 0.65));
+  }
+
+  .hero-left {
+    position: relative;
+    z-index: 3;
+    width: 525px;
+    height: 100%;
+    padding: 22px 0 18px 26px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+
+  .hero-kicker {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    letter-spacing: 1.8px;
+    color: var(--accent-2);
+    text-transform: uppercase;
+  }
+
+  .kicker-dot {
+    width: 7px;
+    height: 7px;
+    background: var(--accent);
+    transform: rotate(45deg);
+    box-shadow: 0 0 8px var(--accent);
+  }
+
+  .hero-badges {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 10px;
+  }
+
+  .stars {
+    color: #f6c945;
+    font-size: 16px;
+    letter-spacing: 2px;
+    text-shadow: 0 0 10px rgba(246, 201, 69, 0.45);
+    margin-right: 4px;
+  }
+
+  .stars.star-4 {
+    color: #c084fc;
+    text-shadow: 0 0 10px rgba(192, 132, 252, 0.45);
+  }
+
+  .meta-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 10px;
+    border-radius: 3px;
+    font-size: 12px;
+    font-weight: 600;
+    background: rgba(var(--accent-rgb), 0.14);
+    border: 1px solid rgba(var(--accent-rgb), 0.45);
+    color: var(--accent-2);
+  }
+
+  .meta-pill.neutral {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.16);
+    color: var(--text-main);
+  }
+
+  .camp-icon {
+    width: 16px;
+    height: 16px;
+    display: block;
+    object-fit: contain;
+    filter: brightness(0) invert(1) drop-shadow(0 0 4px rgba(var(--accent-rgb), 0.75));
+  }
+
+  .meta-pill.weapon-pill {
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    color: #D1D5DB;
+  }
+
+  .weapon-type-icon {
+    width: 16px;
+    height: 16px;
+    display: inline-block;
+    flex-shrink: 0;
+    background-color: #E5E7EB;
+    -webkit-mask-image: var(--weapon-icon);
+    mask-image: var(--weapon-icon);
+    -webkit-mask-size: contain;
+    mask-size: contain;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+  }
+
+  .hero-name-row {
+    display: flex;
+    align-items: baseline;
+    gap: 14px;
+    margin-top: 8px;
+  }
+
+  .hero-name {
+    font-size: 54px;
+    font-weight: 800;
+    line-height: 1.04;
+    letter-spacing: 2px;
+    color: #ffffff;
+    text-shadow: 0 4px 20px rgba(0, 0, 0, 0.75);
+  }
+
+  .hero-en {
+    font-family: var(--font-display);
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: 2px;
+    color: rgba(var(--accent-rgb), 0.88);
+    text-transform: uppercase;
+  }
+
+  .hero-org {
+    margin-top: 4px;
+    font-size: 12.5px;
+    color: var(--text-sub);
+  }
+
+  .hero-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-top: 12px;
+  }
+
+  .role-tag {
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 11px;
+    border-radius: 2px;
+    background: rgba(22, 27, 40, 0.9);
+    border-left: 3px solid var(--accent);
+    border-top: 1px solid rgba(255, 255, 255, 0.09);
+    border-right: 1px solid rgba(255, 255, 255, 0.09);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+    color: #eef2f7;
+  }
+
+  .hero-quote {
+    margin-top: 12px;
+    max-width: 430px;
+    font-size: 12px;
+    line-height: 1.55;
+    color: #b7c2d4;
+    background: rgba(11, 14, 20, 0.65);
+    border-left: 2px solid rgba(var(--accent-rgb), 0.55);
+    padding: 7px 11px;
+    border-radius: 0 4px 4px 0;
+  }
+
+  /* Resonance Chain Bar inside Hero bottom */
+  .chain-strip {
+    position: relative;
+    z-index: 4;
+    background: linear-gradient(180deg, rgba(16, 20, 30, 0.96) 0%, rgba(12, 15, 23, 0.99) 100%);
+    border-top: 1px solid rgba(var(--accent-rgb), 0.35);
+    padding: 12px 24px 14px;
+  }
+
+  .chain-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 8px;
+  }
+
+  .chain-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--accent-2);
+  }
+
+  .chain-summary-text {
+    font-size: 12px;
+    line-height: 1.55;
+    color: #d6deeb;
+    margin-bottom: 9px;
+  }
+
+  .chain-nodes {
+    display: grid;
+    grid-template-columns: repeat(6, 1fr);
+    gap: 7px;
+  }
+
+  .chain-node {
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 4px;
+    padding: 6px 7px;
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+  }
+
+  .chain-node.rec {
+    background: rgba(var(--accent-rgb), 0.10);
+    border-color: rgba(var(--accent-rgb), 0.45);
+  }
+
+  .chain-icon-wrap {
+    width: 28px;
+    height: 28px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 50% 35%, rgba(var(--accent-rgb), 0.24), rgba(34, 42, 60, 0.95));
+    border: 1px solid rgba(var(--accent-rgb), 0.5);
+    box-shadow: inset 0 0 6px rgba(var(--accent-rgb), 0.16);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .chain-node.rec .chain-icon-wrap {
+    background: radial-gradient(circle at 50% 35%, rgba(var(--accent-rgb), 0.36), rgba(40, 48, 68, 0.96));
+    border-color: rgba(var(--accent-rgb), 0.78);
+    box-shadow: inset 0 0 8px rgba(var(--accent-rgb), 0.28);
+  }
+
+  .chain-node-icon {
+    width: 19px;
+    height: 19px;
+    object-fit: contain;
+    filter: invert(1) contrast(1.25) brightness(1.1);
+    mix-blend-mode: screen;
+  }
+
+  .chain-node-body {
+    min-width: 0;
+  }
+
+  .chain-node-label {
+    font-family: var(--font-display);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-sub);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .chain-node.rec .chain-node-label {
+    color: var(--accent-2);
+  }
+
+  .chain-badge {
+    font-size: 9.5px;
+    padding: 0 4px;
+    border-radius: 2px;
+    background: var(--accent);
+    color: #111;
+    font-weight: 800;
+  }
+
+  .chain-node-desc {
+    font-size: 10.5px;
+    line-height: 1.35;
+    color: var(--text-sub);
+    margin-top: 2px;
+  }
+
+  /* ==================== 2. TWO-COLUMN QUICK VIEW ==================== */
+  /* Left: Weapons */
+  .weapon-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1;
+  }
+
+  .weapon-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 11px 12px;
+    display: flex;
+    gap: 12px;
+    position: relative;
+  }
+
+  .weapon-card.r5 {
+    background: linear-gradient(135deg, rgba(240, 185, 73, 0.13) 0%, rgba(22, 27, 40, 0.96) 62%);
+    border-color: rgba(240, 185, 73, 0.5);
+  }
+
+  .weapon-card.r4 {
+    background: linear-gradient(135deg, rgba(181, 116, 245, 0.09) 0%, rgba(22, 27, 40, 0.96) 62%);
+    border-color: rgba(181, 116, 245, 0.35);
+  }
+
+  .weapon-card.r3 {
+    background: linear-gradient(135deg, rgba(78, 168, 245, 0.09) 0%, rgba(22, 27, 40, 0.96) 62%);
+    border-color: rgba(78, 168, 245, 0.35);
+  }
+
+  .weapon-icon-box {
+    width: 68px;
+    height: 68px;
+    border-radius: 5px;
+    background: radial-gradient(circle at 50% 45%, rgba(255, 255, 255, 0.08), rgba(9, 11, 16, 0.9));
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .weapon-card.r5 .weapon-icon-box {
+    border-color: rgba(240, 185, 73, 0.65);
+    box-shadow: inset 0 0 14px rgba(240, 185, 73, 0.22);
+  }
+
+  .weapon-card.r4 .weapon-icon-box {
+    border-color: rgba(181, 116, 245, 0.55);
+  }
+
+  .weapon-card.r3 .weapon-icon-box {
+    border-color: rgba(78, 168, 245, 0.55);
+  }
+
+  .weapon-icon-box img {
+    width: 58px;
+    height: 58px;
+    object-fit: contain;
+  }
+
+  .weapon-rarity-bar {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    height: 3px;
+    background: var(--r5);
+  }
+  .weapon-card.r4 .weapon-rarity-bar {
+    background: var(--r4);
+  }
+  .weapon-card.r3 .weapon-rarity-bar {
+    background: var(--r3);
+  }
+
+  .weapon-info {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .weapon-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .weapon-name {
+    font-size: 15.5px;
+    font-weight: 700;
+    color: #fff;
+  }
+
+  .weapon-tier {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: rgba(240, 185, 73, 0.2);
+    color: #ffd875;
+    border: 1px solid rgba(240, 185, 73, 0.45);
+    white-space: nowrap;
+  }
+
+  .weapon-card.r4 .weapon-tier {
+    background: rgba(181, 116, 245, 0.18);
+    color: #ddb8ff;
+    border-color: rgba(181, 116, 245, 0.4);
+  }
+
+  .weapon-card.r3 .weapon-tier {
+    background: rgba(78, 168, 245, 0.18);
+    color: #a6d8ff;
+    border-color: rgba(78, 168, 245, 0.4);
+  }
+
+  .weapon-stats {
+    display: flex;
+    gap: 8px;
+    margin-top: 5px;
+    font-family: var(--font-display);
+    font-size: 11.5px;
+  }
+
+  .w-stat {
+    background: rgba(0, 0, 0, 0.35);
+    padding: 2px 7px;
+    border-radius: 3px;
+    color: var(--text-sub);
+  }
+
+  .w-stat strong {
+    color: var(--accent-2);
+  }
+
+  .weapon-note {
+    margin-top: 6px;
+    font-size: 11.5px;
+    line-height: 1.48;
+    color: #c2cde0;
+  }
+
+  .weapon-footnote {
+    margin-top: auto;
+    padding: 8px 10px;
+    font-size: 11px;
+    line-height: 1.45;
+    color: var(--text-sub);
+    background: rgba(9, 11, 16, 0.58);
+    border: 1px dashed rgba(var(--accent-rgb), 0.25);
+    border-radius: 4px;
+  }
+
+  /* Right: Skills & Graduation Stats */
+  .skill-prio-banner {
+    background: rgba(var(--accent-rgb), 0.10);
+    border: 1px solid rgba(var(--accent-rgb), 0.35);
+    border-radius: 4px;
+    padding: 7px 11px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--accent-2);
+    margin-bottom: 10px;
+    line-height: 1.45;
+  }
+
+  .skill-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 8px;
+    margin-bottom: 10px;
+  }
+
+  .skill-item {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 7px 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .skill-item.top {
+    border-color: rgba(var(--accent-rgb), 0.45);
+    background: rgba(var(--accent-rgb), 0.07);
+  }
+
+  .skill-icon-wrap {
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 50% 35%, rgba(var(--accent-rgb), 0.26), rgba(32, 40, 58, 0.94));
+    border: 1px solid rgba(var(--accent-rgb), 0.55);
+    box-shadow: inset 0 0 8px rgba(var(--accent-rgb), 0.18);
+    flex-shrink: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .skill-icon {
+    width: 22px;
+    height: 22px;
+    object-fit: contain;
+    filter: brightness(0) invert(1) opacity(0.95);
+  }
+
+  .skill-meta {
+    min-width: 0;
+  }
+
+  .skill-name {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-main);
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .skill-rank {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--accent);
+  }
+
+  .skill-lvl {
+    font-family: var(--font-display);
+    font-size: 11px;
+    color: var(--text-sub);
+    margin-top: 1px;
+  }
+
+  .rotation-box {
+    background: rgba(9, 12, 18, 0.78);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    color: var(--text-sub);
+    margin-bottom: 12px;
+  }
+
+  .rotation-box strong {
+    color: var(--accent-2);
+    margin-right: 6px;
+  }
+
+  .sub-divider {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-main);
+    margin-bottom: 8px;
+    padding-top: 10px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .gauge-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 8px;
+  }
+
+  .gauge-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 4px;
+    padding: 8px 10px;
+  }
+
+  .gauge-card.hi {
+    border-color: rgba(var(--accent-rgb), 0.5);
+    background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.14), rgba(22, 27, 40, 0.95));
+  }
+
+  .gauge-label {
+    font-size: 11px;
+    color: var(--text-sub);
+  }
+
+  .gauge-val {
+    font-family: var(--font-display);
+    font-size: 18px;
+    font-weight: 700;
+    color: #fff;
+    margin-top: 2px;
+  }
+
+  .gauge-card.hi .gauge-val {
+    color: var(--accent-2);
+  }
+
+  .gauge-sub {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+    line-height: 1.3;
+  }
+
+  /* ==================== 3. ECHO SECTION ==================== */
+  .echo-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 14px;
+  }
+
+  .echo-left {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .echo-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 10px 12px;
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+  }
+
+  .echo-set-icon {
+    width: 56px;
+    height: 56px;
+    border-radius: 50%;
+    background: rgba(var(--accent-rgb), 0.12);
+    border: 1px solid rgba(var(--accent-rgb), 0.45);
+    padding: 6px;
+    object-fit: contain;
+    flex-shrink: 0;
+  }
+
+  .echo-main-icon {
+    width: 64px;
+    height: 64px;
+    border-radius: 6px;
+    background: rgba(9, 11, 16, 0.85);
+    border: 1px solid rgba(var(--accent-rgb), 0.4);
+    padding: 4px;
+    object-fit: contain;
+    flex-shrink: 0;
+  }
+
+  .echo-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .echo-name {
+    font-size: 15px;
+    font-weight: 700;
+    color: #fff;
+  }
+
+  .echo-tag {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 1px 7px;
+    border-radius: 3px;
+    background: rgba(var(--accent-rgb), 0.16);
+    border: 1px solid rgba(var(--accent-rgb), 0.45);
+    color: var(--accent-2);
+  }
+
+  .echo-desc {
+    margin-top: 5px;
+    font-size: 11.5px;
+    line-height: 1.48;
+    color: var(--text-sub);
+  }
+
+  .echo-desc strong {
+    color: var(--text-main);
+  }
+
+  .echo-right {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .cost-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .cost-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-sub);
+    white-space: nowrap;
+  }
+
+  .cost-slots {
+    display: flex;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .cost-badge {
+    width: 31px;
+    height: 28px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-family: var(--font-display);
+    font-size: 13px;
+    font-weight: 800;
+    background: rgba(var(--accent-rgb), 0.15);
+    border: 1px solid rgba(var(--accent-rgb), 0.55);
+    color: var(--accent-2);
+  }
+
+  .cost-badge.c4 {
+    background: rgba(240, 185, 73, 0.22);
+    border-color: rgba(240, 185, 73, 0.65);
+    color: #ffe08a;
+  }
+
+  .cost-badge.c1 {
+    background: rgba(255, 255, 255, 0.06);
+    border-color: rgba(255, 255, 255, 0.2);
+    color: var(--text-main);
+  }
+
+  .main-stat-table {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .ms-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    background: rgba(9, 11, 16, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 3px;
+    padding: 6px 10px;
+    font-size: 12px;
+  }
+
+  .ms-cost {
+    font-family: var(--font-mono);
+    font-weight: 700;
+    color: var(--accent);
+  }
+
+  .ms-val {
+    font-weight: 600;
+    color: var(--text-main);
+  }
+
+  .substat-block {
+    padding-top: 7px;
+    border-top: 1px dashed rgba(255, 255, 255, 0.09);
+  }
+
+  .substat-label {
+    font-size: 11px;
+    color: var(--text-sub);
+    font-weight: 700;
+    margin-bottom: 5px;
+  }
+
+  .substat-chain {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+  }
+
+  .substat-pill {
+    background: rgba(var(--accent-rgb), 0.12);
+    border: 1px solid rgba(var(--accent-rgb), 0.35);
+    color: var(--accent-2);
+    padding: 2px 6px;
+    border-radius: 3px;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .substat-arrow {
+    color: var(--text-muted);
+    font-weight: 700;
+  }
+
+  /* ==================== 4. TEAMS SECTION ==================== */
+  .team-general {
+    font-size: 12px;
+    color: var(--text-sub);
+    background: rgba(var(--accent-rgb), 0.08);
+    border-left: 3px solid var(--accent);
+    padding: 7px 11px;
+    border-radius: 0 4px 4px 0;
+    margin-bottom: 11px;
+  }
+
+  .team-list {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+  }
+
+  .team-list.single {
+    grid-template-columns: 1fr;
+  }
+
+  .team-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-subtle);
+    border-radius: 5px;
+    padding: 11px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+  }
+
+  .team-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .team-name {
+    font-size: 14px;
+    font-weight: 700;
+    color: #fff;
+  }
+
+  .team-tag {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 3px;
+    background: rgba(var(--accent-rgb), 0.14);
+    border: 1px solid rgba(var(--accent-rgb), 0.4);
+    color: var(--accent-2);
+  }
+
+  .avatar-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    background: rgba(9, 11, 16, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 5px;
+    padding: 9px 10px;
+  }
+
+  .mate-item {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    flex: 1;
+    min-width: 0;
+  }
+
+  .mate-avatar {
+    width: 62px;
+    height: 62px;
+    border-radius: 8px;
+    overflow: hidden;
+    background: radial-gradient(circle at 50% 30%, rgba(var(--accent-rgb), 0.18), #141925);
+    border: 1.5px solid rgba(255, 255, 255, 0.22);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--accent-2);
+  }
+
+  .mate-item.is-self .mate-avatar {
+    border-color: var(--accent);
+    box-shadow: 0 0 12px rgba(var(--accent-rgb), 0.35);
+  }
+
+  .mate-avatar img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    object-position: 50% 8%;
+  }
+
+  .mate-name {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: #fff;
+    margin-top: 5px;
+  }
+
+  .mate-role {
+    font-size: 10px;
+    color: var(--text-sub);
+    margin-top: 1px;
+    white-space: nowrap;
+  }
+
+  .mate-link {
+    font-family: var(--font-mono);
+    font-size: 14px;
+    font-weight: 700;
+    color: rgba(var(--accent-rgb), 0.75);
+    margin-top: -18px;
+  }
+
+  .team-note {
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: #c2cde0;
+  }
+
+  .team-rot {
+    font-size: 10.5px;
+    line-height: 1.4;
+    color: var(--text-muted);
+    background: rgba(0, 0, 0, 0.28);
+    padding: 5px 8px;
+    border-radius: 3px;
+  }
+{% endblock %}
+
+{% block root_attrs %}data-element="{{ character.element_key }}"{% endblock %}
+
+{% block content %}
+  <!-- 1. HERO CHARACTER CARD -->
+  <header class="hero">
+    <div class="hero-stage">
+      {% if character.portrait_local %}
+      <img class="hero-bg-splash" src="{{ character.portrait_local }}" alt="{{ character.name }}背景立绘" />
+      {% endif %}
+      <div class="hero-scrim"></div>
+      <div class="hero-glow"></div>
+
+      {% if character.portrait_stand_local %}
+      <div class="hero-stand-wrap">
+        <img class="hero-stand" src="{{ character.portrait_stand_local }}" alt="{{ character.name }}立绘" />
+      </div>
+      {% endif %}
+
+      <div class="hero-left">
+        <div>
+          <div class="hero-kicker">
+            <span class="kicker-dot"></span>
+            <span>WUTHERING WAVES // RESONATOR GUIDE · {{ character.version }}</span>
+          </div>
+
+          <div class="hero-badges">
+            <span class="stars {% if character.rarity == 4 %}star-4{% endif %}">{% for _ in range(character.rarity) %}★{% endfor %}</span>
+            <span class="meta-pill">
+              {% if character.camp_icon_local %}
+              <img class="camp-icon" src="{{ character.camp_icon_local }}" alt="" />
+              {% endif %}
+              {{ character.element }}
+            </span>
+            <span class="meta-pill weapon-pill">
+              {% if character.weapon_type_icon_uri %}
+              <span class="weapon-type-icon" style="--weapon-icon: url('{{ character.weapon_type_icon_uri }}');" aria-hidden="true"></span>
+              {% endif %}
+              <span>{{ character.weapon_type }}</span>
+            </span>
+          </div>
+
+          <div class="hero-name-row">
+            <h1 class="hero-name">{{ character.name }}</h1>
+            <span class="hero-en">{{ character.en_name }}</span>
+          </div>
+          <div class="hero-org">{{ character.title }}</div>
+
+          <div class="hero-tags">
+            {% for tag in character.role_tags %}
+            <span class="role-tag">{{ tag }}</span>
+            {% endfor %}
+          </div>
+        </div>
+
+        {% if character.role_comment %}
+        <div class="hero-quote">{{ character.role_comment }}</div>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- Key Resonance Chains Strip -->
+    <div class="chain-strip">
+      <div class="chain-header">
+        <div class="chain-title">
+          <span class="kicker-dot"></span>
+          <span>关键共鸣链简评</span>
+        </div>
+        <span class="sec-code">RESONANCE CHAIN // KEY NODES</span>
+      </div>
+      <div class="chain-summary-text">{{ character.chain_summary }}</div>
+      <div class="chain-nodes">
+        {% for c in character.resonance_chains %}
+        <div class="chain-node {% if c.recommended %}rec{% endif %}">
+          {% if c.icon_local %}
+          <span class="chain-icon-wrap"><img class="chain-node-icon" src="{{ c.icon_local }}" alt="{{ c.node }}" /></span>
+          {% endif %}
+          <div class="chain-node-body">
+            <div class="chain-node-label">
+              <span>{{ c.node }}</span>
+              {% if c.recommended %}<span class="chain-badge">推荐</span>{% endif %}
+            </div>
+            <div class="chain-node-desc">{{ c.title }}</div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </header>
+
+  <!-- 2. TWO-COLUMN QUICK OVERVIEW: WEAPONS (LEFT) / SKILLS & STATS (RIGHT) -->
+  <section class="two-col">
+    <!-- Left Column: Weapons -->
+    <div class="section">
+      <div class="sec-head">
+        <div class="sec-title-wrap">
+          <div class="sec-bar"></div>
+          <h2 class="sec-title">武器推荐</h2>
+        </div>
+        <span class="sec-code">{{ weapons.order_text }}</span>
+      </div>
+
+      <div class="weapon-list">
+        {% if weapons['items'] %}
+        {% for w in weapons['items'] %}
+        <div class="weapon-card r{{ w.rarity if w.rarity in (3, 4, 5) else 4 }}">
+          <div class="weapon-icon-box">
+            {% if w.icon_local %}<img src="{{ w.icon_local }}" alt="{{ w.name }}" />{% endif %}
+            <div class="weapon-rarity-bar"></div>
+          </div>
+          <div class="weapon-info">
+            <div class="weapon-top">
+              <span class="weapon-name">{{ w.name }}</span>
+              <span class="weapon-tier">{{ w.tier }}</span>
+            </div>
+            <div class="weapon-stats">
+              {% if w.atk_90 %}<span class="w-stat">90级攻击 <strong>{{ w.atk_90 }}</strong></span>{% endif %}
+              {% if w.main_stat %}<span class="w-stat"><strong>{{ w.main_stat }}</strong></span>{% endif %}
+            </div>
+            <div class="weapon-note">{{ w.note }}</div>
+          </div>
+        </div>
+        {% endfor %}
+        {% else %}
+        <div class="empty-hint">暂无武器推荐攻略数据</div>
+        {% endif %}
+
+        {% if weapons.note %}
+        <div class="weapon-footnote">{{ weapons.note }}</div>
+        {% endif %}
+      </div>
+    </div>
+
+    <!-- Right Column: Skills Priority & Graduation Panel -->
+    <div class="section">
+      <div class="sec-head">
+        <div class="sec-title-wrap">
+          <div class="sec-bar"></div>
+          <h2 class="sec-title">技能加点 &amp; 毕业面板</h2>
+        </div>
+        <span class="sec-code">SKILLS &amp; BENCHMARK</span>
+      </div>
+
+      <div class="skill-prio-banner">{{ skills.priority_text }}</div>
+
+      <div class="skill-grid">
+        {% for sk in skills.priority %}
+        <div class="skill-item {% if sk.rank <= 3 %}top{% endif %}">
+          {% if sk.icon_local %}
+          <span class="skill-icon-wrap"><img class="skill-icon" src="{{ sk.icon_local }}" alt="{{ sk.name }}" /></span>
+          {% endif %}
+          <div class="skill-meta">
+            <div class="skill-name">
+              <span class="skill-rank">#{{ sk.rank }}</span>
+              <span>{{ sk.name }}</span>
+            </div>
+            <div class="skill-lvl">{{ sk.level_target }}</div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      {% if skills.rotation %}
+      <div class="rotation-box"><strong>推荐手法</strong>{{ skills.rotation }}</div>
+      {% endif %}
+
+      <div class="sub-divider">
+        <span>毕业参考面板 &amp; 阈值</span>
+        <span class="sec-code">LV.90 TARGET</span>
+      </div>
+
+      <div class="gauge-grid">
+        {% for g in graduation_stats['items'] %}
+        <div class="gauge-card {% if g.highlight %}hi{% endif %}">
+          <div class="gauge-label">{{ g.label }}</div>
+          <div class="gauge-val">{{ g.value }}</div>
+          <div class="gauge-sub">{{ g.sub }}</div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+  </section>
+
+  <!-- 3. ECHO CORE BUILD -->
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">声骸核心配置</h2>
+      </div>
+      <span class="sec-code">ECHO BUILD // COST {{ echoes.cost_plan }}</span>
+    </div>
+
+    {% if echoes.sets or echoes.main_echo.name or echoes.main_stats %}
+    <div class="echo-grid">
+      <div class="echo-left">
+        {% for es in echoes.sets %}
+        <div class="echo-card">
+          {% if es.icon_local %}<img class="echo-set-icon" src="{{ es.icon_local }}" alt="{{ es.name }}" />{% endif %}
+          <div>
+            <div class="echo-head">
+              <span class="echo-name">{{ es.name }}</span>
+              <span class="echo-tag">{{ es.pieces }}</span>
+            </div>
+            <div class="echo-desc">
+              {% if es.two_pc %}<strong>2件套：</strong>{{ es.two_pc }}<br />{% endif %}
+              {% if es.five_pc %}<strong>{{ es.main_pc_label | default('5件套') }}：</strong>{{ es.five_pc }}{% endif %}
+            </div>
+          </div>
+        </div>
+        {% endfor %}
+
+        {% if echoes.main_echo.name %}
+        <div class="echo-card">
+          {% if echoes.main_echo.icon_local %}<img class="echo-main-icon" src="{{ echoes.main_echo.icon_local }}" alt="{{ echoes.main_echo.name }}" />{% endif %}
+          <div>
+            <div class="echo-head">
+              <span class="echo-name">主声骸：{{ echoes.main_echo.name }}</span>
+              {% if echoes.main_echo.cost %}<span class="echo-tag">COST {{ echoes.main_echo.cost }}{% if echoes.main_echo.tier %} · {{ echoes.main_echo.tier }}{% endif %}</span>{% endif %}
+            </div>
+            <div class="echo-desc">{{ echoes.main_echo.note }}</div>
+          </div>
+        </div>
+        {% endif %}
+      </div>
+
+      <div class="echo-right">
+        <div class="cost-row">
+          <span class="cost-title">{{ echoes.cost_note }}</span>
+          <div class="cost-slots">
+            {% for c in echoes.cost_slots %}
+            <div class="cost-badge {% if c == 4 %}c4{% elif c == 1 %}c1{% endif %}">C{{ c }}</div>
+            {% endfor %}
+          </div>
+        </div>
+
+        <div class="main-stat-table">
+          {% for ms in echoes.main_stats %}
+          <div class="ms-row">
+            <span class="ms-cost">{{ ms.cost }}</span>
+            <span class="ms-val">{{ ms.stat }}</span>
+          </div>
+          {% endfor %}
+        </div>
+
+        {% if echoes.sub_stats %}
+        <div class="substat-block">
+          <div class="substat-label">副词条优先级</div>
+          <div class="substat-chain">
+            {% for sub in echoes.sub_stats %}
+              <span class="substat-pill">{{ sub }}</span>
+              {% if not loop.last %}<span class="substat-arrow">&gt;</span>{% endif %}
+            {% endfor %}
+          </div>
+        </div>
+        {% endif %}
+      </div>
+    </div>
+    {% else %}
+    <div class="empty-hint">暂无声骸推荐配置数据</div>
+    {% endif %}
+  </section>
+
+  <!-- 4. RECOMMENDED TEAMS -->
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">推荐配队方案</h2>
+      </div>
+      <span class="sec-code">TEAM SYNERGY // ROTATIONS</span>
+    </div>
+
+    {% if teams.general_note %}
+    <div class="team-general">{{ teams.general_note }}</div>
+    {% endif %}
+
+    {% if teams['items'] %}
+    <div class="team-list {% if teams['items']|length == 1 %}single{% endif %}">
+      {% for tm in teams['items'] %}
+      <div class="team-card">
+        <div class="team-head">
+          <span class="team-name">{{ tm.name }}</span>
+          <span class="team-tag">{{ tm.tag }}</span>
+        </div>
+
+        <div class="avatar-strip">
+          {% for m in tm.members %}
+          <div class="mate-item {% if m.name == character.name %}is-self{% endif %}">
+            <div class="mate-avatar">
+              {% if m.avatar_local %}
+              <img src="{{ m.avatar_local }}" alt="{{ m.name }}" />
+              {% else %}
+              <span>{{ m.name[0] }}</span>
+              {% endif %}
+            </div>
+            <div class="mate-name">{{ m.name }}</div>
+            <div class="mate-role">{{ m.role }}</div>
+          </div>
+          {% if not loop.last %}
+          <div class="mate-link">+</div>
+          {% endif %}
+          {% endfor %}
+        </div>
+
+        <div class="team-note">{{ tm.note }}</div>
+        {% if tm.rotation %}
+        <div class="team-rot">{{ tm.rotation }}</div>
+        {% endif %}
+      </div>
+      {% endfor %}
+    </div>
+    {% elif not teams.general_note %}
+    <div class="empty-hint">暂无配队推荐数据</div>
+    {% endif %}
+  </section>
+
+  <!-- 5. GAME INVENTORY GRID MATERIALS -->
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">养成材料清单</h2>
+      </div>
+      <span class="sec-code">ASCENSION &amp; SKILL MATS</span>
+    </div>
+
+    <div class="mat-group">
+      <div class="mat-group-head">
+        <span class="mat-group-title">角色突破材料（1 → 90 级）</span>
+        <span class="mat-group-hint">含 1~6 阶突破全部消耗</span>
+      </div>
+      <div class="bag-grid">
+        {% for mat in materials.ascension_90 %}
+        <div class="bag-slot">
+          <div class="bag-box r{{ mat.rarity }}">
+            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
+            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
+            <div class="bag-rarity-line"></div>
+          </div>
+          <div class="bag-name">{{ mat.name }}</div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div class="mat-group">
+      <div class="mat-group-head">
+        <span class="mat-group-title">技能升级材料（全技能满级 Lv.10 + 分支强化）</span>
+        <span class="mat-group-hint">实际按常用技能加点可酌情节省</span>
+      </div>
+      <div class="bag-grid">
+        {% for mat in materials.skill_upgrade %}
+        <div class="bag-slot">
+          <div class="bag-box r{{ mat.rarity }}">
+            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
+            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
+            <div class="bag-rarity-line"></div>
+          </div>
+          <div class="bag-name">{{ mat.name }}</div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div style="margin-top: 10px; font-size: 11px; color: var(--text-muted); text-align: right;">{{ materials.summary_note }}</div>
+  </section>
+{% endblock %}
+
+{% block footer %}
+  <footer class="footer">
+    <span>SOURCE: KUROBBS WUTHERING WAVES WIKI</span>
+    <span>UPDATED {{ meta.fetched_at }} // 900PX @ 2X</span>
+  </footer>
+{% endblock %}

@@ -1,0 +1,48 @@
+{
+  "enabled_games": {
+    "description": "全局启用的游戏 ID 列表（可选：wuthering_waves、zzz、endfield）",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": ["wuthering_waves", "zzz", "endfield"]
+  },
+  "enable_auto_sync": {
+    "description": "是否开启后台两阶段零 Token 自动巡检（阶段一纯 HTTP 探测目录，仅在发现新角色或更新时按需同步）",
+    "type": "bool",
+    "default": true
+  },
+  "sync_interval_minutes": {
+    "description": "后台自动巡检间隔（分钟，最低限制 30 分钟）",
+    "type": "int",
+    "default": 240
+  },
+  "enable_push": {
+    "description": "是否向已订阅会话自动推送新就绪角色的高清一图流长图",
+    "type": "bool",
+    "default": true
+  },
+  "default_games": {
+    "description": "执行 /card sub 不传参数时默认订阅的游戏 ID 列表",
+    "type": "list",
+    "items": {
+      "type": "string"
+    },
+    "default": ["wuthering_waves", "zzz", "endfield"]
+  },
+  "push_readiness_required": {
+    "description": "是否严格要求武器/套装/配队核心攻略齐备（ready）后再自动推送（建议开启）",
+    "type": "bool",
+    "default": true
+  },
+  "http_proxy": {
+    "description": "可选 HTTP/HTTPS 代理地址（例如 http://127.0.0.1:7890，访问海外数据源 Prydwen 时使用）",
+    "type": "string",
+    "default": ""
+  },
+  "sync_python_path": {
+    "description": "可选：指定已安装 Playwright Chromium 的外部 Python 解释器路径（等价于环境变量 WW_CARD_PYTHON）",
+    "type": "string",
+    "default": ""
+  }
+}

@@ -1,0 +1,581 @@
+"""Phase 2 《绝区零》(`zzz`) 适配器与零 Token 管线离线单元测试（不依赖 AstrBot、不撞网）。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from cli import build_parser
+from core import (
+    MultiGameAliasResolver,
+    apply_char_overrides,
+    create_jinja_env,
+    discover_adapters,
+    get_adapter,
+    get_template_hash,
+    resolve_game_id,
+)
+from core.games.zzz.sources import (
+    assemble_zzz_character,
+    build_en_zh_dictionaries,
+    build_zzz_kb_markdown,
+    load_i18n_terms,
+    parse_hoyowiki_agent_detail,
+    parse_obc_catalog,
+    parse_prydwen_catalog_slugs,
+    parse_prydwen_rsc,
+    translate_stat_expr,
+)
+from core.paths import TEMPLATES_DIR
+
+
+def _obc_fixture() -> dict:
+    return {
+        "data": {
+            "list": [
+                {
+                    "children": [
+                        {
+                            "id": 43,
+                            "name": "代理人",
+                            "list": [
+                                {
+                                    "content_id": "996",
+                                    "title": "星见 雅",
+                                    "article_time": "2024-12-18",
+                                    "icon": "https://example.com/miyabi.png",
+                                    "summary": "星见雅,1.4,对空六课",
+                                    "ext": json.dumps(
+                                        {
+                                            "c_43": {
+                                                "filter": {
+                                                    "text": json.dumps(
+                                                        ["稀有度/S", "属性/烈霜", "特性/异常", "阵营/对空六课"],
+                                                        ensure_ascii=False,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                                {
+                                    "content_id": "101",
+                                    "title": "月城 柳",
+                                    "article_time": "2024-11-06",
+                                    "icon": "https://example.com/yanagi.png",
+                                    "summary": "月城柳,1.3",
+                                    "ext": json.dumps(
+                                        {
+                                            "c_43": {
+                                                "filter": {
+                                                    "text": json.dumps(
+                                                        ["稀有度/S", "属性/电", "特性/异常", "阵营/对空六课"],
+                                                        ensure_ascii=False,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                                {
+                                    "content_id": "102",
+                                    "title": "苍角",
+                                    "article_time": "2024-07-04",
+                                    "icon": "https://example.com/soukaku.png",
+                                    "summary": "苍角,1.0",
+                                    "ext": json.dumps(
+                                        {
+                                            "c_43": {
+                                                "filter": {
+                                                    "text": json.dumps(
+                                                        ["稀有度/A", "属性/冰", "特性/支援", "阵营/对空六课"],
+                                                        ensure_ascii=False,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                            ],
+                        },
+                        {
+                            "id": 44,
+                            "name": "邦布",
+                            "list": [
+                                {
+                                    "content_id": "4401",
+                                    "title": "格列佛探员",
+                                    "icon": "https://example.com/gulliver.png",
+                                    "ext": json.dumps({"c_44": {"filter": {"text": '["稀有度/S"]'}}}),
+                                }
+                            ],
+                        },
+                        {
+                            "id": 45,
+                            "name": "音擎",
+                            "list": [
+                                {
+                                    "content_id": "4501",
+                                    "title": "霰落星殿",
+                                    "icon": "https://example.com/hailstorm.png",
+                                    "ext": json.dumps({"c_45": {"filter": {"text": '["稀有度/S","特性/异常"]'}}}),
+                                },
+                                {
+                                    "content_id": "4502",
+                                    "title": "双生泣星",
+                                    "icon": "https://example.com/weeping.png",
+                                    "ext": json.dumps({"c_45": {"filter": {"text": '["稀有度/A","特性/异常"]'}}}),
+                                },
+                            ],
+                        },
+                        {
+                            "id": 46,
+                            "name": "驱动盘",
+                            "list": [
+                                {
+                                    "content_id": "4601",
+                                    "title": "折枝剑歌",
+                                    "icon": "https://example.com/branch.png",
+                                    "ext": json.dumps(
+                                        {
+                                            "c_46": {
+                                                "table": {
+                                                    "list": [
+                                                        {"key": "2", "value": "暴击伤害+16%。"},
+                                                        {"key": "4", "value": "异常掌控大于等于115点时，暴击伤害提升30%。"},
+                                                    ]
+                                                }
+                                            }
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                                {
+                                    "content_id": "4602",
+                                    "title": "啄木鸟电音",
+                                    "icon": "https://example.com/woodpecker.png",
+                                    "ext": json.dumps(
+                                        {
+                                            "c_46": {
+                                                "table": {
+                                                    "list": [
+                                                        {"key": "2", "value": "暴击率+8%。"},
+                                                        {"key": "4", "value": "触发暴击时攻击力提升。"},
+                                                    ]
+                                                }
+                                            }
+                                        },
+                                        ensure_ascii=False,
+                                    ),
+                                },
+                            ],
+                        },
+                        {
+                            "id": 47,
+                            "name": "材料",
+                            "list": [
+                                {
+                                    "content_id": "4701",
+                                    "title": "丁尼",
+                                    "icon": "https://example.com/denny.png",
+                                    "ext": json.dumps({"c_47": {"filter": {"text": '["稀有度/B"]'}}}),
+                                },
+                                {
+                                    "content_id": "4702",
+                                    "title": "高维数据：闪耀雷光",
+                                    "icon": "https://example.com/hd.png",
+                                    "ext": json.dumps({"c_47": {"filter": {"text": '["稀有度/S"]'}}}),
+                                },
+                            ],
+                        },
+                    ]
+                }
+            ]
+        }
+    }
+
+
+def _hoyo_lists_fixture() -> dict:
+    return {
+        "agents": {
+            "en": [
+                {"entry_page_id": "537", "name": "Hoshimi Miyabi", "icon_url": ""},
+                {"entry_page_id": "501", "name": "Tsukishiro Yanagi", "icon_url": ""},
+                {"entry_page_id": "502", "name": "Soukaku", "icon_url": ""},
+            ],
+            "zh": [
+                {"entry_page_id": "537", "name": "星见 雅", "icon_url": ""},
+                {"entry_page_id": "501", "name": "月城柳", "icon_url": ""},
+                {"entry_page_id": "502", "name": "苍角", "icon_url": ""},
+            ],
+        },
+        "w_engines": {
+            "en": [
+                {"entry_page_id": "601", "name": "Hailstorm Shrine", "icon_url": ""},
+                {"entry_page_id": "602", "name": "Weeping Gemini", "icon_url": ""},
+            ],
+            "zh": [
+                {"entry_page_id": "601", "name": "霰落星殿", "icon_url": ""},
+                {"entry_page_id": "602", "name": "双生泣星", "icon_url": ""},
+            ],
+        },
+        "drive_discs": {
+            "en": [
+                {"entry_page_id": "701", "name": "Branch & Blade Song", "icon_url": ""},
+                {"entry_page_id": "702", "name": "Woodpecker Electro", "icon_url": ""},
+            ],
+            "zh": [
+                {"entry_page_id": "701", "name": "折枝剑歌", "icon_url": ""},
+                {"entry_page_id": "702", "name": "啄木鸟电音", "icon_url": ""},
+            ],
+        },
+        "bangboos": {
+            "en": [{"entry_page_id": "801", "name": "Agent Gulliver", "icon_url": ""}],
+            "zh": [{"entry_page_id": "801", "name": "格列佛探员", "icon_url": ""}],
+        },
+        "materials": {
+            "en": [
+                {"entry_page_id": "32", "name": "Denny", "icon_url": ""},
+                {"entry_page_id": "545", "name": "Higher Dimensional Data: Crimson Awe", "icon_url": ""},
+            ],
+            "zh": [
+                {"entry_page_id": "32", "name": "丁尼", "icon_url": ""},
+                {"entry_page_id": "545", "name": "高维数据：闪耀雷光", "icon_url": ""},
+            ],
+        },
+    }
+
+
+def _hoyo_detail_fixture() -> dict:
+    return {
+        "data": {
+            "page": {
+                "name": "星见 雅",
+                "desc": "<p>「刀刃如常，心亦如是。」</p><p>——星见雅</p>",
+                "header_img_url": "https://example.com/header.png",
+                "icon_url": "https://example.com/icon.png",
+                "filter_values": {
+                    "agent_stats": {"values": ["烈霜属性"], "value_types": [{"icon": "https://example.com/frost.png"}]},
+                    "agent_specialties": {"values": ["异常"], "value_types": [{"icon": "https://example.com/anom.png"}]},
+                    "agent_faction": {"values": ["对空六课"], "value_types": [{"icon": ""}]},
+                },
+                "modules": [
+                    {
+                        "name": "画廊",
+                        "components": [
+                            {
+                                "component_id": "gallery_character",
+                                "data": json.dumps(
+                                    {
+                                        "pic": "https://example.com/splash.png",
+                                        "list": [{"key": "立绘", "img": "https://example.com/stand.png"}],
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                    },
+                    {
+                        "name": "意象影画",
+                        "components": [
+                            {
+                                "component_id": "summaryList",
+                                "data": json.dumps(
+                                    {
+                                        "list": [
+                                            {"name": f"影画节点{i}", "desc": f"第{i}画效果说明", "icon_url": ""}
+                                            for i in range(1, 7)
+                                        ]
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                    },
+                    {
+                        "name": "职级晋升",
+                        "components": [
+                            {
+                                "component_id": "ascension",
+                                "data": json.dumps(
+                                    {
+                                        "list": [
+                                            {
+                                                "key": "50",
+                                                "combatList": [],
+                                                "materials": [
+                                                    json.dumps([{"ep_id": 32, "amount": 400000, "nickname": "丁尼"}]),
+                                                ],
+                                            },
+                                            {
+                                                "key": "60",
+                                                "combatList": [
+                                                    {"key": "生命值", "values": ["-", "7673"]},
+                                                    {"key": "攻击力", "values": ["-", "805"]},
+                                                    {"key": "防御力", "values": ["-", "606"]},
+                                                ],
+                                                "materials": [],
+                                            },
+                                        ]
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                    },
+                    {
+                        "name": "代理人技能",
+                        "components": [
+                            {
+                                "component_id": "agent_talent",
+                                "data": json.dumps(
+                                    {
+                                        "list": [
+                                            {
+                                                "title": "核心技",
+                                                "icon_url": "",
+                                                # 刻意模拟 HoYoWiki zh-cn 中的日文残留，验证通过 ep_id 清洗回中文
+                                                "materials": [
+                                                    ['$[{"ep_id":32,"amount":5000,"name":"ディニー"}]$'],
+                                                    ['$[{"ep_id":545,"amount":2,"name":"高次元データ：閃く雷光"}]$'],
+                                                ],
+                                            },
+                                            {"title": "普通攻击", "icon_url": "", "materials": []},
+                                        ]
+                                    },
+                                    ensure_ascii=False,
+                                ),
+                            }
+                        ],
+                    },
+                ],
+            }
+        }
+    }
+
+
+def _prydwen_html_fixture() -> str:
+    global_obj = {
+        "characters": [
+            {"slug": "miyabi", "name": "Miyabi", "smallImage": ""},
+            {"slug": "yanagi", "name": "Yanagi", "smallImage": ""},
+            {"slug": "soukaku", "name": "Soukaku", "smallImage": ""},
+        ],
+        "engines": [
+            {
+                "engineId": "62",
+                "name": "Hailstorm Shrine",
+                "rarity": "S",
+                "stats": {"stat": "Crit Rate", "base_atk": 743, "max_atk": 743, "base_special": 24, "max_special": 24},
+            },
+            {
+                "engineId": "15",
+                "name": "Weeping Gemini",
+                "rarity": "A",
+                "stats": {"stat": "ATK%", "base_atk": 594, "max_atk": 594, "base_special": 25, "max_special": 25},
+            },
+        ],
+        "driveSets": [
+            {"name": "Branch & Blade Song", "piece_2": "CRIT DMG +16%", "piece_4": "CRIT DMG +30%"},
+        ],
+    }
+    char_bundle = {
+        "character": {
+            "slug": "miyabi",
+            "name": "Miyabi",
+            "rarity": "S",
+            "element": "Ice",
+            "style": "Anomaly",
+            "endgameStats": "$8b",
+        },
+        "tierRatings": [{"category": "AnoDPS", "rating": 10}],
+        "statBuilds": [
+            {
+                "Disk_4": "CRIT Rate% >= ATK%",
+                "Disk_5": "Ice DMG% = ATK%",
+                "Disk_6": "ATK%",
+                "Substats": "CRIT RATE (Until 80%) >= CRIT DMG = ATK% > Anomaly Proficiency = PEN",
+            }
+        ],
+        "diskBuilds": [
+            {
+                "Set": "Branch & Blade Song",
+                "Percentage": "100.00%",
+                "Set_small_1": "Woodpecker Electro",
+                "Set_small_2": "",
+                "Set_small_3": "",
+            }
+        ],
+        "engineBuilds": [
+            {"Engine": "Hailstorm Shrine", "Dupes": 1, "Percentage_top": "100.00%", "Percentage_bottom": ""},
+            {"Engine": "Weeping Gemini", "Dupes": 5, "Percentage_top": "81.20%", "Percentage_bottom": ""},
+        ],
+        "bangboos": [{"slug": "agent-gulliver", "name": "Agent Gulliver", "rarity": "S", "thumbnailUrl": ""}],
+        "synergies": [],
+        "teams": [],
+        "skillOrder": {"Order": "Basic Attack, Chain Attack, Special Attack, Assist, Dodge"},
+        "analytics": {
+            "builds": {"app_0": 45.0, "app_1": 12.0, "app_2": 26.0, "app_4": 2.0, "app_6": 10.0},
+            "shiyuTeamsAll": [
+                {
+                    "char_one": "miyabi",
+                    "char_two": "yanagi",
+                    "char_three": "soukaku",
+                    "bangboo": "agent-gulliver",
+                    "app_rate": 18.5,
+                }
+            ],
+            "deadlyTeamsAll": [],
+        },
+    }
+    rsc_payload = (
+        "8b:<ul><li><p>ATK:<b> 2500 - 3600+ </b></p></li>"
+        "<li><p>CRIT RATE: <b>75-95%</b></p></li>"
+        "<li><p>CRIT DMG: <b>150-190%</b></p></li>"
+        "<li><p>Anomaly Proficiency: <b>240+</b></p></li></ul>\n"
+        f"1e:{json.dumps(global_obj, ensure_ascii=False)}\n"
+        f"86:{json.dumps(char_bundle, ensure_ascii=False)}\n"
+    )
+    return (
+        '<html><body><a href="/zenless/characters/miyabi">Miyabi</a>'
+        f"<script>self.__next_f.push([1,{json.dumps(rsc_payload)}])</script>"
+        "</body></html>"
+    )
+
+
+class TestPhase2Zzz(unittest.TestCase):
+    def test_adapter_discovery_and_aliases(self) -> None:
+        adapters = discover_adapters(refresh=True)
+        gids = [a.game_id for a in adapters]
+        self.assertIn("wuthering_waves", gids)
+        self.assertIn("zzz", gids)
+
+        for tok in ("绝区零", "zzz", "ZZZ", "绝"):
+            self.assertEqual(resolve_game_id(tok, adapters=adapters), "zzz")
+
+        zzz = get_adapter("绝区零")
+        self.assertEqual(zzz.template_name, "card_zzz.html")
+
+        multi_resolver = MultiGameAliasResolver.from_adapters(adapters)
+        self.assertEqual(multi_resolver.resolve_name("zzz", "雅"), "星见雅")
+        self.assertEqual(multi_resolver.resolve_name("zzz", "星见 雅"), "星见雅")
+        self.assertEqual(multi_resolver.resolve_name("zzz", "鲨鱼妹"), "艾莲·乔")
+        self.assertEqual(multi_resolver.resolve_name("zzz", "露西"), "露西亚娜·德·蒙特夫")
+        self.assertEqual(multi_resolver.resolve_name("zzz", "11号"), "「11号」")
+        self.assertEqual(multi_resolver.resolve_name("zzz", "大安比"), "零号·安比")
+
+    def test_obc_catalog_and_hoyowiki_japanese_material_cleanup(self) -> None:
+        terms = load_i18n_terms()
+        obc = parse_obc_catalog(_obc_fixture())
+        self.assertEqual(obc["agents"][0]["name"], "星见雅")
+        self.assertEqual(obc["agents"][0]["element"], "烈霜")
+        self.assertEqual(obc["agents"][0]["version"], "v1.4")
+        self.assertEqual(obc["drive_discs"][0]["two_pc"], "暴击伤害+16%。")
+
+        dicts = build_en_zh_dictionaries(_hoyo_lists_fixture(), obc, terms)
+        detail = parse_hoyowiki_agent_detail(
+            _hoyo_detail_fixture(),
+            materials_by_ep_id=dicts["materials_by_ep_id"],
+            obc_mats_by_norm=dicts["obc_mats_by_norm"],
+        )
+        mat_names = [m["name"] for m in detail["skill_materials"]]
+        self.assertIn("丁尼", mat_names)
+        self.assertIn("高维数据：闪耀雷光", mat_names)
+        self.assertFalse(any("ディニー" in n or "データ" in n for n in mat_names))
+
+    def test_prydwen_rsc_stat_translation_and_assembly(self) -> None:
+        terms = load_i18n_terms()
+        html = _prydwen_html_fixture()
+        self.assertEqual(parse_prydwen_catalog_slugs(html), ["miyabi"])
+
+        prydwen_data = parse_prydwen_rsc(html)
+        self.assertEqual(len(prydwen_data["engineBuilds"]), 2)
+        self.assertEqual(prydwen_data["diskBuilds"][0]["Set"], "Branch & Blade Song")
+        self.assertEqual(len(prydwen_data["endgameItems"]), 4)
+
+        self.assertEqual(translate_stat_expr("CRIT Rate% >= ATK%", terms), "暴击率% ≥ 攻击力%")
+        self.assertEqual(translate_stat_expr("Ice DMG% = ATK%", terms), "冰属性伤害% = 攻击力%")
+        self.assertEqual(
+            translate_stat_expr("CRIT RATE (Until 80%) >= CRIT DMG = ATK% > Anomaly Proficiency = PEN", terms),
+            "暴击率 (达80%) ≥ 暴击伤害 = 攻击力% > 异常精通 = 穿透值",
+        )
+
+        obc = parse_obc_catalog(_obc_fixture())
+        dicts = build_en_zh_dictionaries(_hoyo_lists_fixture(), obc, terms)
+        detail = parse_hoyowiki_agent_detail(
+            _hoyo_detail_fixture(),
+            materials_by_ep_id=dicts["materials_by_ep_id"],
+            obc_mats_by_norm=dicts["obc_mats_by_norm"],
+        )
+        card_json, kb_md = assemble_zzz_character(
+            obc["agents"][0],
+            detail,
+            prydwen_data,
+            None,
+            dicts,
+            terms,
+            template_hash="hash123",
+        )
+
+        zzz = get_adapter("zzz")
+        self.assertTrue(zzz.check_guide_readiness(card_json).ready)
+        self.assertEqual(card_json["character"]["name"], "星见雅")
+        self.assertEqual(card_json["w_engines"]["items"][0]["name"], "霰落星殿")
+        self.assertEqual(card_json["w_engines"]["items"][0]["atk_60"], "743")
+        self.assertEqual(card_json["drive_discs"]["four_pc"][0]["name"], "折枝剑歌")
+        self.assertEqual(card_json["drive_discs"]["two_pc"][0]["name"], "啄木鸟电音")
+        self.assertEqual(card_json["bangboos"]["items"][0]["name"], "格列佛探员")
+        self.assertEqual(card_json["teams"]["items"][0]["members"][0]["name"], "星见雅")
+        self.assertIn("霰落星殿", kb_md)
+        self.assertIn("折枝剑歌", kb_md)
+
+        # 未就绪场景校验
+        incomplete = {"w_engines": {"items": []}, "drive_discs": {}, "teams": {}}
+        res = zzz.check_guide_readiness(incomplete)
+        self.assertFalse(res.ready)
+        self.assertEqual(res.missing_fields, ["w_engines", "drive_discs", "teams"])
+
+        # Layer C overrides 合并校验
+        with tempfile.TemporaryDirectory() as tmp:
+            ov = Path(tmp)
+            (ov / "zzz").mkdir()
+            (ov / "zzz" / "星见雅.json").write_text(
+                json.dumps({"character": {"role_comment": "手工精校简评"}}),
+                encoding="utf-8",
+            )
+            merged = apply_char_overrides(card_json, "zzz", "星见雅", runtime_overrides_dir=ov)
+            self.assertEqual(merged["character"]["role_comment"], "手工精校简评")
+
+        # 模板渲染校验
+        env = create_jinja_env(TEMPLATES_DIR)
+        rendered = env.get_template("card_zzz.html").render(**card_json)
+        self.assertIn("星见雅", rendered)
+        self.assertIn("S 级", rendered)
+        self.assertIn("烈霜", rendered)
+        self.assertIn("异常", rendered)
+        self.assertIn("霰落星殿", rendered)
+        self.assertIn("折枝剑歌", rendered)
+        self.assertIn("格列佛探员", rendered)
+        self.assertNotIn("CRIT Rate", rendered)
+        self.assertNotIn("Anomaly Proficiency", rendered)
+        self.assertTrue(get_template_hash(TEMPLATES_DIR / "card_zzz.html"))
+
+    def test_cli_multi_game_arguments(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["--game", "zzz", "--sync", "--limit", "2"])
+        self.assertEqual(args.game, "zzz")
+        self.assertTrue(args.sync)
+        self.assertEqual(args.limit, 2)
+
+        probe_args = parser.parse_args(["--game", "绝区零", "--probe"])
+        self.assertEqual(probe_args.game, "绝区零")
+        self.assertTrue(probe_args.probe)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,472 @@
+"""Phase 3 《明日方舟：终末地》(`endfield`) 适配器与零 Token 管线离线单元测试（不依赖 AstrBot、不撞网）。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from cli import build_parser
+from core import (
+    MultiGameAliasResolver,
+    apply_char_overrides,
+    create_jinja_env,
+    discover_adapters,
+    get_adapter,
+    get_template_hash,
+    resolve_game_id,
+)
+from core.games.endfield.sources import (
+    _resolve_weapon_zh,
+    assemble_endfield_character,
+    build_endfield_dictionaries,
+    build_endfield_kb_markdown,
+    clean_wikitext_markup,
+    load_i18n_terms,
+    parse_bwiki_gear_index,
+    parse_bwiki_operator_images,
+    parse_bwiki_operator_index,
+    parse_bwiki_operator_revisions,
+    parse_bwiki_operator_wikitext,
+    parse_bwiki_weapons_index,
+    parse_prydwen_endfield_rsc,
+    parse_prydwen_endfield_slugs,
+    translate_stat_expr,
+)
+from core.paths import TEMPLATES_DIR
+
+
+def _bwiki_revisions_fixture() -> dict:
+    return {
+        "query": {
+            "pages": {
+                "301": {
+                    "pageid": 301,
+                    "title": "佩丽卡",
+                    "revisions": [{"revid": 6012, "timestamp": "2026-06-15T10:00:00Z"}],
+                },
+                "302": {
+                    "pageid": 302,
+                    "title": "莱万汀",
+                    "revisions": [{"revid": 6020, "timestamp": "2026-06-20T12:00:00Z"}],
+                },
+                "303": {
+                    "pageid": 303,
+                    "title": "管理员",
+                    "revisions": [{"revid": 6030, "timestamp": "2026-06-21T08:00:00Z"}],
+                },
+            }
+        }
+    }
+
+
+def _bwiki_op_index_html_fixture() -> str:
+    return (
+        '<div class="zmd-icon divsort" data-param1="5星" data-param2="术师" data-param3="电磁" '
+        'data-param4="电磁附着、导电" data-param5="终末地工业" data-param11="施术单元" '
+        'data-param12="智识" data-param13="意志">'
+        '<a href="/zmd/佩丽卡" title="佩丽卡"><img alt="佩丽卡头像.png" src="https://example.com/perlica.png" /></a>'
+        '<span><img alt="术师.png" src="https://example.com/cls_1x.png" srcset="https://example.com/cls_2x.png 2x" /></span></div>'
+        '<div class="zmd-icon divsort" data-param1="6星" data-param2="突击" data-param3="灼热" '
+        'data-param4="燃烧、爆发" data-param5="罗德岛" data-param11="单手剑" '
+        'data-param12="智识" data-param13="力量">'
+        '<a href="/zmd/莱万汀" title="莱万汀"><img alt="莱万汀头像.png" src="https://example.com/laevatain.png" /></a></div>'
+    )
+
+
+def _bwiki_weapons_html_fixture() -> str:
+    return (
+        '<table>'
+        '<tr class="divsort" data-param1="橙色">'
+        '<td><img src="https://example.com/wp_forge.png" /></td>'
+        '<td><a title="熔铸火焰">熔铸火焰</a></td>'
+        '<td><span>6星</span></td>'
+        '<td>单手剑</td>'
+        '<td>智识提升·大</td>'
+        '<td>攻击提升·大</td>'
+        '<td>夜幕·嘶鸣烈火</td>'
+        '</tr>'
+        '<tr class="other" data-param1="紫色">'
+        '<td><img src="https://example.com/wp_stanza.png" /></td>'
+        '<td><a title="悼亡诗">悼亡诗</a></td>'
+        '<td><span>5星</span></td>'
+        '<td>施术单元</td>'
+        '<td>智识提升·中</td>'
+        '<td>攻击提升·中</td>'
+        '<td>夜幕·冢火成莹</td>'
+        '</tr>'
+        '<tr class="other" data-param1="橙色">'
+        '<td><img src="https://example.com/wp_custom.png" /></td>'
+        '<td><a title="新星测试剑">新星测试剑</a></td>'
+        '<td><span>6星</span></td>'
+        '<td>单手剑</td>'
+        '<td>敏捷提升·大</td>'
+        '<td>暴击率提升·大</td>'
+        '<td>附术·星辉试作</td>'
+        '</tr>'
+        '</table>'
+    )
+
+
+def _bwiki_gear_html_fixture() -> str:
+    return (
+        '<table>'
+        '<tr class="divsort" data-param1="金色">'
+        '<td><img src="https://example.com/g1.png" /><a title="脉冲干扰甲">脉冲干扰甲</a></td>'
+        '<td>金色</td><td>护甲</td><td>脉冲式</td><td>装备制造</td>'
+        '<td>防御力：56</td><td>智识：30</td><td>意志：20</td><td>电磁伤害：10%</td>'
+        '<td>3件套组效果:装备者源石技艺强度 +30，施加导电后电磁伤害+60%。</td>'
+        '</tr>'
+        '<tr data-param1="金色">'
+        '<td><img src="https://example.com/g2.png" /><a title="动火用护手">动火用护手</a></td>'
+        '<td>金色</td><td>护手</td><td>动火用</td><td>装备制造</td>'
+        '<td>防御力：42</td><td>智识：30</td><td>攻击力：10%</td><td>-</td>'
+        '<td>3件套组效果:装备者源石技艺强度+30，施加燃烧后灼热伤害+60%。</td>'
+        '</tr>'
+        '</table>'
+    )
+
+
+def _bwiki_perlica_wikitext_fixture() -> str:
+    return """{{干员
+|干员代号=佩丽卡
+|稀有度=5星
+|职业=术师
+|属性=电磁
+|武器=施术单元
+|TAG=电磁附着,导电
+|阵营=终末地工业
+|实装日期=2026.1.22
+|主属性=智识
+|副属性=意志
+|干员精英化地图材料=血菌
+|干员精英化副本材料=快子遴捡晶格
+|天赋1=歼灭协议
+|天赋1阶段1=对{{颜色|橙|失衡}}的敌人造成的伤害{{颜色|浅蓝|+20%}}。
+|天赋1阶段2=对{{颜色|橙|失衡}}的敌人造成的伤害{{颜色|浅蓝|+30%}}。
+|天赋2=循环协议
+|天赋2阶段1=连携技{{颜色|蓝|即时协议·闪链}}命中{{异常|破防}}敌人后弹射1次。
+|普攻名称=协议α·突破
+|普攻专精地图材料=受蚀玉化叶
+|普攻专精副本材料=超距辉映管
+|战技名称=协议ω·雷击
+|战技专精地图材料=受蚀玉化叶
+|战技专精副本材料=D96钢样品四
+|连携技名称=即时协议·闪链
+|连携技描述=当主控干员对敌人造成重击后可以发动。
+释放积蓄的电磁能量轰击目标并施加{{异常|导电}}。
+|连携技专精地图材料=受蚀玉化叶
+|连携技专精副本材料=超距辉映管
+|终结技名称=协议ε·70.41κ
+|终结技专精地图材料=受蚀玉化叶
+|终结技专精副本材料=D96钢样品四
+|潜能1=危机处理
+|潜能1描述=连携技施加的{{异常|导电}}持续时间{{颜色|浅蓝|+75%}}。
+|潜能2=谈判策略
+|潜能2描述=终结技所需能量{{颜色|浅蓝|-15%}}。
+|潜能3=监督重任
+|潜能3描述=施加导电后攻击力{{颜色|浅蓝|+20%}}。
+|潜能4=长效导流
+|潜能4描述=导电法术易伤提升至1.33倍。
+|潜能5=再入控制
+|潜能5描述=终结技暴击率{{颜色|浅蓝|+30%}}。
+|人事简述=佩丽卡，终末地工业的监督，主要负责推进协议源石技术的开发与应用。
+
+——终末地人事助理
+}}"""
+
+
+def _bwiki_perlica_html_fixture() -> str:
+    return (
+        '<img alt="电磁.png" src="https://example.com/thumb/1/1d/elem.png/20px-elem.png" />'
+        '<img alt="术师.png" src="https://example.com/thumb/2/2d/cls.png/20px-cls.png" />'
+        '<img alt="佩丽卡立绘.png" src="https://example.com/stand.png" />'
+        '<img alt="协议α·突破.png" src="https://example.com/sk1.png" />'
+        '<img alt="协议ω·雷击.png" src="https://example.com/sk2.png" />'
+        '<img alt="即时协议·闪链.png" src="https://example.com/sk3.png" />'
+        '<img alt="协议ε·70.41κ.png" src="https://example.com/sk4.png" />'
+        '<img alt="物品 血菌.png" src="https://example.com/mat_xb.png" />'
+        '<img alt="物品_快子遴捡晶格.png" src="https://example.com/mat_kz.png" />'
+        '<img alt="物品 受蚀玉化叶.png" src="https://example.com/mat_leaf.png" />'
+        '<img alt="物品 折金票.png" src="https://example.com/mat_gold.png" />'
+    )
+
+
+def _prydwen_endfield_html_fixture(*, with_teams: bool = True) -> str:
+    global_obj = {
+        "characters": [
+            {"slug": "perlica", "name": "Perlica", "class": "Caster", "element": "Electric", "smallImage": ""},
+            {"slug": "laevatain", "name": "Laevatain", "class": "Striker", "element": "Heat", "smallImage": ""},
+            {"slug": "wulfgard", "name": "Wulfgard", "class": "Caster", "element": "Heat", "smallImage": ""},
+            {"slug": "antal", "name": "Antal", "class": "Supporter", "element": "Electric", "smallImage": ""},
+            {"slug": "ardelia", "name": "Ardelia", "class": "Supporter", "element": "Nature", "smallImage": ""},
+        ],
+        "weapons": [
+            {
+                "Name": "Forgeborn Scathe",
+                "Type": "Sword",
+                "Rarity": "6",
+                "ATK": 490,
+                "Stat_1_Type": "Intellect",
+                "Stat_2_Type": "Attack",
+            },
+            {
+                "Name": "Stanza of Memorials",
+                "Type": "Arts Unit",
+                "Rarity": "5",
+                "ATK": 385,
+                "Stat_1_Type": "Intellect",
+                "Stat_2_Type": "Attack",
+            },
+        ],
+        "gearSets": [{"Name": "Pulser Labs"}, {"Name": "Hot Work"}],
+        "gearPieces": [],
+    }
+    teams = (
+        [
+            {
+                "ID": 1,
+                "Name": "灼热熔核队",
+                "Member_1_Name": "laevatain",
+                "Member_1_Weapon": "Forgeborn Scathe",
+                "Member_2_Name": "wulfgard",
+                "Member_2_Weapon": "",
+                "Member_3_Name": "antal",
+                "Member_3_Weapon": "",
+                "Member_4_Name": "ardelia",
+                "Member_4_Weapon": "",
+                "Writeup": "<p>高频叠层触发燃烧与法术爆发。</p>",
+            }
+        ]
+        if with_teams
+        else []
+    )
+    char_bundle = {
+        "character": {
+            "slug": "perlica",
+            "name": "Perlica",
+            "rarity": "5",
+            "element": "Electric",
+            "class": "Caster",
+            "weaponType": "Arts Unit",
+            "endgameStats": "$undefined",
+            "stats": {
+                "main_stat": "Intellect",
+                "sub_stat": "Will",
+                "int_max": 161,
+                "will_max": 113,
+                "atk_max": 303,
+                "hp_max": 5495,
+            },
+        },
+        "tierRatings": [{"category": "Buffer", "rating": 11}],
+        "weaponRecs": [
+            {"Weapon": "Stanza of Memorials", "Archetype": "Default", "Percentage_top": "100.00%"},
+            {"Weapon": "Forgeborn Scathe", "Archetype": "Specialist", "Percentage_top": "92.50%"},
+        ],
+        "gearSetRecs": [
+            {
+                "Set": "Pulser Labs",
+                "Gear": "Pulser Labs Disruptor Suit, Pulser Labs Calibrator",
+                "Perc_team": "98.0%",
+            },
+            {
+                "Set": "None",
+                "Gear": "",
+                "Perc_team": "",
+            },
+        ],
+        "skillOrders": [{"Order": "Battle Skill <b>>=</b> Ultimate <b>>=</b> Basic Attack <b>></b> Combo Skill"}],
+        "teams": teams,
+        "teamSetup": None,
+        "synergies": [
+            {"Synergy": "laevatain"},
+            {"Synergy": "antal"},
+            {"Synergy": "ardelia"},
+        ],
+        "dupeCalcs": {"Pot_1_solo": 108.5, "Pot_2_solo": 115.0, "Pot_3_solo": 116.0},
+    }
+    rsc_payload = (
+        f"1e:{json.dumps(global_obj, ensure_ascii=False)}\n"
+        f"87:{json.dumps(char_bundle, ensure_ascii=False)}\n"
+    )
+    return (
+        '<html><body>'
+        '<a href="/arknights-endfield/characters/perlica">Perlica</a>'
+        '<a href="/arknights-endfield/characters/1779530677139-6678ab35576dbef12799102c247bc848">hash</a>'
+        f"<script>self.__next_f.push([1,{json.dumps(rsc_payload)}])</script>"
+        "</body></html>"
+    )
+
+
+class TestPhase3Endfield(unittest.TestCase):
+    def test_adapter_discovery_and_aliases(self) -> None:
+        adapters = discover_adapters(refresh=True)
+        gids = [a.game_id for a in adapters]
+        self.assertEqual(gids[:3], ["wuthering_waves", "zzz", "endfield"])
+
+        for tok in ("终末地", "zmd", "ZMD", "endfield", "明日方舟：终末地", "明日方舟终末地"):
+            self.assertEqual(resolve_game_id(tok, adapters=adapters), "endfield")
+
+        ef = get_adapter("终末地")
+        self.assertEqual(ef.template_name, "card_endfield.html")
+
+        multi_resolver = MultiGameAliasResolver.from_adapters(adapters)
+        self.assertEqual(multi_resolver.resolve_name("endfield", "佩佩"), "佩丽卡")
+        self.assertEqual(multi_resolver.resolve_name("endfield", "42姐"), "莱万汀")
+        self.assertEqual(multi_resolver.resolve_name("endfield", "女管"), "管理员")
+        # 作用域隔离：绝区零别名不会污染终末地
+        self.assertEqual(multi_resolver.resolve_name("endfield", "鲨鱼妹"), "鲨鱼妹")
+
+    def test_bwiki_parsers_and_wikitext_multiline(self) -> None:
+        revs = parse_bwiki_operator_revisions(_bwiki_revisions_fixture())
+        self.assertEqual(revs["佩丽卡"]["update_at"], "6012:2026-06-15T10:00:00Z")
+        self.assertIn("管理员", revs)
+
+        idx_ops = parse_bwiki_operator_index(_bwiki_op_index_html_fixture())
+        self.assertEqual(len(idx_ops), 2)
+        self.assertEqual(idx_ops[0]["element"], "电磁")
+        self.assertEqual(idx_ops[0]["main_stat"], "智识")
+        self.assertEqual(idx_ops[0]["icon_url"], "https://example.com/perlica.png")
+
+        wps = parse_bwiki_weapons_index(_bwiki_weapons_html_fixture())
+        self.assertEqual(len(wps), 3)
+        self.assertEqual(wps[0]["essence_prefix"], "夜幕")
+        self.assertEqual(wps[1]["name"], "悼亡诗")
+
+        gear = parse_bwiki_gear_index(_bwiki_gear_html_fixture())
+        self.assertIn("脉冲式", gear["sets_by_name"])
+        self.assertIn("导电后电磁伤害+60%", gear["sets_by_name"]["脉冲式"]["three_pc"])
+
+        wt = parse_bwiki_operator_wikitext(_bwiki_perlica_wikitext_fixture())
+        self.assertEqual(wt["name"], "佩丽卡")
+        self.assertIn("主控干员对敌人造成重击后", wt["combo_trigger"])
+        self.assertEqual(len(wt["potentials"]), 5)
+        self.assertEqual(wt["potentials"][0]["title"], "危机处理")
+        self.assertEqual(wt["talents"][0]["summary"], "对失衡的敌人造成的伤害+30%。")
+        self.assertNotIn("{{", clean_wikitext_markup("{{颜色|橙|失衡}}"))
+
+        imgs = parse_bwiki_operator_images(_bwiki_perlica_html_fixture(), "佩丽卡")
+        self.assertEqual(imgs["portrait_url"], "https://example.com/stand.png")
+        self.assertIn("血菌", imgs["item_icons"])
+        self.assertIn("快子遴捡晶格", imgs["item_icons"])
+
+    def test_prydwen_rsc_fingerprint_and_assembly_with_synergy_fallback(self) -> None:
+        terms = load_i18n_terms()
+        html = _prydwen_endfield_html_fixture(with_teams=False)
+        self.assertEqual(parse_prydwen_endfield_slugs(html), ["perlica"])
+
+        prydwen_data = parse_prydwen_endfield_rsc(html)
+        self.assertEqual(len(prydwen_data["weaponRecs"]), 2)
+        self.assertEqual(prydwen_data["gearSetRecs"][0]["Set"], "Pulser Labs")
+
+        self.assertEqual(translate_stat_expr("Intellect / Critical Rate", terms), "智识 / 暴击率")
+
+        revs = parse_bwiki_operator_revisions(_bwiki_revisions_fixture())
+        idx_ops = parse_bwiki_operator_index(_bwiki_op_index_html_fixture())
+        catalog = [{**idx_ops[0], "entry_id": revs["佩丽卡"]["pageid"], "update_at": revs["佩丽卡"]["update_at"]}]
+        wps = parse_bwiki_weapons_index(_bwiki_weapons_html_fixture())
+        gear = parse_bwiki_gear_index(_bwiki_gear_html_fixture())
+        dicts = build_endfield_dictionaries(catalog, wps, gear, terms)
+
+        # 结构指纹自动匹配未写进静态 overrides 的新武器
+        fp_hit = _resolve_weapon_zh(
+            "Future Star Sword",
+            {"Name": "Future Star Sword", "Rarity": "6", "Type": "Sword", "Stat_1_Type": "Agility", "Stat_2_Type": "Critical Rate"},
+            dicts,
+            terms,
+        )
+        self.assertEqual(fp_hit["name"], "新星测试剑")
+
+        detail = parse_bwiki_operator_wikitext(_bwiki_perlica_wikitext_fixture())
+        detail["images"] = parse_bwiki_operator_images(_bwiki_perlica_html_fixture(), "佩丽卡")
+
+        card_json, kb_md = assemble_endfield_character(
+            catalog[0],
+            detail,
+            prydwen_data,
+            dicts,
+            terms,
+            template_hash="hash_ef",
+        )
+
+        ef = get_adapter("endfield")
+        self.assertTrue(ef.check_guide_readiness(card_json).ready)
+        self.assertEqual(card_json["character"]["name"], "佩丽卡")
+        self.assertEqual(card_json["weapons"]["items"][0]["name"], "悼亡诗")
+        self.assertEqual(len(card_json["gear"]["sets"]), 1)
+        self.assertEqual(card_json["gear"]["sets"][0]["name"], "脉冲式")
+        # teams 为空时通过 synergies 自动生成 4 人协同队
+        self.assertEqual(len(card_json["teams"]["items"]), 1)
+        self.assertEqual(len(card_json["teams"]["items"][0]["members"]), 4)
+        self.assertEqual(card_json["teams"]["items"][0]["members"][0]["name"], "佩丽卡")
+        self.assertIn("悼亡诗", kb_md)
+        self.assertIn("脉冲式", kb_md)
+
+        # 未就绪检查
+        bad = {"weapons": {}, "gear": {}, "teams": {}}
+        res = ef.check_guide_readiness(bad)
+        self.assertFalse(res.ready)
+        self.assertEqual(res.missing_fields, ["weapons", "gear", "teams"])
+
+        # Layer C overrides
+        with tempfile.TemporaryDirectory() as tmp:
+            ov = Path(tmp)
+            (ov / "endfield").mkdir()
+            (ov / "endfield" / "佩丽卡.json").write_text(
+                json.dumps({"character": {"role_comment": "终末地精校简评"}}),
+                encoding="utf-8",
+            )
+            merged = apply_char_overrides(card_json, "endfield", "佩丽卡", runtime_overrides_dir=ov)
+            self.assertEqual(merged["character"]["role_comment"], "终末地精校简评")
+
+        # 模板渲染校验（无英文词条泄漏、无 ×0 伪数量）
+        env = create_jinja_env(TEMPLATES_DIR)
+        rendered = env.get_template("card_endfield.html").render(**card_json)
+        self.assertIn("佩丽卡", rendered)
+        self.assertIn("5★", rendered)
+        self.assertIn("电磁", rendered)
+        self.assertIn("悼亡诗", rendered)
+        self.assertIn("脉冲式", rendered)
+        self.assertIn("即时协议·闪链", rendered)
+        self.assertNotIn("Critical Rate", rendered)
+        self.assertNotIn("Battle Skill", rendered)
+        self.assertNotIn("×0", rendered)
+        self.assertTrue(get_template_hash(TEMPLATES_DIR / "card_endfield.html"))
+
+    def test_prydwen_full_4_member_teams(self) -> None:
+        terms = load_i18n_terms()
+        html = _prydwen_endfield_html_fixture(with_teams=True)
+        prydwen_data = parse_prydwen_endfield_rsc(html)
+        dicts = build_endfield_dictionaries(
+            [{"name": "莱万汀", "rarity": 6, "element": "灼热", "op_class": "突击"}],
+            parse_bwiki_weapons_index(_bwiki_weapons_html_fixture()),
+            parse_bwiki_gear_index(_bwiki_gear_html_fixture()),
+            terms,
+        )
+        card_json, _ = assemble_endfield_character(
+            {"name": "莱万汀", "rarity": 6, "element": "灼热", "op_class": "突击", "entry_id": "302"},
+            {},
+            prydwen_data,
+            dicts,
+            terms,
+        )
+        team0 = card_json["teams"]["items"][0]
+        self.assertEqual(team0["tag"], "灼热熔核队")
+        self.assertEqual([m["name"] for m in team0["members"]], ["莱万汀", "狼卫", "安塔尔", "艾尔黛拉"])
+
+    def test_cli_endfield_arguments(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["--game", "endfield", "--sync", "--limit", "2"])
+        self.assertEqual(args.game, "endfield")
+        self.assertTrue(args.sync)
+        self.assertEqual(args.limit, 2)
+
+        probe_args = parser.parse_args(["--game", "终末地", "--probe"])
+        self.assertEqual(probe_args.game, "终末地")
+        self.assertTrue(probe_args.probe)
+
+
+if __name__ == "__main__":
+    unittest.main()
