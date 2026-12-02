@@ -39,8 +39,10 @@
     "Basic Attack": "普通攻击",
     "Dodge": "闪避",
     "Assist": "支援技",
+    "Assist Attack": "支援技",
     "Special Attack": "特殊技",
     "Chain Attack": "连携技",
+    "Ultimate": "连携技",
     "Core Skill": "核心技"
   },
   "stats": {
@@ -72,6 +74,7 @@
     "Crit DMG": "暴击伤害",
     "PEN Ratio%": "穿透率%",
     "PEN Ratio": "穿透率",
+    "Impact%": "冲击力%",
     "Impact": "冲击力",
     "ATK%": "攻击力%",
     "HP%": "生命值%",
@@ -115,6 +118,7 @@
     "Koleda": "珂蕾妲·贝洛伯格",
     "grace": "格莉丝·霍华德",
     "Grace": "格莉丝·霍华德",
+    "grace-howard": "格莉丝·霍华德",
     "nicole-demara": "妮可·德玛拉",
     "billy-kid": "比利·奇德",
     "billy-starlight": "星徽·比利·奇德",
@@ -179,6 +183,10 @@
     "lighter": "莱特",
     "soukaku": "苍角",
     "komano-manato": "狛野真斗",
+    "manato": "狛野真斗",
+    "Manato": "狛野真斗",
+    "sunbringer": "挽昼",
+    "Sunbringer": "挽昼",
     "velina": "维琳娜·艾嘉德",
     "remielle": "蕾米埃尔·丹",
     "claret": "克拉蕾·弗林特",
@@ -186,7 +194,25 @@
     "promeia": "普罗米娅",
     "sigrid": "希格莉德·德拉叙尔",
     "pelois": "佩洛伊斯",
-    "nome": "诺姆·霍洛维尔"
+    "pyrois": "佩洛伊斯",
+    "Pyrois": "佩洛伊斯",
+    "nome": "诺姆·霍洛维尔",
+    "norma": "诺姆·霍洛维尔",
+    "Norma": "诺姆·霍洛维尔",
+    "phoenix": "菲欧妮·蕾法爱菈",
+    "Phoenix": "菲欧妮·蕾法爱菈",
+    "roxy": "洛克茜·伊芙莉塔·普莱斯",
+    "Roxy": "洛克茜·伊芙莉塔·普莱斯",
+    "severian": "赛维里安·洛威尔",
+    "Severian": "赛维里安·洛威尔"
+  },
+  "w_engine_overrides": {
+    "Dragonfire Mirage": "蜃炎梦火",
+    "Iridescent Starsong": "星韵流转",
+    "Candlelit Scheme": "烛光诡计"
+  },
+  "drive_disc_overrides": {
+    "Monument of the Star": "星之碑"
   },
   "bangboo_overrides": {
     "ultra-jake": "超极杰克",

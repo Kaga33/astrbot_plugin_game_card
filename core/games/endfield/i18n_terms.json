@@ -188,7 +188,19 @@
     "akekuri": "秋栗",
     "Akekuri": "秋栗",
     "fluorite": "萤石",
-    "Fluorite": "萤石"
+    "Fluorite": "萤石",
+    "argent-flow": "明河",
+    "Argent Flow": "明河",
+    "si": "祀",
+    "Si": "祀",
+    "typhoeus": "提弗洛斯",
+    "Typhoeus": "提弗洛斯",
+    "kay": "小刻",
+    "Kay": "小刻",
+    "mimino": "米米诺",
+    "Mimino": "米米诺",
+    "purrchena": "噗切娜",
+    "Purrchena": "噗切娜"
   },
   "gear_sets": {
     "Type 50 Yinglung": "50式应龙",
@@ -281,6 +293,14 @@
     "Contingent Measure": "显锋",
     "Pathfinder's Beacon": "寻路者道标",
     "Aggeloslayer": "天使杀手",
-    "Hypernova Auto": "全自动骇新星"
+    "Hypernova Auto": "全自动骇新星",
+    "Complexed Industry": "聚合工业",
+    "Lunar Calling": "唤月",
+    "Sweet Deal": "甜美交易",
+    "Jade Vessel": "玉中身",
+    "Long Heritage": "悠久传承",
+    "Umbra of Frigid Eventide": "寒夜幽影",
+    "Suffering's End": "苦难的尽头",
+    "Raid Comet": "突击流星"
   }
 }

@@ -244,13 +244,14 @@ class ZzzAdapter(BaseGameAdapter):
                                     hoyo_ep,
                                     materials_by_ep_id=dicts.get("materials_by_ep_id"),
                                     obc_mats_by_norm=dicts.get("obc_mats_by_norm"),
+                                    terms=terms,
                                     proxy=proxy,
                                 )
                             except Exception as e:
                                 print(f"  -> [WARN] HoYoWiki detail failed for {name}: {e}")
 
                         bwiki_data: dict[str, Any] = {}
-                        if not hoyo_detail:
+                        if not hoyo_detail or not hoyo_detail.get("faction"):
                             try:
                                 bwiki_data = fetch_bwiki_agent_fallback(name, proxy=proxy)
                             except Exception as e:

@@ -2,7 +2,7 @@ name: astrbot_plugin_game_card
 display_name: 多游戏角色一图流（鸣潮 / 绝区零 / 终末地）
 short_desc: 支持《鸣潮》《绝区零》《明日方舟：终末地》的多游戏高清一图流攻略插件，含零 Token 自动巡检、订阅就绪推送与 Help 卡片。
 desc: 支持鸣潮、绝区零、终末地等二游的角色高清一图流插件，支持零 Token 自动追更推送、会话订阅与暗色工业风 Help 卡片，亦可独立 CLI/API 运行（兼容旧版鸣潮指令与存量数据无损迁移）。
-version: v2.1.3
+version: v2.1.4
 author: Kaga33
 repo: "https://github.com/Kaga33/astrbot_plugin_game_card"
 astrbot_version: ">=4.17.0"

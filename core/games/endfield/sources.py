@@ -9,6 +9,7 @@ import re
 import time
 import urllib.parse
 import urllib.request
+from collections.abc import Sequence
 from datetime import datetime
 from html import unescape
 from pathlib import Path
@@ -325,6 +326,48 @@ def fetch_bwiki_catalog(*, proxy: str | None = None, timeout: float = 20.0) -> l
             entry.setdefault("update_at", "")
             merged.append(entry)
 
+    return merged
+
+
+def merge_prydwen_catalog_entries(
+    bwiki_catalog: list[dict[str, Any]],
+    prydwen_slugs: Sequence[str],
+    terms: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """将 Prydwen 已收录但 BWIKI 尚未建档的干员合并进目录（纯增量、不改变既有顺序）。"""
+    merged = [dict(op) for op in bwiki_catalog]
+    seen_norm = {norm_token(op.get("name", "")) for op in merged if norm_token(op.get("name", ""))}
+    override_by_norm: dict[str, str] = {}
+    for k, zh in ((terms or {}).get("character_overrides") or {}).items():
+        nk = norm_token(k)
+        cjk = clean_cjk_name(zh)
+        if nk and cjk:
+            override_by_norm[nk] = cjk
+
+    for slug in prydwen_slugs:
+        s = str(slug or "").strip()
+        if not s:
+            continue
+        zh_name = override_by_norm.get(norm_token(s), "")
+        if not zh_name:
+            continue
+        zn = norm_token(zh_name)
+        if zn in seen_norm:
+            continue
+        seen_norm.add(zn)
+        merged.append(
+            {
+                "entry_id": f"prydwen:{s}",
+                "name": zh_name,
+                "prydwen_slug": s,
+                "rarity": 0,
+                "element": "",
+                "op_class": "",
+                "weapon_type": "",
+                "icon_url": "",
+                "update_at": "",
+            }
+        )
     return merged
 
 
@@ -829,6 +872,9 @@ def resolve_prydwen_slug(
     if not prydwen_slugs:
         return ""
     slug_set = set(prydwen_slugs)
+    direct_slug = str((bwiki_op or {}).get("prydwen_slug") or "").strip()
+    if direct_slug and direct_slug in slug_set:
+        return direct_slug
     target = clean_cjk_name(char_name)
     for k, zh in (terms.get("character_overrides") or {}).items():
         if clean_cjk_name(zh) == target:
@@ -1047,7 +1093,7 @@ def assemble_endfield_character(
     faction = bwiki_detail.get("faction") or catalog_op.get("faction") or "终末地工业"
     main_stat = bwiki_detail.get("main_stat") or catalog_op.get("main_stat") or ""
     sub_stat = bwiki_detail.get("sub_stat") or catalog_op.get("sub_stat") or ""
-    release_date = bwiki_detail.get("release_date") or ""
+    release_date = bwiki_detail.get("release_date") or str(p_char.get("patchRelease") or "")
     en_name = str(p_char.get("name") or "").upper()
     if not en_name:
         for k, zh in (terms.get("character_overrides") or {}).items():
@@ -1077,7 +1123,12 @@ def assemble_endfield_character(
     alt_map: dict[str, str] = imgs.get("alt_map") or {}
     item_icons: dict[str, str] = imgs.get("item_icons") or {}
 
-    portrait_url = imgs.get("portrait_url") or catalog_op.get("icon_url") or str(p_char.get("thumbnailUrl") or "")
+    portrait_url = (
+        imgs.get("portrait_url")
+        or str(p_char.get("fullImageUrl") or "")
+        or catalog_op.get("icon_url")
+        or str(p_char.get("thumbnailUrl") or "")
+    )
     avatar_url = catalog_op.get("icon_url") or str(p_char.get("thumbnailUrl") or "") or portrait_url
 
     portrait_local = _localize_asset(portrait_url, f"assets/chars/{sname}/portrait.png", game_paths, proxy=proxy)

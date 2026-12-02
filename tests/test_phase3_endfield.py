@@ -24,6 +24,7 @@ from core.games.endfield.sources import (
     build_endfield_kb_markdown,
     clean_wikitext_markup,
     load_i18n_terms,
+    merge_prydwen_catalog_entries,
     parse_bwiki_gear_index,
     parse_bwiki_operator_images,
     parse_bwiki_operator_index,
@@ -466,6 +467,91 @@ class TestPhase3Endfield(unittest.TestCase):
         probe_args = parser.parse_args(["--game", "终末地", "--probe"])
         self.assertEqual(probe_args.game, "终末地")
         self.assertTrue(probe_args.probe)
+
+    def test_prydwen_only_operator_merge_aliases_and_fallback_assembly(self) -> None:
+        terms = load_i18n_terms()
+        adapters = discover_adapters(refresh=True)
+        multi_resolver = MultiGameAliasResolver.from_adapters(adapters)
+        self.assertEqual(multi_resolver.resolve_name("endfield", "提丰"), "提弗洛斯")
+        self.assertEqual(multi_resolver.resolve_name("endfield", "刻俄柏"), "小刻")
+        self.assertEqual(multi_resolver.resolve_name("endfield", "小葱"), "祀")
+        self.assertEqual(multi_resolver.resolve_name("endfield", "大猫猫"), "噗切娜")
+
+        bwiki_ops = [{"entry_id": "301", "name": "佩丽卡", "rarity": 5}]
+        merged = merge_prydwen_catalog_entries(
+            bwiki_ops,
+            ["perlica", "argent-flow", "kay", "unknown-slug"],
+            terms,
+        )
+        self.assertEqual([op["name"] for op in merged], ["佩丽卡", "明河", "小刻"])
+        self.assertEqual(merged[1]["entry_id"], "prydwen:argent-flow")
+        self.assertEqual(merged[1]["prydwen_slug"], "argent-flow")
+
+        dicts = build_endfield_dictionaries(
+            merged,
+            parse_bwiki_weapons_index(_bwiki_weapons_html_fixture()),
+            parse_bwiki_gear_index(_bwiki_gear_html_fixture()),
+            terms,
+        )
+        prydwen_argent = {
+            "character": {
+                "name": "Argent Flow",
+                "rarity": "6",
+                "element": "Electric",
+                "class": "Guard",
+                "weaponType": "Sword",
+                "patchRelease": "1.6",
+                "fullImageUrl": "https://example.com/argent-flow_full.webp",
+                "thumbnailUrl": "https://example.com/argent-flow_icon.webp",
+            },
+            "weaponRecs": [
+                {"Weapon": "Lunar Calling", "Percentage_top": "100.00%", "Archetype": "Default"},
+                {"Weapon": "Complexed Industry", "Percentage_top": "92.50%", "Archetype": "Main Field"},
+            ],
+            "gearSetRecs": [
+                {"Set": "Pulser Labs", "Perc_team": "100%", "Gear": "Pulser Labs Glove"},
+            ],
+            "teams": [
+                {
+                    "Name": "电磁近卫队",
+                    "Member_1_Name": "argent-flow",
+                    "Member_1_Weapon": "Lunar Calling",
+                    "Member_2_Name": "perlica",
+                    "Member_2_Weapon": "",
+                    "Member_3_Name": "kay",
+                    "Member_3_Weapon": "Sweet Deal",
+                    "Member_4_Name": "si",
+                    "Member_4_Weapon": "Jade Vessel",
+                }
+            ],
+            "global_characters": [
+                {"slug": "argent-flow", "name": "Argent Flow"},
+                {"slug": "perlica", "name": "Perlica"},
+                {"slug": "kay", "name": "Kay"},
+                {"slug": "si", "name": "Si"},
+            ],
+            "global_weapons": [],
+            "global_gear_sets": [],
+        }
+
+        card_json, _ = assemble_endfield_character(
+            merged[1],
+            {},
+            prydwen_argent,
+            dicts,
+            terms,
+            template_hash="hash_ef_p",
+        )
+        ef = get_adapter("endfield")
+        self.assertTrue(ef.check_guide_readiness(card_json).ready)
+        self.assertEqual(card_json["character"]["name"], "明河")
+        self.assertEqual(card_json["character"]["rarity"], 6)
+        self.assertEqual(card_json["character"]["element"], "电磁")
+        self.assertEqual(card_json["character"]["op_class"], "近卫")
+        self.assertEqual(card_json["character"]["weapon_type"], "单手剑")
+        self.assertEqual(card_json["character"]["version"], "1.6")
+        self.assertEqual([w["name"] for w in card_json["weapons"]["items"]], ["唤月", "聚合工业"])
+        self.assertEqual([m["name"] for m in card_json["teams"]["items"][0]["members"]], ["明河", "佩丽卡", "小刻", "祀"])
 
 
 if __name__ == "__main__":

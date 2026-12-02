@@ -33,6 +33,7 @@ from .sources import (
     fetch_prydwen_endfield_character,
     fetch_prydwen_endfield_slugs,
     load_i18n_terms,
+    merge_prydwen_catalog_entries,
     resolve_prydwen_slug,
 )
 
@@ -82,8 +83,13 @@ class EndfieldAdapter(BaseGameAdapter):
         proxy: str | None = None,
         timeout: float = 15.0,
     ) -> list[CatalogEntry]:
-        """阶段一：纯 HTTP 探测 BWIKI 终末地干员目录与修订指纹（零 Playwright）。"""
+        """阶段一：纯 HTTP 探测 BWIKI + Prydwen 终末地干员目录与修订指纹（零 Playwright）。"""
         ops = fetch_bwiki_catalog(proxy=proxy, timeout=timeout)
+        try:
+            prydwen_slugs = fetch_prydwen_endfield_slugs(proxy=proxy, timeout=timeout)
+            ops = merge_prydwen_catalog_entries(ops, prydwen_slugs, load_i18n_terms())
+        except Exception:
+            pass
         entries: list[CatalogEntry] = []
         for op in ops:
             entries.append(
@@ -169,8 +175,6 @@ class EndfieldAdapter(BaseGameAdapter):
         except Exception as e:
             print(f"[WARN] BWIKI gear index failed (fallback active): {e}")
 
-        dicts = build_endfield_dictionaries(bwiki_catalog, bwiki_weapons, bwiki_gear, terms)
-
         prydwen_slugs: list[str] = []
         try:
             print("[INIT] Fetching Prydwen Endfield character catalog...")
@@ -178,6 +182,9 @@ class EndfieldAdapter(BaseGameAdapter):
             print(f"[INIT] Discovered {len(prydwen_slugs)} Prydwen Endfield slugs.")
         except Exception as e:
             print(f"[WARN] Prydwen Endfield catalog failed (fallback active): {e}")
+
+        catalog = merge_prydwen_catalog_entries(bwiki_catalog, prydwen_slugs, terms)
+        dicts = build_endfield_dictionaries(catalog, bwiki_weapons, bwiki_gear, terms)
 
         resolver = self.get_resolver()
         wanted_norm: set[str] = set()
@@ -187,7 +194,7 @@ class EndfieldAdapter(BaseGameAdapter):
                     wanted_norm.add(normalize_key(c))
                     wanted_norm.add(normalize_key(resolver.resolve_name(c)))
 
-        targets = bwiki_catalog
+        targets = catalog
         if wanted_norm:
             targets = [op for op in targets if normalize_key(op.get("name", "")) in wanted_norm]
         if fix_missing:
@@ -247,10 +254,11 @@ class EndfieldAdapter(BaseGameAdapter):
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (page_id={op.get('entry_id')})...")
                     try:
                         bwiki_detail: dict[str, Any] = {}
-                        try:
-                            bwiki_detail = fetch_bwiki_operator_detail(name, proxy=proxy)
-                        except Exception as e:
-                            print(f"  -> [WARN] BWIKI detail failed for {name}: {e}")
+                        if not str(op.get("entry_id") or "").startswith("prydwen:"):
+                            try:
+                                bwiki_detail = fetch_bwiki_operator_detail(name, proxy=proxy)
+                            except Exception as e:
+                                print(f"  -> [WARN] BWIKI detail failed for {name}: {e}")
 
                         prydwen_data: dict[str, Any] = {}
                         p_slug = resolve_prydwen_slug(name, op, prydwen_slugs, terms)

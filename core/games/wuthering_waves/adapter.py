@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 
 from playwright.sync_api import sync_playwright
 
-from ...aliases import safe_filename
+from ...aliases import normalize_key, safe_filename
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import (
     DEFAULT_GAME_ID,
@@ -200,12 +200,12 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
         jinja_env = create_jinja_env(TEMPLATES_DIR)
         resolver = self.get_resolver()
-        wanted: set[str] = set()
+        wanted_norm: set[str] = set()
         if chars:
             for c in chars:
                 if c and c.strip():
-                    wanted.add(c.strip())
-                    wanted.add(resolver.resolve_name(c))
+                    wanted_norm.add(normalize_key(c))
+                    wanted_norm.add(normalize_key(resolver.resolve_name(c)))
 
         launch_kwargs: dict[str, Any] = {"headless": True}
         if proxy:
@@ -263,8 +263,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 print(f"[INIT] Cached {len(weapon_records)} weapons.")
 
                 targets = resonator_records
-                if wanted:
-                    targets = [r for r in targets if r.get("name") in wanted]
+                if wanted_norm:
+                    targets = [r for r in targets if normalize_key(r.get("name", "")) in wanted_norm]
                 if fix_missing:
                     targets = [
                         r

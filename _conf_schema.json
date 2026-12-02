@@ -40,6 +40,11 @@
     "type": "string",
     "default": ""
   },
+  "enable_on_demand_sync": {
+    "description": "当查询的角色本地尚未缓存但存在于官方图鉴目录时，是否自动按需联网抓取并生成一图流卡片",
+    "type": "bool",
+    "default": true
+  },
   "sync_python_path": {
     "description": "可选：指定已安装 Playwright Chromium 的外部 Python 解释器路径（等价于环境变量 GAME_CARD_PYTHON，兼容旧变量 WW_CARD_PYTHON）",
     "type": "string",

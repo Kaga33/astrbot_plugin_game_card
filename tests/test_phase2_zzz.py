@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from cli import build_parser
 from core import (
     MultiGameAliasResolver,
@@ -18,9 +20,11 @@ from core import (
     resolve_game_id,
 )
 from core.games.zzz.sources import (
+    _resolve_prydwen_slug,
     assemble_zzz_character,
     build_en_zh_dictionaries,
     build_zzz_kb_markdown,
+    fetch_hoyowiki_agent_detail,
     load_i18n_terms,
     parse_hoyowiki_agent_detail,
     parse_obc_catalog,
@@ -575,6 +579,229 @@ class TestPhase2Zzz(unittest.TestCase):
         probe_args = parser.parse_args(["--game", "绝区零", "--probe"])
         self.assertEqual(probe_args.game, "绝区零")
         self.assertTrue(probe_args.probe)
+
+    def test_v34_dictionary_alignment_en_fallback_and_curated_teams(self) -> None:
+        terms = load_i18n_terms()
+        obc_payload = _obc_fixture()
+        ch43 = obc_payload["data"]["list"][0]["children"][0]["list"]
+        ch43.extend(
+            [
+                {
+                    "content_id": "2290",
+                    "title": "挽昼",
+                    "article_time": "2026-12-02",
+                    "icon": "https://example.com/sunbringer.png",
+                    "summary": "挽昼,3.4,罗斯凯利法",
+                    "ext": json.dumps(
+                        {"c_43": {"filter": {"text": '["稀有度/S","属性/燎源","特性/锋御","阵营/罗斯凯利法"]'}}},
+                        ensure_ascii=False,
+                    ),
+                },
+                {
+                    "content_id": "2293",
+                    "title": "知更鸟",
+                    "article_time": "2026-12-02",
+                    "icon": "https://example.com/robin.png",
+                    "summary": "知更鸟,3.4,未明界域",
+                    "ext": json.dumps(
+                        {"c_43": {"filter": {"text": '["稀有度/S","属性/以太","特性/防护","阵营/未明界域"]'}}},
+                        ensure_ascii=False,
+                    ),
+                },
+                {
+                    "content_id": "999",
+                    "title": "星徽·比利·奇德",
+                    "article_time": "2026-11-01",
+                    "icon": "https://example.com/billy_star.png",
+                    "summary": "3.3",
+                    "ext": json.dumps({"c_43": {"filter": {"text": '["稀有度/S","属性/物理","特性/强攻"]'}}}),
+                },
+            ]
+        )
+        # 补充 3.4 音擎与驱动盘到 OBC
+        obc_payload["data"]["list"][0]["children"][2]["list"].append(
+            {
+                "content_id": "4590",
+                "title": "蜃炎梦火",
+                "icon": "https://example.com/dragonfire.png",
+                "ext": json.dumps({"c_45": {"filter": {"text": '["稀有度/S","特性/锋御"]'}}}),
+            }
+        )
+        obc_payload["data"]["list"][0]["children"][3]["list"].append(
+            {
+                "content_id": "4690",
+                "title": "星之碑",
+                "icon": "https://example.com/monument.png",
+                "ext": json.dumps(
+                    {
+                        "c_46": {
+                            "table": {
+                                "list": [
+                                    {"key": "2", "value": "防御力+16%。"},
+                                    {"key": "4", "value": "无视目标20%防御力。"},
+                                ]
+                            }
+                        }
+                    },
+                    ensure_ascii=False,
+                ),
+            }
+        )
+        obc = parse_obc_catalog(obc_payload)
+
+        hoyo_lists = _hoyo_lists_fixture()
+        # Sunbringer/Robin 仅存在于 EN 列表；星徽·比利 中文前缀不同
+        hoyo_lists["agents"]["en"].extend(
+            [
+                {"entry_page_id": "1227", "name": "Sunbringer", "icon_url": ""},
+                {"entry_page_id": "1229", "name": "Robin", "icon_url": ""},
+                {"entry_page_id": "1073", "name": "Starlight Billy", "icon_url": ""},
+            ]
+        )
+        hoyo_lists["agents"]["zh"].append({"entry_page_id": "1073", "name": "星徽·比利", "icon_url": ""})
+
+        dicts = build_en_zh_dictionaries(hoyo_lists, obc, terms)
+        self.assertEqual(dicts["agents_zh_to_ep"].get("挽昼"), "1227")
+        self.assertEqual(dicts["agents_zh_to_ep"].get("知更鸟"), "1229")
+        self.assertEqual(dicts["agents_zh_to_ep"].get("星徽·比利·奇德"), "1073")
+        self.assertEqual(
+            _resolve_prydwen_slug("挽昼", obc["agents"][3], dicts, ["sunbringer", "robin"], terms),
+            "sunbringer",
+        )
+        self.assertEqual(dicts["engines_en_norm"]["dragonfiremirage"]["zh_name"], "蜃炎梦火")
+        self.assertEqual(dicts["discs_en_norm"]["monumentofthestar"]["zh_name"], "星之碑")
+
+        # 模拟 zh-cn 空占位页 + en-us 有立绘/技能图标/材料的双请求回退
+        zh_stub = {"data": {"page": {"name": "挽昼", "modules": [{"name": "画廊", "components": []}]}}}
+        en_detail = {
+            "data": {
+                "page": {
+                    "name": "Sunbringer",
+                    "desc": "<p>English quote should not leak.</p>",
+                    "header_img_url": "https://example.com/sun_hdr.gif",
+                    "icon_url": "https://example.com/sun_ico.gif",
+                    "filter_values": {
+                        "agent_stats": {"values": ["Fire"], "value_types": [{"icon": "https://example.com/fire.png"}]},
+                        "agent_specialties": {
+                            "values": ["Armorer"],
+                            "value_types": [{"icon": "https://example.com/armorer.png"}],
+                        },
+                        "agent_faction": {"values": ["Roscaelifer"], "value_types": []},
+                    },
+                    "modules": [
+                        {
+                            "name": "Mindscapes",
+                            "components": [
+                                {
+                                    "component_id": "summaryList",
+                                    "data": json.dumps(
+                                        {
+                                            "list": [
+                                                {"name": "EN Mind 1", "desc": "EN desc 1", "icon_url": "https://example.com/m1.png"}
+                                                for _ in range(6)
+                                            ]
+                                        }
+                                    ),
+                                }
+                            ],
+                        },
+                        {
+                            "name": "Skills",
+                            "components": [
+                                {
+                                    "component_id": "agent_talent",
+                                    "data": json.dumps(
+                                        {
+                                            "list": [
+                                                {"title": "Basic Attack", "icon_url": "https://example.com/sk_ba.png"},
+                                                {"title": "Assist Attack", "icon_url": "https://example.com/sk_as.png"},
+                                                {"title": "Ultimate", "icon_url": "https://example.com/sk_ult.png"},
+                                                {"title": "Core Skill", "icon_url": "https://example.com/sk_core.png", "materials": []},
+                                            ]
+                                        }
+                                    ),
+                                }
+                            ],
+                        },
+                        {
+                            "name": "Ascension",
+                            "components": [
+                                {
+                                    "component_id": "ascension",
+                                    "data": json.dumps(
+                                        {
+                                            "list": [
+                                                {
+                                                    "key": "60",
+                                                    "materials": [
+                                                        '$[{"ep_id":"32","amount":10000,"nickname":"Denny"},{"ep_id":"9999","amount":5,"nickname":"Unmapped EN Mat"}]$'
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                }
+                            ],
+                        },
+                    ],
+                }
+            }
+        }
+        with mock.patch(
+            "core.games.zzz.sources.http_get_json",
+            side_effect=[zh_stub, en_detail],
+        ):
+            merged_detail = fetch_hoyowiki_agent_detail(
+                "1227",
+                materials_by_ep_id=dicts["materials_by_ep_id"],
+                obc_mats_by_norm=dicts["obc_mats_by_norm"],
+                terms=terms,
+            )
+
+        self.assertEqual(merged_detail["portrait_url"], "https://example.com/sun_hdr.gif")
+        self.assertEqual(merged_detail["quote"], "")
+        self.assertEqual(merged_detail["faction"], "")
+        self.assertIn("支援技", merged_detail["skills_info"])
+        self.assertIn("连携技", merged_detail["skills_info"])
+        self.assertEqual([m["name"] for m in merged_detail["ascension_materials"]], ["丁尼"])
+        self.assertEqual(merged_detail["mindscapes"][0]["title"], "意象影画 1")
+        self.assertEqual(merged_detail["mindscapes"][0]["summary"], "")
+        self.assertEqual(merged_detail["mindscapes"][0]["icon_url"], "https://example.com/m1.png")
+
+        # Prydwen analytics 为空时使用 prydwen_data["teams"] 构建配队并通过就绪门控
+        prydwen_mock = {
+            "character": {"name": "Sunbringer", "rarity": "S", "element": "Fire", "style": "Armorer"},
+            "engineBuilds": [{"Engine": "Dragonfire Mirage", "Dupes": 1, "Percentage_top": "100.00%"}],
+            "diskBuilds": [{"Set": "Monument of the Star", "Percentage": "100.00%", "Set_small_1": "Woodpecker Electro"}],
+            "statBuilds": [{"Disk_4": "CRIT Rate%", "Disk_5": "Fire DMG%", "Disk_6": "DEF%", "Substats": "CRIT RATE > DEF%"}],
+            "teams": [
+                {"Member_1": "sunbringer", "Member_2": "robin, rina", "Member_3": "soukaku, starlight-billy"}
+            ],
+            "analytics": {},
+            "global_characters": [
+                {"slug": "sunbringer", "name": "Sunbringer"},
+                {"slug": "robin", "name": "Robin"},
+                {"slug": "soukaku", "name": "Soukaku"},
+            ],
+            "global_engines": [],
+            "global_drive_sets": [],
+        }
+        sun_agent = next(a for a in obc["agents"] if a["name"] == "挽昼")
+        card_json, _ = assemble_zzz_character(
+            sun_agent,
+            merged_detail,
+            prydwen_mock,
+            {"faction": "罗斯凯利法", "version": "v3.4"},
+            dicts,
+            terms,
+            template_hash="h34",
+        )
+        self.assertTrue(get_adapter("zzz").check_guide_readiness(card_json).ready)
+        self.assertEqual(card_json["w_engines"]["items"][0]["name"], "蜃炎梦火")
+        self.assertEqual(card_json["drive_discs"]["four_pc"][0]["name"], "星之碑")
+        self.assertEqual(len(card_json["teams"]["items"]), 1)
+        self.assertEqual([m["name"] for m in card_json["teams"]["items"][0]["members"]], ["挽昼", "知更鸟", "苍角"])
+        self.assertIn("可替换位", card_json["teams"]["items"][0]["note"])
 
 
 if __name__ == "__main__":

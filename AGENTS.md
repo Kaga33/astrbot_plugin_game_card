@@ -10,10 +10,10 @@
    - **属性标签**沿用属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格。
    - **共鸣链与技能图标**保持深底圆圈与亮显反色，确保深色背景下清晰可辨。
 3. **免登录零 Token 数据源避坑红线**：
-   - 阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；
+   - **阶段一与按需同步门控**：阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；入口层按需单角色同步（`enable_on_demand_sync`）须先过噪音词过滤与阶段一目录缓存命中门控，未命中官方目录严禁拉起 Playwright 子进程；
    - **BWIKI** 连续请求须间隔 **≥1.5s** 并对 `HTTP 567`/`429` 退避，单干员页合并 `prop=wikitext|text` 一次拉取；
-   - **Prydwen** 已迁至 Next.js App Router，须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；
-   - **HoYoWiki** `zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤日文假名残留。
+   - **Prydwen & 终末地滞后回退**：Prydwen 须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；新角色 `analytics` 为空时绝区零须回退解析 `teams` 编辑推荐配队；终末地 BWIKI 目录滞后时须合并 Prydwen 目录并消费 `fullImageUrl`（占位星级置 `0` 以免覆盖 Prydwen 真实星级）；
+   - **HoYoWiki 新角色双语回退**：`zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤假名；新角色 `zh-cn` 列表/详情为空占位时须从 `en-us` 补查 `entry_page_id` 并仅提取立绘、图标与中文化材料，严禁英文文案泄漏到中文卡片。
 4. **样式调整先离线预览**：修改模板或渲染逻辑时优先用本地 JSON 离线重渲染 1~2 个样本角色验证，**严禁无故全量重爬**。
 5. **控制单次读取量**：**严禁一次性批量读取 `chars/` 下的全部角色 JSON**；排查数据最多抽查 1~2 个样本或用单行统计脚本。
 6. **发布前检查**：每次 `git push` 前须递增 `metadata.yaml` 版本号，并确认全库无写死本机路径、Cookie、Token、API Key 泄露。

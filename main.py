@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -42,8 +43,10 @@ try:
         can_manage_subscription,
         discover_adapters,
         migrate_legacy_plugin_data_dir,
+        normalize_key,
         parse_subscription_targets,
         render_help_card_png,
+        render_single_json,
         resolve_game_id,
     )
 except ImportError:
@@ -67,8 +70,10 @@ except ImportError:
         can_manage_subscription,
         discover_adapters,
         migrate_legacy_plugin_data_dir,
+        normalize_key,
         parse_subscription_targets,
         render_help_card_png,
+        render_single_json,
         resolve_game_id,
     )
 
@@ -297,6 +302,7 @@ class GameCardPlugin(Star):
         )
         self.enable_push = bool(self.config.get("enable_push", True))
         self.push_readiness_required = bool(self.config.get("push_readiness_required", True))
+        self.enable_on_demand_sync = bool(self.config.get("enable_on_demand_sync", True))
         self.http_proxy = str(self.config.get("http_proxy") or "").strip()
         self.sync_python_path = str(self.config.get("sync_python_path") or "").strip()
 
@@ -309,6 +315,8 @@ class GameCardPlugin(Star):
         self._sync_task: asyncio.Task[Any] | None = None
         self._patrol_task: asyncio.Task[Any] | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
+        self._catalog_name_cache: dict[str, tuple[float, dict[str, str]]] = {}
+        self._in_flight_chars: set[tuple[str, str]] = set()
 
         logger.info(
             f"[game_card] 已加载 {len(self.adapters)} 款游戏适配器 ({', '.join(self.enabled_games)})，"
@@ -352,6 +360,178 @@ class GameCardPlugin(Star):
         """将输入角色名/外号归一化并定位本地卡片 PNG 绝对路径。"""
         canonical, path = self.multi_resolver.resolve_card_path(game_id, raw_name, self.paths)
         return canonical, str(path) if path else None
+
+    def _get_adapter(self, game_id: str) -> Any | None:
+        for adapter in self.adapters:
+            if adapter.game_id == game_id:
+                return adapter
+        return None
+
+    async def _lookup_catalog_entry_name(self, game_id: str, canonical: str) -> str | None:
+        """阶段一纯 HTTP 目录探测查找官方标准角色名（带 600s 内存缓存与 60s 未命中冷却）。"""
+        adapter = self._get_adapter(game_id)
+        if adapter is None:
+            return None
+        target_norm = normalize_key(canonical)
+        if not target_norm:
+            return None
+
+        now = time.monotonic()
+        cached = self._catalog_name_cache.get(game_id)
+        if cached is not None:
+            fetched_at, name_map = cached
+            if (now - fetched_at) < 600.0:
+                if target_norm in name_map:
+                    return name_map[target_norm]
+                if (now - fetched_at) <= 60.0:
+                    return None
+
+        try:
+            entries = await asyncio.to_thread(
+                adapter.probe_catalog,
+                proxy=self.http_proxy or None,
+            )
+        except Exception as exc:
+            logger.warning(f"[game_card] 阶段一目录探测 {game_id} 失败: {exc}")
+            if cached is not None:
+                return cached[1].get(target_norm)
+            return None
+
+        fresh_map = {
+            normalize_key(e.name): e.name
+            for e in entries
+            if getattr(e, "name", "") and normalize_key(e.name)
+        }
+        self._catalog_name_cache[game_id] = (time.monotonic(), fresh_map)
+        return fresh_map.get(target_norm)
+
+    async def _try_render_local_json(self, game_id: str, canonical: str) -> tuple[str, str | None]:
+        """若本地已有结构化 JSON 但缺失 PNG 卡片，直接离线单卡渲染。"""
+        game_paths = self.paths.for_game(game_id)
+        resolver = self.multi_resolver.get_resolver(game_id)
+        json_name, json_path = resolver.resolve_json_path(canonical, data_chars_dir=game_paths.chars_dir)
+        if json_path is None:
+            return canonical, None
+        adapter = self._get_adapter(game_id)
+        template_name = getattr(adapter, "template_name", "card_ww.html") if adapter else "card_ww.html"
+        target_png = game_paths.cards_dir / f"{json_path.stem}.png"
+        try:
+            await asyncio.to_thread(
+                render_single_json,
+                json_path,
+                target_png,
+                data_dir=self.paths.data_dir,
+                game_id=game_id,
+                template_name=template_name,
+            )
+            if target_png.is_file() and target_png.stat().st_size > 0:
+                return json_name, str(target_png)
+        except Exception as exc:
+            logger.warning(f"[game_card] 本地 JSON 离线补绘失败 ({game_id}/{canonical}): {exc}")
+        return canonical, None
+
+    async def _sync_single_char_subprocess(self, game_id: str, char_name: str) -> tuple[bool, str]:
+        """在外部 Playwright Python 子进程中同步并渲染指定单个角色。"""
+        self.paths.ensure_dirs()
+        py_exe = await asyncio.to_thread(_select_sync_python, self.sync_python_path)
+        cmd = [py_exe, "cli.py", "--game", game_id, "--sync", "--char", char_name]
+        if self.http_proxy:
+            cmd.extend(["--proxy", self.http_proxy])
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env[ENV_DATA_DIR] = str(self.paths.data_dir)
+
+        async with self._sync_lock:
+            proc: asyncio.subprocess.Process | None = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    cwd=PLUGIN_DIR,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=180)
+            except asyncio.TimeoutError:
+                if proc and proc.returncode is None:
+                    proc.terminate()
+                return False, "同步超时"
+            except Exception as exc:
+                logger.warning(f"[game_card] 按需同步子进程异常 ({game_id}/{char_name}): {exc}")
+                return False, str(exc)
+
+        stdout_text = stdout_b.decode("utf-8", errors="replace")
+        stderr_text = stderr_b.decode("utf-8", errors="replace")
+        if proc.returncode == 0:
+            self._load_aliases()
+            return True, ""
+        err_tail = (stderr_text.strip() or stdout_text.strip())[-200:]
+        logger.warning(f"[game_card] 按需同步 {game_id}/{char_name} 返回 {proc.returncode}: {err_tail}")
+        return False, err_tail
+
+    async def _reply_card_with_on_demand(
+        self,
+        event: AstrMessageEvent,
+        game_id: str,
+        raw_name: str,
+        *,
+        not_found_text: str,
+    ) -> Any:
+        """统一查图管线：本地卡片 -> 本地 JSON 补绘 -> 阶段一目录命中按需单角色同步 -> 未找到提示。"""
+        canonical, card_path = self._resolve_card_path(raw_name, game_id=game_id)
+        if card_path:
+            logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
+            event.stop_event()
+            yield event.image_result(card_path)
+            return
+
+        r_name, r_path = await self._try_render_local_json(game_id, canonical)
+        if r_path:
+            logger.info(f"[game_card] 离线补绘命中({game_id}): {raw_name} -> {r_name} ({r_path})")
+            event.stop_event()
+            yield event.image_result(r_path)
+            return
+
+        if self.enable_on_demand_sync and game_id in self.enabled_games:
+            matched_name = await self._lookup_catalog_entry_name(game_id, canonical)
+            if matched_name:
+                gname = self._adapter_display_map().get(game_id, game_id)
+                key = (game_id, matched_name)
+                if key in self._in_flight_chars:
+                    event.stop_event()
+                    yield event.plain_result(
+                        f"《{gname}》角色「{matched_name}」正在同步生成中，请稍后再试。"
+                    )
+                    return
+
+                self._in_flight_chars.add(key)
+                event.stop_event()
+                yield event.plain_result(
+                    f"本地尚未缓存《{gname}》角色「{matched_name}」，正在按需联网同步并生成一图流，请稍候…"
+                )
+                try:
+                    _, err_tail = await self._sync_single_char_subprocess(game_id, matched_name)
+                finally:
+                    self._in_flight_chars.discard(key)
+
+                _, new_card_path = self._resolve_card_path(matched_name, game_id=game_id)
+                if new_card_path:
+                    logger.info(
+                        f"[game_card] 按需同步成功({game_id}): {raw_name} -> {matched_name} ({new_card_path})"
+                    )
+                    yield event.image_result(new_card_path)
+                    return
+
+                detail = f"（{err_tail}）" if err_tail else ""
+                yield event.plain_result(
+                    f"按需同步《{gname}》角色「{matched_name}」失败{detail}，请稍后再试或联系管理员执行 /card sync {game_id}。"
+                )
+                return
+
+        event.stop_event()
+        yield event.plain_result(not_found_text)
 
     def _check_subscription_permission(self, event: AstrMessageEvent) -> bool:
         is_private = bool(event.is_private_chat()) if hasattr(event, "is_private_chat") else False
@@ -472,7 +652,7 @@ class GameCardPlugin(Star):
 
     @filter.regex(MULTI_QUERY_PATTERN)
     async def on_game_card_query(self, event: AstrMessageEvent):
-        """监听「<游戏> xx 一图流」自然语言消息并回复本地高清一图流图片。"""
+        """监听「<游戏> xx 一图流」自然语言消息并回复本地高清一图流图片（缺失时支持按需同步）。"""
         msg = _strip_leading_identity_tags(_get_event_message_text(event))
         match = MULTI_QUERY_PATTERN.search(msg)
         if not match:
@@ -489,17 +669,23 @@ class GameCardPlugin(Star):
             yield event.image_result(card_path)
             return
 
-        if len(raw_name) <= 12 and not any(w in raw_name for w in CHAT_NOISE_WORDS):
-            gname = self._adapter_display_map().get(game_id, game_id)
-            hint = (
-                "请检查角色名或尝试常见简称；漂泊者请区分形态，例如：光主、暗主、风主、雷主。"
-                if game_id == DEFAULT_GAME_ID
-                else "请检查角色名或常见外号，或等待后台自动同步完成后再试。"
-            )
-            event.stop_event()
-            yield event.plain_result(
-                f"未找到《{gname}》角色「{raw_name}」的一图流卡片（归一化名称：{canonical}）。\n{hint}"
-            )
+        if len(raw_name) > 12 or any(w in raw_name for w in CHAT_NOISE_WORDS):
+            return
+
+        gname = self._adapter_display_map().get(game_id, game_id)
+        hint = (
+            "请检查角色名或尝试常见简称；漂泊者请区分形态，例如：光主、暗主、风主、雷主。"
+            if game_id == DEFAULT_GAME_ID
+            else "请检查角色名或常见外号，或等待后台自动同步完成后再试。"
+        )
+        not_found_text = f"未找到《{gname}》角色「{raw_name}」的一图流卡片（归一化名称：{canonical}）。\n{hint}"
+        async for res in self._reply_card_with_on_demand(
+            event,
+            game_id,
+            raw_name,
+            not_found_text=not_found_text,
+        ):
+            yield res
 
     async def _handle_card_query(self, event: AstrMessageEvent, raw_query: str) -> Any:
         """统一处理 /card <游戏> <角色>、/card <角色> 与 /一图流 查图请求。"""
@@ -515,15 +701,16 @@ class GameCardPlugin(Star):
 
         if first_gid and len(parts) == 2 and parts[1].strip():
             raw_name = parts[1].strip()
-            canonical, card_path = self._resolve_card_path(raw_name, game_id=first_gid)
-            if card_path:
-                event.stop_event()
-                yield event.image_result(card_path)
-                return
+            canonical = self.multi_resolver.resolve_name(first_gid, raw_name)
             gname = names_map.get(first_gid, first_gid)
-            yield event.plain_result(
-                f"未找到《{gname}》角色「{raw_name}」（归一化：{canonical}）的本地一图流卡片。"
-            )
+            not_found_text = f"未找到《{gname}》角色「{raw_name}」（归一化：{canonical}）的本地一图流卡片。"
+            async for res in self._reply_card_with_on_demand(
+                event,
+                first_gid,
+                raw_name,
+                not_found_text=not_found_text,
+            ):
+                yield res
             return
 
         # 未显式指定游戏前缀时，在已启用游戏中跨作用域精确检索
@@ -543,6 +730,31 @@ class GameCardPlugin(Star):
                 f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
             )
             return
+
+        if self.enable_on_demand_sync:
+            catalog_hits: list[tuple[str, str]] = []
+            for gid in self.enabled_games:
+                canonical = self.multi_resolver.resolve_name(gid, query)
+                matched = await self._lookup_catalog_entry_name(gid, canonical)
+                if matched:
+                    catalog_hits.append((gid, matched))
+            if len(catalog_hits) == 1:
+                hit_gid, hit_name = catalog_hits[0]
+                gname = names_map.get(hit_gid, hit_gid)
+                async for res in self._reply_card_with_on_demand(
+                    event,
+                    hit_gid,
+                    hit_name,
+                    not_found_text=f"未找到《{gname}》角色「{query}」的本地一图流卡片。",
+                ):
+                    yield res
+                return
+            if len(catalog_hits) > 1:
+                choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname in catalog_hits)
+                yield event.plain_result(
+                    f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
+                )
+                return
 
         yield event.plain_result(
             f"未找到角色「{query}」的本地一图流卡片，可尝试附带游戏前缀（如：/card zzz 星见雅）。"

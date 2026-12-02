@@ -14,6 +14,7 @@ from unittest import mock
 from api_server import dispatch_api_request
 from cli import main as cli_main
 from core import (
+    CatalogEntry,
     RuntimePaths,
     build_help_context,
     build_help_html,
@@ -27,6 +28,7 @@ from core import (
 from core.paths import ROOT_DIR
 from tests.test_phase4_scheduler import (
     _FakeEvent,
+    _ImmediateLock,
     _collect_async_gen,
     _install_astrbot_stubs,
     _restore_modules,
@@ -136,7 +138,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.1.3")
+            self.assertEqual(health["version"], "v2.1.4")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 
@@ -342,6 +344,117 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                         self.assertIn("常用指令", res_h3[0][1])
             finally:
                 sys.modules.pop("game_card_main_p5", None)
+                _restore_modules(saved_mods)
+
+    def test_on_demand_sync_and_local_json_render_in_main_plugin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            paths = RuntimePaths.from_data_dir(data_dir)
+            paths.ensure_dirs()
+            paths.for_game("zzz").ensure_dirs()
+
+            saved_mods = _install_astrbot_stubs(data_dir)
+            try:
+                spec = importlib.util.spec_from_file_location("game_card_main_p5_ondemand", ROOT_DIR / "main.py")
+                assert spec and spec.loader
+                main_mod = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(main_mod)
+
+                plugin = main_mod.GameCardPlugin(
+                    _FakeContext(),
+                    config={"enable_auto_sync": False, "enable_on_demand_sync": True},
+                )
+                plugin._sync_lock = _ImmediateLock()
+
+                zzz_adapter = plugin._get_adapter("zzz")
+                assert zzz_adapter is not None
+                probe_calls = 0
+
+                def fake_probe(*, proxy=None, timeout=15.0):
+                    nonlocal probe_calls
+                    probe_calls += 1
+                    return [
+                        CatalogEntry(entry_id="2290", name="挽昼", update_at="u1"),
+                        CatalogEntry(entry_id="2293", name="知更鸟", update_at="u2"),
+                    ]
+
+                sync_calls: list[tuple[str, str]] = []
+
+                async def fake_sync_subproc(game_id: str, char_name: str):
+                    sync_calls.append((game_id, char_name))
+                    gp = plugin.paths.for_game(game_id)
+                    gp.ensure_dirs()
+                    (gp.cards_dir / f"{char_name}.png").write_bytes(b"ON-DEMAND-PNG")
+                    return True, ""
+
+                async def _inline_to_thread(fn, *args, **kwargs):
+                    return fn(*args, **kwargs)
+
+                with (
+                    mock.patch.object(zzz_adapter, "probe_catalog", side_effect=fake_probe),
+                    mock.patch.object(plugin, "_sync_single_char_subprocess", side_effect=fake_sync_subproc),
+                    mock.patch.object(main_mod.asyncio, "to_thread", _inline_to_thread),
+                ):
+                    # 1. 自然语言查询未缓存角色：先提示按需同步，再返回生成卡片
+                    ev1 = _FakeEvent(
+                        umo="group:1",
+                        message_str="[主人(1061779868)] 绝区零挽昼一图流",
+                    )
+                    res1 = _collect_async_gen(plugin.on_game_card_query(ev1))
+                    self.assertEqual(len(res1), 2)
+                    self.assertEqual(res1[0][0], "plain")
+                    self.assertIn("按需联网同步", res1[0][1])
+                    self.assertEqual(res1[1][0], "image")
+                    self.assertTrue(res1[1][1].endswith("挽昼.png"))
+                    self.assertEqual(sync_calls, [("zzz", "挽昼")])
+
+                    # 2. /card zzz 知更鸟 命中缓存目录（无需重复 probe）
+                    ev2 = _FakeEvent(umo="group:1", message_str="/card zzz 知更鸟")
+                    res2 = _collect_async_gen(plugin.on_card_direct_query(ev2))
+                    self.assertEqual(res2[0][0], "plain")
+                    self.assertEqual(res2[1][0], "image")
+                    self.assertTrue(res2[1][1].endswith("知更鸟.png"))
+                    self.assertEqual(probe_calls, 1)
+
+                    # 3. 不存在的角色不触发子进程同步
+                    sync_calls.clear()
+                    ev3 = _FakeEvent(umo="group:1", message_str="绝区零不存在的角色一图流")
+                    res3 = _collect_async_gen(plugin.on_game_card_query(ev3))
+                    self.assertEqual(len(res3), 1)
+                    self.assertEqual(res3[0][0], "plain")
+                    self.assertIn("未找到《绝区零》角色", res3[0][1])
+                    self.assertEqual(sync_calls, [])
+
+                    # 4. 噪音词不触发目录探测或同步
+                    ev_noise = _FakeEvent(umo="group:1", message_str="绝区零怎么一图流")
+                    self.assertEqual(_collect_async_gen(plugin.on_game_card_query(ev_noise)), [])
+                    self.assertEqual(sync_calls, [])
+
+                    # 5. 本地已有 JSON 但缺 PNG：走离线 render_single_json，不调子进程同步
+                    gp_zzz = plugin.paths.for_game("zzz")
+                    (gp_zzz.chars_dir / "星见雅.json").write_text('{"character":{"name":"星见雅"}}', encoding="utf-8")
+
+                    def fake_render_single(json_path, target_png, **_kwargs):
+                        Path(target_png).write_bytes(b"RENDERED-FROM-JSON")
+                        return (900, 1200)
+
+                    with mock.patch.object(main_mod, "render_single_json", side_effect=fake_render_single):
+                        ev_json = _FakeEvent(umo="group:1", message_str="绝区零雅一图流")
+                        res_json = _collect_async_gen(plugin.on_game_card_query(ev_json))
+                        self.assertEqual(len(res_json), 1)
+                        self.assertEqual(res_json[0][0], "image")
+                        self.assertTrue(res_json[0][1].endswith("星见雅.png"))
+                        self.assertEqual(sync_calls, [])
+
+                    # 6. 关闭 enable_on_demand_sync 时不触发探测或同步
+                    plugin.enable_on_demand_sync = False
+                    ev_off = _FakeEvent(umo="group:1", message_str="绝区零卡芙卡一图流")
+                    res_off = _collect_async_gen(plugin.on_game_card_query(ev_off))
+                    self.assertEqual(len(res_off), 1)
+                    self.assertEqual(res_off[0][0], "plain")
+                    self.assertEqual(sync_calls, [])
+            finally:
+                sys.modules.pop("game_card_main_p5_ondemand", None)
                 _restore_modules(saved_mods)
 
 
