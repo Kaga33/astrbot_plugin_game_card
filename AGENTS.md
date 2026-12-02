@@ -11,6 +11,7 @@
    - **共鸣链与技能图标**保持深底圆圈与亮显反色，确保深色背景下清晰可辨。
 3. **免登录零 Token 数据源避坑红线**：
    - **阶段一与按需同步门控**：阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；入口层按需单角色同步（`enable_on_demand_sync`）须先过噪音词过滤与阶段一目录缓存命中门控，未命中官方目录严禁拉起 Playwright 子进程；
+   - **巡检基线与防刷屏熔断**：各适配器 `probe_catalog` 返回空目录须显式抛异常禁止覆盖或完成基线；`PushStateStore` 禁止空目录置 `baseline_seeded=true`、支持按归一化角色名平滑迁移 `entry_id`（兼容 `pageid`/`prydwen:` 切换），并对单轮超阈值的异常增量与残余积压自动折叠为 `seeded` 防止群聊刷屏；
    - **BWIKI** 连续请求须间隔 **≥1.5s** 并对 `HTTP 567`/`429` 退避，单干员页合并 `prop=wikitext|text` 一次拉取；
    - **Prydwen & 终末地滞后回退**：Prydwen 须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；新角色 `analytics` 为空时绝区零须回退解析 `teams` 编辑推荐配队；终末地 BWIKI 目录滞后时须合并 Prydwen 目录并消费 `fullImageUrl`（占位星级置 `0` 以免覆盖 Prydwen 真实星级）；
    - **HoYoWiki 新角色双语回退**：`zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤假名；新角色 `zh-cn` 列表/详情为空占位时须从 `en-us` 补查 `entry_page_id` 并仅提取立绘、图标与中文化材料，严禁英文文案泄漏到中文卡片。

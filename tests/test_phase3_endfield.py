@@ -6,6 +6,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cli import build_parser
 from core import (
@@ -552,6 +553,19 @@ class TestPhase3Endfield(unittest.TestCase):
         self.assertEqual(card_json["character"]["version"], "1.6")
         self.assertEqual([w["name"] for w in card_json["weapons"]["items"]], ["唤月", "聚合工业"])
         self.assertEqual([m["name"] for m in card_json["teams"]["items"][0]["members"]], ["明河", "佩丽卡", "小刻", "祀"])
+
+    def test_probe_catalog_raises_when_bwiki_empty_without_prydwen_substitution(self) -> None:
+        ef = get_adapter("endfield")
+        with (
+            mock.patch("core.games.endfield.adapter.fetch_bwiki_catalog", return_value=[]),
+            mock.patch(
+                "core.games.endfield.adapter.fetch_prydwen_endfield_slugs",
+                return_value=["perlica", "argent-flow"],
+            ) as mock_prydwen,
+        ):
+            with self.assertRaises(RuntimeError):
+                ef.probe_catalog()
+            mock_prydwen.assert_not_called()
 
 
 if __name__ == "__main__":

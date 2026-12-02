@@ -90,6 +90,8 @@ class ZzzAdapter(BaseGameAdapter):
                     raw=agent,
                 )
             )
+        if not entries:
+            raise RuntimeError("米游社观测枢绝区零代理人目录返回为空，中止本轮探测")
         return entries
 
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:

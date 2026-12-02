@@ -587,6 +587,196 @@ class TestPhase4Scheduler(unittest.TestCase):
                 sys.modules.pop("game_card_main_test", None)
                 _restore_modules(saved_mods)
 
+    def test_empty_catalog_poisoned_baseline_entry_id_drift_and_flood_circuit_breaker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = RuntimePaths.from_data_dir(tmp)
+            paths.ensure_dirs()
+            t0 = datetime(2026, 12, 2, 10, 0, tzinfo=timezone.utc)
+
+            # 1. 空目录不置 baseline_seeded=True；后续非空目录静默初始化 0 推送
+            state_empty = PushStateStore(paths.push_state_path)
+            ef_empty = _FakeAdapter("endfield", "明日方舟：终末地", catalog=[])
+            sched_empty = UpdateScheduler(
+                runtime_paths=paths,
+                push_state=state_empty,
+                adapters=[ef_empty],
+                sync_executor=lambda *a, **kw: {"updated": 0},
+            )
+            rep_empty = sched_empty.run_cycle(now=t0)
+            self.assertIn("目录探测返回空列表", rep_empty.game_reports[0].error)
+            self.assertFalse(state_empty.is_baseline_seeded("endfield"))
+            self.assertEqual(rep_empty.ready_items, [])
+
+            ef_empty.catalog = [
+                CatalogEntry(entry_id="101", name="佩丽卡", update_at="v1"),
+                CatalogEntry(entry_id="102", name="陈千语", update_at="v1"),
+            ]
+            rep_seeded = sched_empty.run_cycle(now=t0 + timedelta(hours=1))
+            self.assertTrue(state_empty.is_baseline_seeded("endfield"))
+            self.assertEqual(rep_seeded.game_reports[0].baseline_seeded_count, 2)
+            self.assertEqual(rep_seeded.ready_items, [])
+
+            # 2. 已被污染的空基线 (baseline_seeded=True, entries={}) 自动静默自愈，0 推送
+            poisoned_path = Path(tmp) / "poisoned_push_state.json"
+            poisoned_path.write_text(
+                json.dumps(
+                    {
+                        "version": 1,
+                        "games": {
+                            "endfield": {
+                                "baseline_seeded": True,
+                                "seeded_at": "2026-12-01T00:00:00+00:00",
+                                "last_probe_at": "2026-12-01T00:00:00+00:00",
+                                "entries": {},
+                            }
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            state_poisoned = PushStateStore(poisoned_path)
+            diff_heal = state_poisoned.diff_catalog("endfield", ef_empty.catalog, now=t0)
+            self.assertTrue(diff_heal.is_first_seed)
+            self.assertEqual(diff_heal.baseline_seeded_count, 2)
+            self.assertEqual(diff_heal.new_entries, [])
+
+            # 3. entry_id 漂移（pageid <-> prydwen:<slug> <-> 中文名）按归一化名平滑迁移，0 推送
+            diff_drift1 = state_poisoned.diff_catalog(
+                "endfield",
+                [
+                    CatalogEntry(entry_id="prydwen:perlica", name="佩丽卡", update_at="v1"),
+                    CatalogEntry(entry_id="陈千语", name="陈千语", update_at="v1"),
+                ],
+                now=t0 + timedelta(hours=2),
+            )
+            self.assertFalse(diff_drift1.is_first_seed)
+            self.assertEqual(diff_drift1.new_entries, [])
+            self.assertEqual(diff_drift1.watching_entries, [])
+            diff_drift2 = state_poisoned.diff_catalog(
+                "endfield",
+                [
+                    CatalogEntry(entry_id="201", name="佩丽卡", update_at="v1"),
+                    CatalogEntry(entry_id="202", name="陈千语", update_at="v1"),
+                ],
+                now=t0 + timedelta(hours=3),
+            )
+            self.assertEqual(diff_drift2.new_entries, [])
+            self.assertEqual(state_poisoned.get_game_summary("endfield")["counts"]["seeded"], 2)
+
+            # 4. 单轮突发 >5 名“新角色”触发熔断，静默合入 seeded，0 同步 0 推送
+            surge_catalog = list(ef_empty.catalog) + [
+                CatalogEntry(entry_id=f"30{i}", name=f"批量角色{i}", update_at="v1")
+                for i in range(6)
+            ]
+            synced_calls: list[list[str]] = []
+            ef_surge = _FakeAdapter("endfield", "明日方舟：终末地", catalog=surge_catalog)
+            sched_surge = UpdateScheduler(
+                runtime_paths=paths,
+                push_state=state_poisoned,
+                adapters=[ef_surge],
+                sync_executor=lambda _a, names, **_kw: synced_calls.append(list(names)) or {"updated": len(names)},
+            )
+            rep_surge = sched_surge.run_cycle(now=t0 + timedelta(hours=4))
+            self.assertEqual(synced_calls, [])
+            self.assertEqual(rep_surge.ready_items, [])
+            self.assertEqual(rep_surge.game_reports[0].anomaly_reseeded_count, 6)
+            self.assertEqual(state_poisoned.get_game_summary("endfield")["counts"]["seeded"], 8)
+
+    def test_polluted_ready_and_partial_cohort_backlog_self_heals(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = RuntimePaths.from_data_dir(tmp)
+            paths.ensure_dirs()
+            gp_ef = paths.for_game("endfield")
+            gp_ef.ensure_dirs()
+            t0 = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
+
+            # 构造两组被污染状态：
+            # A) >5 名直接处于 ready 的残留
+            # B) 同批次(>5)中有 4 名已被推送(pushed)、仅剩 2 名 ready + 1 名 watching，且含同名重复记录
+            cohort_ts = "2026-12-02T01:00:00+00:00"
+            names_a = [f"残余A{i}" for i in range(6)]
+            names_b = [f"同批B{i}" for i in range(7)]
+            for cname in ["佩丽卡", *names_a, *names_b]:
+                sname = safe_filename(cname)
+                (gp_ef.chars_dir / f"{sname}.json").write_text(
+                    json.dumps({"character": {"name": cname, "rarity": 6}}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                (gp_ef.cards_dir / f"{sname}.png").write_bytes(b"PNG-DATA")
+
+            # 先测试场景 A：直接 >5 个 ready
+            path_a = Path(tmp) / "state_a.json"
+            entries_a = {
+                "1": {"entry_id": "1", "name": "佩丽卡", "status": "seeded", "first_seen_at": "2026-12-01T00:00:00+00:00"},
+            }
+            for idx, nm in enumerate(names_a):
+                entries_a[f"a{idx}"] = {
+                    "entry_id": f"a{idx}",
+                    "name": nm,
+                    "status": "ready",
+                    "first_seen_at": cohort_ts,
+                }
+            path_a.write_text(
+                json.dumps({"version": 1, "games": {"endfield": {"baseline_seeded": True, "entries": entries_a}}}),
+                encoding="utf-8",
+            )
+            state_a = PushStateStore(path_a)
+            catalog_a = [CatalogEntry(entry_id="1", name="佩丽卡")] + [
+                CatalogEntry(entry_id=f"a{idx}", name=nm) for idx, nm in enumerate(names_a)
+            ]
+            sched_a = UpdateScheduler(
+                runtime_paths=paths,
+                push_state=state_a,
+                adapters=[_FakeAdapter("endfield", "明日方舟：终末地", catalog=catalog_a)],
+                sync_executor=lambda *a, **kw: {"updated": 0},
+            )
+            rep_a = sched_a.run_cycle(now=t0)
+            self.assertEqual(rep_a.ready_items, [])
+            self.assertEqual(rep_a.game_reports[0].anomaly_reseeded_count, 6)
+            self.assertEqual(state_a.get_game_summary("endfield")["counts"]["ready"], 0)
+
+            # 再测试场景 B：部分已推 + 剩余 <=5 个 ready/watching + 同名 seeded/ready 重复键
+            path_b = Path(tmp) / "state_b.json"
+            entries_b: dict[str, Any] = {
+                "1": {"entry_id": "1", "name": "佩丽卡", "status": "seeded", "first_seen_at": "2026-12-01T00:00:00+00:00"},
+                "prydwen:perlica": {
+                    "entry_id": "prydwen:perlica",
+                    "name": "佩丽卡",
+                    "status": "ready",
+                    "first_seen_at": "2026-12-02T02:00:00+00:00",
+                },
+            }
+            for idx, nm in enumerate(names_b):
+                st = "pushed" if idx < 4 else ("ready" if idx < 6 else "watching")
+                entries_b[f"b{idx}"] = {
+                    "entry_id": f"b{idx}",
+                    "name": nm,
+                    "status": st,
+                    "first_seen_at": cohort_ts,
+                }
+            path_b.write_text(
+                json.dumps({"version": 1, "games": {"endfield": {"baseline_seeded": True, "entries": entries_b}}}),
+                encoding="utf-8",
+            )
+            state_b = PushStateStore(path_b)
+            catalog_b = [CatalogEntry(entry_id="1", name="佩丽卡")] + [
+                CatalogEntry(entry_id=f"b{idx}", name=nm) for idx, nm in enumerate(names_b)
+            ]
+            sched_b = UpdateScheduler(
+                runtime_paths=paths,
+                push_state=state_b,
+                adapters=[_FakeAdapter("endfield", "明日方舟：终末地", catalog=catalog_b)],
+                sync_executor=lambda *a, **kw: {"updated": 0},
+            )
+            rep_b = sched_b.run_cycle(now=t0)
+            self.assertEqual(rep_b.ready_items, [])
+            self.assertGreaterEqual(rep_b.game_reports[0].anomaly_reseeded_count, 3)
+            summary_b = state_b.get_game_summary("endfield")["counts"]
+            self.assertEqual(summary_b["ready"], 0)
+            self.assertEqual(summary_b["watching"], 0)
+            self.assertEqual(summary_b["pushed"], 4)
+            self.assertEqual(summary_b["seeded"], 4)
+
 
 if __name__ == "__main__":
     unittest.main()

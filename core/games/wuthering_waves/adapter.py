@@ -138,6 +138,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 break
             page_num += 1
 
+        if not entries:
+            raise RuntimeError("库街区鸣潮角色目录返回为空，中止本轮探测")
         return entries
 
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:

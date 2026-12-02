@@ -18,6 +18,8 @@ from .paths import get_runtime_paths
 _ALL_TOKENS = frozenset({"all", "全部", "所有", "全选", "*"})
 _ADMIN_ROLES = frozenset({"admin", "owner", "administrator", "creator", "群主", "管理员"})
 _SUB_STATUSES = frozenset({"seeded", "watching", "ready", "pushed", "expired"})
+DEFAULT_MAX_NEW_PER_CYCLE = 5
+_STATUS_PRIORITY = {"pushed": 5, "seeded": 4, "expired": 3, "ready": 2, "watching": 1}
 
 
 def _now_iso(now: datetime | None = None) -> str:
@@ -303,10 +305,41 @@ class CatalogDiff:
     watching_entries: list[CatalogEntry] = field(default_factory=list)
     updated_entries: list[CatalogEntry] = field(default_factory=list)
     expired_ids: list[str] = field(default_factory=list)
+    anomaly_reseeded_count: int = 0
 
     @property
     def has_sync_targets(self) -> bool:
         return bool(self.new_entries or self.watching_entries or self.updated_entries)
+
+
+def _deduplicate_entries_by_name(entry_map: dict[str, Any]) -> bool:
+    """按归一化角色名去重，保留状态优先级最高且优先非 prydwen 键的记录。"""
+    grouped: dict[str, list[tuple[int, str, dict[str, Any]]]] = {}
+    for idx, (eid, rec) in enumerate(list(entry_map.items())):
+        if not isinstance(rec, dict):
+            continue
+        norm_name = normalize_key(str(rec.get("name") or ""))
+        if not norm_name:
+            continue
+        grouped.setdefault(norm_name, []).append((idx, str(eid), rec))
+
+    mutated = False
+    for items in grouped.values():
+        if len(items) <= 1:
+            continue
+        winner_idx, winner_eid, _ = max(
+            items,
+            key=lambda item: (
+                _STATUS_PRIORITY.get(str(item[2].get("status") or "seeded"), 0),
+                0 if item[1].startswith("prydwen:") else 1,
+                -item[0],
+            ),
+        )
+        for idx, eid, _ in items:
+            if eid != winner_eid or idx != winner_idx:
+                entry_map.pop(eid, None)
+                mutated = True
+    return mutated
 
 
 class PushStateStore:
@@ -362,13 +395,18 @@ class PushStateStore:
         now: datetime | None = None,
     ) -> int:
         """首次初始化游戏基线：全部既有角色静默标为 seeded，绝不向群聊补推老角色。"""
+        valid_entries: list[tuple[str, CatalogEntry]] = []
+        for entry in entries:
+            eid = str(entry.entry_id or entry.name).strip()
+            if eid:
+                valid_entries.append((eid, entry))
+        if not valid_entries:
+            return 0
+
         ts = _now_iso(now)
         node = self._game_node(game_id)
         entry_map = node["entries"]
-        for entry in entries:
-            eid = str(entry.entry_id or entry.name).strip()
-            if not eid:
-                continue
+        for eid, entry in valid_entries:
             entry_map[eid] = {
                 "entry_id": eid,
                 "name": entry.name,
@@ -385,6 +423,87 @@ class PushStateStore:
         self.save()
         return len(entry_map)
 
+    def _sanitize_flood_backlog(
+        self,
+        game_id: str,
+        *,
+        max_allowed: int = DEFAULT_MAX_NEW_PER_CYCLE,
+        include_watching: bool = True,
+        now: datetime | None = None,
+    ) -> int:
+        """去重并折叠异常批量残留的 ready/watching 记录，防止重启后继续刷屏。"""
+        ts = _now_iso(now)
+        node = self._game_node(game_id)
+        entry_map = node["entries"]
+        mutated = _deduplicate_entries_by_name(entry_map)
+        suppressed = 0
+
+        if max_allowed > 0:
+            cohort_counts: dict[str, int] = {}
+            for rec in entry_map.values():
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("status") not in ("watching", "ready", "pushed", "expired"):
+                    continue
+                fsa = str(rec.get("first_seen_at") or "").strip()
+                if fsa:
+                    cohort_counts[fsa] = cohort_counts.get(fsa, 0) + 1
+
+            target_statuses = ("ready", "watching") if include_watching else ("ready",)
+            for rec in entry_map.values():
+                if not isinstance(rec, dict) or rec.get("status") not in target_statuses:
+                    continue
+                fsa = str(rec.get("first_seen_at") or "").strip()
+                if fsa and cohort_counts.get(fsa, 0) > max_allowed:
+                    rec["status"] = "seeded"
+                    rec["last_checked_at"] = ts
+                    suppressed += 1
+                    mutated = True
+
+            ready_recs = [
+                rec
+                for rec in entry_map.values()
+                if isinstance(rec, dict) and rec.get("status") == "ready"
+            ]
+            if len(ready_recs) > max_allowed:
+                for rec in ready_recs:
+                    rec["status"] = "seeded"
+                    rec["last_checked_at"] = ts
+                suppressed += len(ready_recs)
+                mutated = True
+
+            if include_watching:
+                watching_recs = [
+                    rec
+                    for rec in entry_map.values()
+                    if isinstance(rec, dict) and rec.get("status") == "watching"
+                ]
+                if len(watching_recs) > max_allowed:
+                    for rec in watching_recs:
+                        rec["status"] = "seeded"
+                        rec["last_checked_at"] = ts
+                    suppressed += len(watching_recs)
+                    mutated = True
+
+        if mutated:
+            self.save()
+        return suppressed
+
+    def sanitize_ready_backlog(
+        self,
+        game_id: str,
+        *,
+        max_ready: int = DEFAULT_MAX_NEW_PER_CYCLE,
+        now: datetime | None = None,
+    ) -> int:
+        """清理异常积压的待推送 ready 记录。"""
+        return self._sanitize_flood_backlog(
+            game_id,
+            max_allowed=max_ready,
+            include_watching=False,
+            now=now,
+        )
+
     def diff_catalog(
         self,
         game_id: str,
@@ -392,45 +511,76 @@ class PushStateStore:
         *,
         now: datetime | None = None,
         watch_ttl_days: int = 14,
+        max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
     ) -> CatalogDiff:
         """比对阶段一探测目录与持久化状态，产出待同步/复检/更新条目列表。"""
         dt_now = now or datetime.now(timezone.utc).astimezone()
         ts = _now_iso(dt_now)
         node = self._game_node(game_id)
 
-        if not node.get("baseline_seeded"):
-            seeded_count = self.seed_baseline(game_id, entries, now=dt_now)
+        valid_entries: list[tuple[str, CatalogEntry]] = []
+        for entry in entries:
+            eid = str(entry.entry_id or entry.name).strip()
+            if eid:
+                valid_entries.append((eid, entry))
+
+        if not valid_entries:
+            return CatalogDiff(
+                game_id=game_id,
+                is_first_seed=not bool(node.get("baseline_seeded")),
+            )
+
+        if not node.get("baseline_seeded") or not node.get("entries"):
+            seeded_count = self.seed_baseline(
+                game_id,
+                [entry for _, entry in valid_entries],
+                now=dt_now,
+            )
             return CatalogDiff(
                 game_id=game_id,
                 is_first_seed=True,
                 baseline_seeded_count=seeded_count,
             )
 
+        anomaly_reseeded = self._sanitize_flood_backlog(
+            game_id,
+            max_allowed=max_new_per_cycle,
+            include_watching=True,
+            now=dt_now,
+        )
+
         entry_map = node["entries"]
+        by_norm_name: dict[str, str] = {}
+        for rec_eid, rec in entry_map.items():
+            if not isinstance(rec, dict):
+                continue
+            norm_name = normalize_key(str(rec.get("name") or ""))
+            if norm_name and norm_name not in by_norm_name:
+                by_norm_name[norm_name] = str(rec_eid)
+
         new_entries: list[CatalogEntry] = []
         watching_entries: list[CatalogEntry] = []
         updated_entries: list[CatalogEntry] = []
         expired_ids: list[str] = []
+        candidate_new: list[tuple[str, CatalogEntry]] = []
 
         ttl = timedelta(days=max(1, int(watch_ttl_days)))
 
-        for entry in entries:
-            eid = str(entry.entry_id or entry.name).strip()
-            if not eid:
-                continue
+        for eid, entry in valid_entries:
             existing = entry_map.get(eid)
             if not isinstance(existing, dict):
-                entry_map[eid] = {
-                    "entry_id": eid,
-                    "name": entry.name,
-                    "status": "watching",
-                    "update_at": str(entry.update_at or ""),
-                    "first_seen_at": ts,
-                    "last_checked_at": ts,
-                    "pushed_at": "",
-                    "missing_fields": [],
-                }
-                new_entries.append(entry)
+                norm_name = normalize_key(entry.name)
+                old_eid = by_norm_name.get(norm_name) if norm_name else None
+                if old_eid and old_eid != eid and isinstance(entry_map.get(old_eid), dict):
+                    rec = entry_map.pop(old_eid)
+                    rec["entry_id"] = eid
+                    rec["name"] = entry.name or rec.get("name", "")
+                    entry_map[eid] = rec
+                    by_norm_name[norm_name] = eid
+                    existing = rec
+
+            if not isinstance(existing, dict):
+                candidate_new.append((eid, entry))
                 continue
 
             status = str(existing.get("status") or "seeded")
@@ -454,6 +604,43 @@ class PushStateStore:
                     existing["name"] = entry.name or existing.get("name", "")
                     updated_entries.append(entry)
 
+        if max_new_per_cycle > 0 and len(candidate_new) > max_new_per_cycle:
+            for eid, entry in candidate_new:
+                entry_map[eid] = {
+                    "entry_id": eid,
+                    "name": entry.name,
+                    "status": "seeded",
+                    "update_at": str(entry.update_at or ""),
+                    "first_seen_at": ts,
+                    "last_checked_at": ts,
+                    "pushed_at": "",
+                    "missing_fields": [],
+                }
+            anomaly_reseeded += len(candidate_new)
+        else:
+            for eid, entry in candidate_new:
+                entry_map[eid] = {
+                    "entry_id": eid,
+                    "name": entry.name,
+                    "status": "watching",
+                    "update_at": str(entry.update_at or ""),
+                    "first_seen_at": ts,
+                    "last_checked_at": ts,
+                    "pushed_at": "",
+                    "missing_fields": [],
+                }
+                new_entries.append(entry)
+
+        if max_new_per_cycle > 0 and len(watching_entries) > max_new_per_cycle:
+            for entry in watching_entries:
+                weid = str(entry.entry_id or entry.name).strip()
+                wrec = entry_map.get(weid)
+                if isinstance(wrec, dict):
+                    wrec["status"] = "seeded"
+                    wrec["last_checked_at"] = ts
+                    anomaly_reseeded += 1
+            watching_entries.clear()
+
         node["last_probe_at"] = ts
         self.save()
         return CatalogDiff(
@@ -463,6 +650,7 @@ class PushStateStore:
             watching_entries=watching_entries,
             updated_entries=updated_entries,
             expired_ids=expired_ids,
+            anomaly_reseeded_count=anomaly_reseeded,
         )
 
     def record_sync_outcome(

@@ -621,6 +621,14 @@ class GameCardPlugin(Star):
                 proxy=self.http_proxy or None,
                 push_readiness_required=self.push_readiness_required,
             )
+            for rep in report.game_reports:
+                if getattr(rep, "anomaly_reseeded_count", 0) > 0:
+                    logger.warning(
+                        f"[game_card] 触发防刷屏熔断({rep.game_id}): "
+                        f"{rep.anomaly_reseeded_count} 名异常增量/积压角色已静默合入基线，跳过推送"
+                    )
+                if getattr(rep, "error", ""):
+                    logger.warning(f"[game_card] 自动巡检 {rep.game_id} 异常跳过: {rep.error}")
             self._load_aliases()
             pushed = 0
             if report.ready_items:

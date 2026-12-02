@@ -85,6 +85,8 @@ class EndfieldAdapter(BaseGameAdapter):
     ) -> list[CatalogEntry]:
         """阶段一：纯 HTTP 探测 BWIKI + Prydwen 终末地干员目录与修订指纹（零 Playwright）。"""
         ops = fetch_bwiki_catalog(proxy=proxy, timeout=timeout)
+        if not ops:
+            raise RuntimeError("BWIKI 终末地干员目录返回为空，中止本轮探测以防基线漂移")
         try:
             prydwen_slugs = fetch_prydwen_endfield_slugs(proxy=proxy, timeout=timeout)
             ops = merge_prydwen_catalog_entries(ops, prydwen_slugs, load_i18n_terms())

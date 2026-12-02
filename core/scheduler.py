@@ -15,7 +15,7 @@ from .games.base import BaseGameAdapter
 from .models import CatalogEntry
 from .paths import RuntimePaths, get_runtime_paths
 from .registry import discover_adapters
-from .subscriptions import PushStateStore
+from .subscriptions import DEFAULT_MAX_NEW_PER_CYCLE, PushStateStore
 
 
 def _now_iso(now: datetime | None = None) -> str:
@@ -53,6 +53,7 @@ class GameCheckReport:
     ready_items: list[ReadyPushItem] = field(default_factory=list)
     still_watching: list[str] = field(default_factory=list)
     failed_names: list[str] = field(default_factory=list)
+    anomaly_reseeded_count: int = 0
     error: str = ""
 
 
@@ -211,6 +212,7 @@ class UpdateScheduler:
         push_readiness_required: bool = True,
         watch_ttl_days: int = 14,
         sync_existing_updates: bool = True,
+        max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
         now: datetime | None = None,
     ) -> GameCheckReport:
         """执行单款游戏的阶段一探测与按需阶段二同步。"""
@@ -219,12 +221,20 @@ class UpdateScheduler:
 
         # 阶段一：纯 HTTP 轻量探测
         entries = adapter.probe_catalog(proxy=proxy)
+        if not entries:
+            return GameCheckReport(
+                game_id=adapter.game_id,
+                display_name=adapter.display_name,
+                catalog_count=0,
+                error="目录探测返回空列表，已跳过本轮基线比对",
+            )
         _update_catalog_cache(self.paths.catalog_cache_path, adapter.game_id, entries, ts=ts)
         diff = self.push_state.diff_catalog(
             adapter.game_id,
             entries,
             now=dt_now,
             watch_ttl_days=watch_ttl_days,
+            max_new_per_cycle=max_new_per_cycle,
         )
 
         # 首次初始化：基线静默完成，绝不启动阶段二或推送老角色
@@ -252,11 +262,17 @@ class UpdateScheduler:
 
         # 无增量与观察对象时零 Playwright 退出（同时补捞重启残留的 ready 项）
         if not target_entries:
+            extra_suppressed = self.push_state.sanitize_ready_backlog(
+                adapter.game_id,
+                max_ready=max_new_per_cycle,
+                now=dt_now,
+            )
             return GameCheckReport(
                 game_id=adapter.game_id,
                 display_name=adapter.display_name,
                 catalog_count=len(entries),
                 ready_items=self._collect_pending_ready(adapter),
+                anomaly_reseeded_count=diff.anomaly_reseeded_count + extra_suppressed,
             )
 
         # 阶段二：仅针对增量角色按需执行同步与渲染
@@ -307,6 +323,11 @@ class UpdateScheduler:
             if is_push_candidate and new_status == "watching":
                 still_watching.append(entry.name)
 
+        extra_suppressed = self.push_state.sanitize_ready_backlog(
+            adapter.game_id,
+            max_ready=max_new_per_cycle,
+            now=dt_now,
+        )
         ready_items = self._collect_pending_ready(adapter)
         return GameCheckReport(
             game_id=adapter.game_id,
@@ -319,6 +340,7 @@ class UpdateScheduler:
             ready_items=ready_items,
             still_watching=still_watching,
             failed_names=failed_names,
+            anomaly_reseeded_count=diff.anomaly_reseeded_count + extra_suppressed,
         )
 
     def run_cycle(
@@ -329,6 +351,7 @@ class UpdateScheduler:
         push_readiness_required: bool = True,
         watch_ttl_days: int = 14,
         sync_existing_updates: bool = True,
+        max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
         now: datetime | None = None,
     ) -> CycleReport:
         """依次巡检所有已启用游戏；单款游戏失败自动隔离，不阻断后续游戏。"""
@@ -349,6 +372,7 @@ class UpdateScheduler:
                     push_readiness_required=push_readiness_required,
                     watch_ttl_days=watch_ttl_days,
                     sync_existing_updates=sync_existing_updates,
+                    max_new_per_cycle=max_new_per_cycle,
                     now=now,
                 )
             except Exception as exc:
