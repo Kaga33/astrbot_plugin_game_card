@@ -4,7 +4,7 @@
 
 ## 1. 核心约束
 
-1. **核心层严格解耦与分游戏持久化**：`core/`、`cli.py`、`api_server.py` 与 `sync_wiki.py` **严禁导入 `astrbot`**；全库严禁导入 Python 内置 `logging` 模块（AstrBot 插件市场上架规范），仅允许在 `main.py` 从 `astrbot.api` 导入 `logger`，`core/` 如需输出日志须由入口层注入；全部路径经 `core.paths` 动态解析，严禁写死本机绝对路径。新增游戏须置于 `core/games/<game_id>/` 并继承 `BaseGameAdapter`。运行时数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存于 `data/plugin_data/astrbot_plugin_game_card`（启动时自动兼容无损迁移旧目录 `astrbot_plugin_ww_card`），不得写入源码目录；`overrides/` 优先级最高且不被爬虫覆盖。
+1. **核心层严格解耦与分游戏持久化**：`core/`、`cli.py`、`api_server.py` 与 `sync_wiki.py` **严禁导入 `astrbot`**；全库严禁导入 Python 内置 `logging` 模块（AstrBot 插件市场上架规范），仅允许在 `main.py` 从 `astrbot.api` 导入 `logger`，`core/` 如需输出日志须由入口层注入；`core/` 内部模块互相导入（含动态 `pkgutil`/`importlib` 扫描）**严禁使用 `import core...` / `from core...` 绝对导入，必须统一使用相对导入**（AstrBot 以 `data.plugins.<plugin>.main` 包方式加载时插件目录不在 `sys.path` 上，绝对导入 `core` 会导致 `No module named 'core'` 加载失败，且双命名空间会破坏 `issubclass` 判定）；全部路径经 `core.paths` 动态解析，严禁写死本机绝对路径。新增游戏须置于 `core/games/<game_id>/` 并继承 `BaseGameAdapter`。运行时数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存于 `data/plugin_data/astrbot_plugin_game_card`（启动时自动兼容无损迁移旧目录 `astrbot_plugin_ww_card`），不得写入源码目录；`overrides/` 优先级最高且不被爬虫覆盖。
 2. **鸣潮卡片视觉原则**（具体色值与尺寸以 `templates/card_ww.html` 为准）：
    - 顶部徽章区仅保留 **星级 + 属性 + 武器类型** 三项，不添加 `damage_type` 标签。
    - **属性标签**沿用属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格。

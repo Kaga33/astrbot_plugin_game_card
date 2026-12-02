@@ -53,7 +53,7 @@ _FALLBACK_LOGO_SVG = (
 
 
 def get_project_version(metadata_path: Path = ROOT_DIR / "metadata.yaml") -> str:
-    """读取 metadata.yaml 中的版本号，缺失时安全回退 v2.1.1。"""
+    """读取 metadata.yaml 中的版本号，缺失时安全回退 v2.1.2。"""
     if metadata_path.is_file():
         try:
             text = metadata_path.read_text(encoding="utf-8")
@@ -62,7 +62,7 @@ def get_project_version(metadata_path: Path = ROOT_DIR / "metadata.yaml") -> str
                 return m.group(1).strip()
         except OSError:
             pass
-    return "v2.1.1"
+    return "v2.1.2"
 
 
 def _encode_data_uri(raw: bytes, mime: str) -> str:

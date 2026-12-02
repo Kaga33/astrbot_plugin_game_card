@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import ast
 import re
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 
@@ -18,8 +20,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         meta_text = meta_path.read_text(encoding="utf-8")
         self.assertIn("name: astrbot_plugin_game_card", meta_text)
         self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", meta_text)
-        self.assertIn("version: v2.1.1", meta_text)
-        self.assertEqual(get_project_version(), "v2.1.1")
+        self.assertIn("version: v2.1.2", meta_text)
+        self.assertEqual(get_project_version(), "v2.1.2")
 
         req_path = ROOT_DIR / "requirements.txt"
         req_text = req_path.read_text(encoding="utf-8").lower()
@@ -83,6 +85,77 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
                         mod == "logging" or mod.startswith("logging."),
                         f"{py_file} 不应从内置 logging 导入: {mod}",
                     )
+
+    def test_no_absolute_core_imports_inside_core(self) -> None:
+        core_dir = ROOT_DIR / "core"
+        for py_file in core_dir.rglob("*.py"):
+            if "__pycache__" in py_file.parts:
+                continue
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertFalse(
+                            alias.name == "core" or alias.name.startswith("core."),
+                            f"{py_file} 不应绝对导入 core: {alias.name}",
+                        )
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    mod = node.module or ""
+                    self.assertFalse(
+                        mod == "core" or mod.startswith("core."),
+                        f"{py_file} 不应从绝对路径 core 导入: {mod}",
+                    )
+
+    def test_package_loaded_discover_adapters_without_top_level_core(self) -> None:
+        script = """
+import importlib
+import os
+import sys
+import types
+from pathlib import Path
+
+root_dir = Path(sys.argv[1]).resolve()
+cwd_dir = Path.cwd().resolve()
+blocked = {
+    os.path.normcase(str(root_dir)),
+    os.path.normcase(str(cwd_dir)),
+}
+sys.path = [
+    p for p in sys.path
+    if p != "" and os.path.normcase(str(Path(p).resolve())) not in blocked
+]
+
+try:
+    importlib.import_module("core")
+except ModuleNotFoundError:
+    pass
+else:
+    raise AssertionError("top-level core should not be importable")
+
+for pkg_name, pkg_path in (
+    ("fake_data", []),
+    ("fake_data.plugins", []),
+    ("fake_data.plugins.astrbot_plugin_game_card", [str(root_dir)]),
+):
+    pkg = types.ModuleType(pkg_name)
+    pkg.__path__ = pkg_path
+    sys.modules[pkg_name] = pkg
+
+mod = importlib.import_module("fake_data.plugins.astrbot_plugin_game_card.core.registry")
+adapters = mod.discover_adapters(refresh=True)
+assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield"], adapters
+for adapter in adapters:
+    assert adapter.__class__.__module__.startswith(
+        "fake_data.plugins.astrbot_plugin_game_card.core.games."
+    ), adapter.__class__.__module__
+"""
+        res = subprocess.run(
+            [sys.executable, "-c", script, str(ROOT_DIR)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(res.returncode, 0, f"子进程失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ def _sort_key(adapter: BaseGameAdapter) -> tuple[int, str]:
 
 
 def _iter_adapter_classes() -> list[type[BaseGameAdapter]]:
-    import core.games as games_pkg
+    from . import games as games_pkg
 
     found: list[type[BaseGameAdapter]] = []
     seen_cls: set[type[BaseGameAdapter]] = set()
