@@ -72,13 +72,18 @@ except ImportError:
         resolve_game_id,
     )
 
+_LEADING_TAG_PREFIX_PATTERN = r"(?:\s*[\[【][^\]】]{1,64}[\]】])*"
+_LEADING_TAG_PREFIX_RE = re.compile(rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*")
+_CMD_BOUNDARY = r"(?:^|(?<=[\s\]】)）>:：/!！.]))(?:[/!！.]?\s*)?"
+_YITULIU_CMD_PATTERN = re.compile(rf"{_CMD_BOUNDARY}一图流(?:\s+|$)")
+
 MULTI_QUERY_PATTERN = re.compile(
     r"(鸣潮|mc|ww|绝区零|zzz|终末地|zmd|endfield)\s*的?\s*([^，。！？,!?\n]{1,18}?)\s*的?\s*一图流",
     re.IGNORECASE,
 )
 QUERY_PATTERN = MULTI_QUERY_PATTERN
 CARD_DIRECT_QUERY_PATTERN = re.compile(
-    r"^[/!！.]?(?:card)\s+(?!(?:help|games|subs|sub|unsub|sync)\b)(.+)$",
+    rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*[/!！.]?(?:card)\s+(?!(?:help|games|subs|sub|unsub|sync)\b)(.+)$",
     re.IGNORECASE,
 )
 CHAT_NOISE_WORDS = ("有没有", "怎么", "为什么", "什么", "哪里", "吗", "呢")
@@ -96,11 +101,24 @@ _HELP_RENDER_COMPAT_OPTIONS: dict[str, Any] = {
 }
 
 
+def _strip_leading_identity_tags(text: str) -> str:
+    """剥离消息开头的插件身份前缀（如 [主人(123456)] ）。"""
+    return _LEADING_TAG_PREFIX_RE.sub("", text, count=1).strip()
+
+
+def _get_event_message_text(event: AstrMessageEvent) -> str:
+    """统一读取事件文本，优先调用 get_message_str() 并回退 message_str。"""
+    if hasattr(event, "get_message_str"):
+        raw = str(event.get_message_str() or "").strip()
+        if raw:
+            return raw
+    return str(getattr(event, "message_str", "") or "").strip()
+
+
 def _build_subcmd_patterns(subcommand: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
     escaped = re.escape(subcommand)
-    boundary = r"(?:^|(?<=[\s\]】)）>:：/!！.]))(?:[/!！.]?\s*)?"
-    primary = re.compile(rf"{boundary}(?:card|一图流)\s+{escaped}\b\s*", re.IGNORECASE)
-    fallback = re.compile(rf"{boundary}{escaped}\b\s*", re.IGNORECASE)
+    primary = re.compile(rf"{_CMD_BOUNDARY}(?:card|一图流)\s+{escaped}\b\s*", re.IGNORECASE)
+    fallback = re.compile(rf"{_CMD_BOUNDARY}{escaped}\b\s*", re.IGNORECASE)
     return primary, fallback
 
 
@@ -112,11 +130,9 @@ _HELP_PATTERNS = _build_subcmd_patterns("help")
 
 def _extract_command_tail(
     event: AstrMessageEvent,
-    patterns: tuple[re.Pattern[str], re.Pattern[str]],
+    patterns: Sequence[re.Pattern[str]],
 ) -> str:
-    raw = str(getattr(event, "message_str", "") or "").strip()
-    if not raw and hasattr(event, "get_message_str"):
-        raw = str(event.get_message_str() or "").strip()
+    raw = _strip_leading_identity_tags(_get_event_message_text(event))
     if not raw:
         return ""
     for pattern in patterns:
@@ -124,6 +140,17 @@ def _extract_command_tail(
         if match is not None:
             return raw[match.end() :].strip()
     return ""
+
+
+def _extract_yituliu_tail(event: AstrMessageEvent) -> str:
+    """提取 /一图流 指令后的参数，兼容前置插件注入的身份标签。"""
+    raw = _strip_leading_identity_tags(_get_event_message_text(event))
+    if not raw:
+        return ""
+    match = _YITULIU_CMD_PATTERN.search(raw)
+    if match is not None:
+        return raw[match.end() :].strip()
+    return re.sub(r"^[/!！.]?一图流\s*", "", raw, count=1).strip()
 
 
 def _parse_int_config(raw: Any, default: int, *, min_value: int = 0) -> int:
@@ -446,7 +473,7 @@ class GameCardPlugin(Star):
     @filter.regex(MULTI_QUERY_PATTERN)
     async def on_game_card_query(self, event: AstrMessageEvent):
         """监听「<游戏> xx 一图流」自然语言消息并回复本地高清一图流图片。"""
-        msg = event.get_message_str().strip()
+        msg = _strip_leading_identity_tags(_get_event_message_text(event))
         match = MULTI_QUERY_PATTERN.search(msg)
         if not match:
             return
@@ -567,7 +594,7 @@ class GameCardPlugin(Star):
     @filter.regex(CARD_DIRECT_QUERY_PATTERN)
     async def on_card_direct_query(self, event: AstrMessageEvent) -> Any:
         """支持 /card <游戏> <角色> 与 /card <角色> 快捷查图。"""
-        msg = (event.get_message_str() if hasattr(event, "get_message_str") else getattr(event, "message_str", "")).strip()
+        msg = _get_event_message_text(event)
         m = CARD_DIRECT_QUERY_PATTERN.match(msg)
         if not m:
             return
@@ -588,8 +615,7 @@ class GameCardPlugin(Star):
     @filter.command("一图流")
     async def cmd_yituliu_alias(self, event: AstrMessageEvent) -> Any:
         """/card 指令组的中文别名入口（支持 /一图流 help/games/subs/sub/unsub/sync/<游戏> <角色>）。"""
-        raw = (event.get_message_str() if hasattr(event, "get_message_str") else getattr(event, "message_str", "")).strip()
-        tail = re.sub(r"^[/!！.]?一图流\s*", "", raw, count=1).strip()
+        tail = _extract_yituliu_tail(event)
         if not tail:
             async for res in self._reply_help(event, ""):
                 yield res

@@ -136,7 +136,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.1.2")
+            self.assertEqual(health["version"], "v2.1.3")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 
@@ -240,6 +240,61 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                 res_ytl_txt = _collect_async_gen(plugin.cmd_yituliu_alias(ev_ytl_txt))
                 self.assertEqual(res_ytl_txt[0][0], "plain")
                 self.assertIn("多游戏角色高清一图流", res_ytl_txt[0][1])
+
+                # 3.1 兼容前置插件注入身份标签前缀（如 astrbot_plugin_face_convert）
+                ev_prefixed_sub = _FakeEvent(
+                    umo="group:prefixed",
+                    message_str="[主人(1061779868)] 一图流 sub 鸣潮",
+                    sender_role="admin",
+                )
+                res_prefixed_sub = _collect_async_gen(plugin.cmd_yituliu_alias(ev_prefixed_sub))
+                self.assertIn("鸣潮", res_prefixed_sub[0][1])
+                self.assertNotIn("未找到角色", res_prefixed_sub[0][1])
+                self.assertEqual(plugin.sub_store.get_session_games("group:prefixed"), ["wuthering_waves"])
+
+                ev_prefixed_unsub = _FakeEvent(
+                    umo="group:prefixed",
+                    message_str="[主人(1061779868)] /一图流 unsub 鸣潮",
+                    sender_role="admin",
+                )
+                res_prefixed_unsub = _collect_async_gen(plugin.cmd_yituliu_alias(ev_prefixed_unsub))
+                self.assertIn("已退订", res_prefixed_unsub[0][1])
+                self.assertEqual(plugin.sub_store.get_session_games("group:prefixed"), [])
+
+                ev_prefixed_query = _FakeEvent(
+                    umo="group:prefixed",
+                    message_str="[主人(1061779868)] 一图流 终末地 42姐",
+                )
+                res_prefixed_query = _collect_async_gen(plugin.cmd_yituliu_alias(ev_prefixed_query))
+                self.assertEqual(res_prefixed_query[0][0], "image")
+                self.assertTrue(res_prefixed_query[0][1].endswith("莱万汀.png"))
+
+                ev_prefixed_help = _FakeEvent(
+                    umo="group:prefixed",
+                    message_str="[主人(1061779868)] 一图流 help text",
+                )
+                res_prefixed_help = _collect_async_gen(plugin.cmd_yituliu_alias(ev_prefixed_help))
+                self.assertEqual(res_prefixed_help[0][0], "plain")
+                self.assertIn("多游戏角色高清一图流", res_prefixed_help[0][1])
+
+                for direct_msg in (
+                    "[主人(1061779868)] card zzz 雅",
+                    "[主人(1061779868)] /card zzz 雅",
+                ):
+                    ev_prefixed_direct = _FakeEvent(umo="group:prefixed", message_str=direct_msg)
+                    res_prefixed_direct = _collect_async_gen(plugin.on_card_direct_query(ev_prefixed_direct))
+                    self.assertEqual(res_prefixed_direct[0][0], "image")
+                    self.assertTrue(res_prefixed_direct[0][1].endswith("星见雅.png"))
+
+                self.assertIsNone(main_mod.CARD_DIRECT_QUERY_PATTERN.match("[主人(1061779868)] /card sub 鸣潮"))
+
+                ev_prefixed_natural = _FakeEvent(
+                    umo="group:prefixed",
+                    message_str="[鸣潮玩家(1061779868)] 终末地 42姐 一图流",
+                )
+                res_prefixed_natural = _collect_async_gen(plugin.on_game_card_query(ev_prefixed_natural))
+                self.assertEqual(res_prefixed_natural[0][0], "image")
+                self.assertTrue(res_prefixed_natural[0][1].endswith("莱万汀.png"))
 
                 # 4. /card help 三层降级链：text -> cache/Playwright -> html_render -> plain text
                 ev_help_text = _FakeEvent(umo="group:1", message_str="/card help text")
