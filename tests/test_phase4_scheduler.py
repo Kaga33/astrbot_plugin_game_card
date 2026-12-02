@@ -473,7 +473,7 @@ class TestPhase4Scheduler(unittest.TestCase):
             saved_mods = _install_astrbot_stubs(data_dir)
             try:
                 spec = importlib.util.spec_from_file_location(
-                    "ww_card_main_test",
+                    "game_card_main_test",
                     ROOT_DIR / "main.py",
                 )
                 assert spec and spec.loader
@@ -481,7 +481,7 @@ class TestPhase4Scheduler(unittest.TestCase):
                 spec.loader.exec_module(main_mod)
 
                 ctx = _FakeContext(fail_umos={"group:broken"})
-                plugin = main_mod.WwCardPlugin(
+                plugin = main_mod.GameCardPlugin(
                     ctx,
                     config={
                         "enabled_games": ["wuthering_waves", "zzz", "endfield"],
@@ -584,7 +584,7 @@ class TestPhase4Scheduler(unittest.TestCase):
 
                     _step_coro(plugin.terminate())
             finally:
-                sys.modules.pop("ww_card_main_test", None)
+                sys.modules.pop("game_card_main_test", None)
                 _restore_modules(saved_mods)
 
 

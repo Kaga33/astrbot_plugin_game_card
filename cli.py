@@ -30,7 +30,7 @@ from core import (
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="多游戏角色一图流独立 CLI：单角色生成查图、目录探测与全量增量同步",
+        description="astrbot_plugin_game_card 多游戏角色一图流独立 CLI：单角色生成查图、目录探测与全量增量同步",
     )
     parser.add_argument(
         "name",
@@ -113,7 +113,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--data-dir",
         default=None,
-        help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_ww_card）",
+        help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_game_card，可通过 GAME_CARD_DATA_DIR 覆盖）",
     )
     parser.add_argument(
         "--export-help-html",

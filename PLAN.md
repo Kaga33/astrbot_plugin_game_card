@@ -20,7 +20,7 @@
 
 | 决策项 | 已确认方案 | 落地约束 |
 | :--- | :--- | :--- |
-| **A1. 插件包名与兼容** | 先在当前仓库 (`astrbot_plugin_ww_card`) 完成重构与多游戏落地，后续再决定是否改名迁移 | 保留 `astrbot_plugin_ww_card` 包名与数据目录；旧版 `鸣潮 xx 一图流`、`/更新鸣潮一图流` 与旧 `chars/`/`cards/` 数据无损兼容自动迁移 |
+| **A1. 插件包名与兼容** | 已于多游戏落地后平滑更名为 `astrbot_plugin_game_card` | 升级新包名 `astrbot_plugin_game_card` 与新数据目录；自动从旧目录 `astrbot_plugin_ww_card` 及旧 `chars/`/`cards/` 无损迁移，并保留 `鸣潮 xx 一图流` 与 `/更新鸣潮一图流` 兼容 |
 | **A2. 攻略数据策略** | **零 Token 混合管线**：国内官方/社区图鉴（中文基础数据+立绘） + Prydwen/GameKee 结构化攻略（中英词典映射） + 本地 `overrides/` 手动精校 | 不强制依赖任何付费 LLM API；图鉴层自动生成中英映射词典；手工 `overrides` 优先级最高且不被爬虫覆盖 |
 | **A3. 巡检与推送时机** | **攻略就绪后推送**：巡检到新角色先静默入库（`watching`），等武器/套装/配队核心字段齐全（`ready`）后再自动推送完整一图流 | 首次初始化某游戏时执行 **基线静默（Baseline Seed）**，绝不向群聊补推历史老角色 |
 | **A4. 订阅指令权限** | 仅管理员（Bot 管理员 / 群管理员）可操作订阅与退订（私聊本人放行），查看订阅列表、支持游戏与帮助卡片所有人可用 | `/card sync` 仅 Bot 管理员可用；查图与帮助向全体成员开放 |
@@ -103,7 +103,7 @@
 ### 3.1 重构后目录树规划
 
 ```text
-astrbot_plugin_ww_card/
+astrbot_plugin_game_card/
 ├── core/                         # 核心层（严格红线：严禁导入 astrbot）
 │   ├── __init__.py
 │   ├── paths.py                  # 动态路径解析（支持分游戏目录 + 旧版目录探测）
@@ -231,9 +231,9 @@ class BaseGameAdapter(ABC):
 
 为满足 `AGENTS.md` 数据目录隔离要求，并兼容现有用户的本地存量数据：
 
-1. **新持久化目录结构**（全部位于 `StarTools.get_data_dir("astrbot_plugin_ww_card")` 下）：
+1. **新持久化目录结构**（全部位于 `StarTools.get_data_dir("astrbot_plugin_game_card")` 下，启动时自动无损迁移旧目录 `astrbot_plugin_ww_card`）：
    ```text
-   data/plugin_data/astrbot_plugin_ww_card/
+   data/plugin_data/astrbot_plugin_game_card/
    ├── subscriptions.json             # 全局会话订阅配置
    ├── push_state.json                # 巡检基线、watching 队列与已推送防重记录
    ├── catalog_cache.json             # 轻量探测摘要缓存
@@ -334,7 +334,7 @@ class BaseGameAdapter(ABC):
 | `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield"]` | `/card sub` 不传参数时默认订阅的游戏列表 |
 | `push_readiness_required` | `bool` | `true` | 是否严格要求攻略就绪后再自动推送（建议保持 `true`） |
 | `http_proxy` | `string` | `""` | 可选代理地址（访问海外数据源如 Prydwen / Hakush 时使用） |
-| `sync_python_path` | `string` | `""` | 可选：覆盖外部 Playwright Python 路径（等价于 `WW_CARD_PYTHON`） |
+| `sync_python_path` | `string` | `""` | 可选：覆盖外部 Playwright Python 路径（等价于 `GAME_CARD_PYTHON`，兼容 `WW_CARD_PYTHON`） |
 
 ---
 
@@ -372,7 +372,7 @@ class BaseGameAdapter(ABC):
 3. **Commands 指令速查区**：
    - 分三栏分组展示：`查图指令`、`订阅与状态`、`管理与同步`，含典型用法示例与权限标注。
 4. **Footer 底部信息区**：
-   - 声明数据源（库街区 / Hakush / 森空岛 / BWIKI / Prydwen）、零 Token 自动巡检状态与仓库地址 `Kaga33/astrbot_plugin_ww_card`。
+   - 声明数据源（库街区 / Hakush / 森空岛 / BWIKI / Prydwen）、零 Token 自动巡检状态与仓库地址 `Kaga33/astrbot_plugin_game_card`。
 5. **三层渲染与缓存策略**：
    - **缓存命中**：依据 `(version, sorted(game_stats), sorted(session_subs), help_template_hash)` 生成缓存键存放于 `data_dir/help_cache/`，同一状态重复调用 `/card help` 毫秒级直出。
    - **渲染降级链**：优先使用内置 Playwright Chromium 渲染（与 `core/renderer.py` 共用流程，独立环境亦可用） -> 若失败尝试 AstrBot `self.html_render` -> 最终兜底输出 `build_help_text()` 纯文本，确保绝不报错静默。

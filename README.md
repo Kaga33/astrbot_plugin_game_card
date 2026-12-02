@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="logo.png" alt="astrbot_plugin_ww_card Logo" width="128" />
-  <h1>多游戏角色高清一图流 (astrbot_plugin_ww_card)</h1>
+  <img src="logo.png" alt="astrbot_plugin_game_card Logo" width="128" />
+  <h1>多游戏角色高清一图流 (astrbot_plugin_game_card)</h1>
   <p>支持 <b>《鸣潮》</b> · <b>《绝区零》</b> · <b>《明日方舟：终末地》</b> 的插件化全角色高清一图流攻略工具</p>
   <p>三层零 LLM Token 混合管线 · 两阶段自动巡检 · 会话订阅就绪推送 · 暗色工业风 Help 卡片</p>
 </div>
@@ -34,7 +34,7 @@
   - **阶段一**：纯 HTTP 轻量探测各游戏目录，首次初始化静默建立基线（绝不向群聊补推历史老角色）；
   - **阶段二**：仅当发现新角色或已有角色更新时，按需调起单次 Playwright 抓取渲染；若新角色攻略尚未齐备则进入 `watching` 观察队列，待武器/套装/配队核心字段就绪后再向订阅会话节流推送。
 - **暗色工业风 Help 帮助卡片**：`/card help` 动态读取 `metadata.yaml` 版本号，展示支持游戏矩阵、本地卡片统计、当前会话订阅状态与全量指令速查（支持缓存命中、`html_render` 降级与 `/card help text` 纯文本兜底）。
-- **规范数据隔离与无损迁移**：所有持久化数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存储于 `data/plugin_data/astrbot_plugin_ww_card`，插件源码目录只保留代码与静态资源；旧版鸣潮存量目录启动时自动无损迁移至 `games/wuthering_waves/`。
+- **规范数据隔离与无损迁移**：所有持久化数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存储于 `data/plugin_data/astrbot_plugin_game_card`，插件源码目录只保留代码与静态资源；支持从旧目录 `data/plugin_data/astrbot_plugin_ww_card` 及旧版鸣潮存量目录启动时自动无损迁移至新目录与 `games/wuthering_waves/`（亦可通过环境变量 `GAME_CARD_DATA_DIR` 自定义数据目录，兼容旧变量 `WW_CARD_DATA_DIR`）。
 
 ---
 
@@ -58,7 +58,7 @@
 ## 项目结构
 
 ```text
-astrbot_plugin_ww_card/
+astrbot_plugin_game_card/
 ├── core/                         # 核心层（严格零 AstrBot 依赖）
 │   ├── paths.py                  # 分游戏持久化路径管理与旧版数据无损迁移
 │   ├── models.py                 # 标准目录/就绪模型与 Layer C overrides 合并
@@ -93,13 +93,13 @@ astrbot_plugin_ww_card/
 ## 方式一：AstrBot 用户安装与使用
 
 ### 1. 安装插件与依赖
-1. 在 AstrBot 后台 **插件市场 / 从 GitHub 安装** 填写仓库地址直接安装，或克隆至 `data/plugins/astrbot_plugin_ww_card`。
+1. 在 AstrBot 后台 **插件市场 / 从 GitHub 安装** 填写仓库地址直接安装，或克隆至 `data/plugins/astrbot_plugin_game_card`。
 2. 确保运行环境中已安装运行时依赖与 Chromium 浏览器：
    ```bash
    pip install -r requirements.txt
    playwright install chromium
    ```
-   > **提示**：若 AstrBot 运行环境未内置 Chromium，可在插件配置项 `sync_python_path` 或环境变量 `WW_CARD_PYTHON` 中指定已就绪 Playwright Chromium 的 Python 解释器路径。
+   > **提示**：若 AstrBot 运行环境未内置 Chromium，可在插件配置项 `sync_python_path` 或环境变量 `GAME_CARD_PYTHON`（兼容旧变量 `WW_CARD_PYTHON`）中指定已就绪 Playwright Chromium 的 Python 解释器路径；如需自定义持久化数据目录，可设置环境变量 `GAME_CARD_DATA_DIR`（兼容旧变量 `WW_CARD_DATA_DIR`）。
 
 ### 2. 聊天指令速查（`/card` 与 `/一图流` 互通）
 
@@ -135,8 +135,8 @@ astrbot_plugin_ww_card/
 
 ### 1. 环境准备
 ```bash
-git clone https://github.com/Kaga33/astrbot_plugin_ww_card.git astrbot_plugin_ww_card
-cd astrbot_plugin_ww_card
+git clone https://github.com/Kaga33/astrbot_plugin_game_card.git astrbot_plugin_game_card
+cd astrbot_plugin_game_card
 pip install -r requirements.txt
 playwright install chromium
 ```

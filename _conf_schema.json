@@ -41,7 +41,7 @@
     "default": ""
   },
   "sync_python_path": {
-    "description": "可选：指定已安装 Playwright Chromium 的外部 Python 解释器路径（等价于环境变量 WW_CARD_PYTHON）",
+    "description": "可选：指定已安装 Playwright Chromium 的外部 Python 解释器路径（等价于环境变量 GAME_CARD_PYTHON，兼容旧变量 WW_CARD_PYTHON）",
     "type": "string",
     "default": ""
   }

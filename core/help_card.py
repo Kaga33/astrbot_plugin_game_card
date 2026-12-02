@@ -20,6 +20,7 @@ from .games.base import BaseGameAdapter
 from .paths import (
     BUNDLED_ASSETS_DIR,
     GAME_ICONS_DIR,
+    PLUGIN_NAME,
     ROOT_DIR,
     ROOT_LOGO_PATH,
     TEMPLATES_DIR,
@@ -52,7 +53,7 @@ _FALLBACK_LOGO_SVG = (
 
 
 def get_project_version(metadata_path: Path = ROOT_DIR / "metadata.yaml") -> str:
-    """读取 metadata.yaml 中的版本号，缺失时安全回退 v2.0.0。"""
+    """读取 metadata.yaml 中的版本号，缺失时安全回退 v2.1.0。"""
     if metadata_path.is_file():
         try:
             text = metadata_path.read_text(encoding="utf-8")
@@ -61,7 +62,7 @@ def get_project_version(metadata_path: Path = ROOT_DIR / "metadata.yaml") -> str
                 return m.group(1).strip()
         except OSError:
             pass
-    return "v2.0.0"
+    return "v2.1.0"
 
 
 def _encode_data_uri(raw: bytes, mime: str) -> str:
@@ -253,6 +254,7 @@ def build_help_context(
         )
 
     return {
+        "plugin_name": PLUGIN_NAME,
         "version": version,
         "logo_uri": logo_uri,
         "enable_auto_sync": bool(enable_auto_sync),
@@ -284,6 +286,7 @@ def compute_help_cache_key(
         for g in context.get("games") or []
     )
     payload = {
+        "plugin_name": context.get("plugin_name", PLUGIN_NAME),
         "version": context.get("version", ""),
         "game_stats": game_stats,
         "enable_auto_sync": context.get("enable_auto_sync", True),
@@ -343,7 +346,7 @@ def build_help_text(
         enable_push=enable_push,
     )
     lines = [
-        f"【多游戏角色高清一图流 {ctx['version']}】",
+        f"【多游戏角色高清一图流 ({ctx['plugin_name']} {ctx['version']})】",
         f"自动巡检：{'开启（每 ' + str(ctx['sync_interval_minutes']) + ' 分钟）' if ctx['enable_auto_sync'] else '关闭'}｜"
         f"就绪推送：{'开启' if ctx['enable_push'] else '关闭'}",
         "",

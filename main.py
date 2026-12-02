@@ -27,6 +27,9 @@ try:
     from .core import (
         DEFAULT_GAME_ID,
         ENV_DATA_DIR,
+        ENV_PYTHON,
+        LEGACY_ENV_PYTHON,
+        LEGACY_PLUGIN_NAME,
         PLUGIN_NAME,
         AliasResolver,
         MultiGameAliasResolver,
@@ -39,6 +42,7 @@ try:
         build_help_text,
         can_manage_subscription,
         discover_adapters,
+        migrate_legacy_plugin_data_dir,
         parse_subscription_targets,
         render_help_card_png,
         resolve_game_id,
@@ -49,6 +53,9 @@ except ImportError:
     from core import (
         DEFAULT_GAME_ID,
         ENV_DATA_DIR,
+        ENV_PYTHON,
+        LEGACY_ENV_PYTHON,
+        LEGACY_PLUGIN_NAME,
         PLUGIN_NAME,
         AliasResolver,
         MultiGameAliasResolver,
@@ -61,6 +68,7 @@ except ImportError:
         build_help_text,
         can_manage_subscription,
         discover_adapters,
+        migrate_legacy_plugin_data_dir,
         parse_subscription_targets,
         render_help_card_png,
         resolve_game_id,
@@ -170,11 +178,13 @@ def _discover_python_candidates(configured_python: str = "") -> list[str]:
     candidates: list[str] = []
 
     def _add(path: str | None) -> None:
-        if path and os.path.isfile(path) and path not in candidates:
-            candidates.append(path)
+        cleaned = str(path or "").strip()
+        if cleaned and os.path.isfile(cleaned) and cleaned not in candidates:
+            candidates.append(cleaned)
 
-    _add(configured_python.strip() if configured_python else "")
-    _add(os.environ.get("WW_CARD_PYTHON"))
+    _add(configured_python)
+    _add(os.environ.get(ENV_PYTHON))
+    _add(os.environ.get(LEGACY_ENV_PYTHON))
     _add(sys.executable)
     _add(shutil.which("python3"))
     _add(shutil.which("python"))
@@ -235,13 +245,17 @@ def _build_push_message_chain(text: str, image_path: Path) -> MessageChain:
     return chain
 
 
-class WwCardPlugin(Star):
+class GameCardPlugin(Star):
     """多游戏角色一图流查图、自动巡检与就绪推送插件。"""
 
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
         self.config: dict[str, Any] = dict(config) if config else {}
         self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
+        if migrate_legacy_plugin_data_dir(self.data_dir):
+            logger.info(
+                f"[game_card] 已自动从旧数据目录 {LEGACY_PLUGIN_NAME} 无损迁移至 {self.data_dir}"
+            )
         self.paths = RuntimePaths.from_data_dir(self.data_dir)
         self.paths.ensure_dirs()
 
@@ -275,7 +289,7 @@ class WwCardPlugin(Star):
         self._sync_proc: asyncio.subprocess.Process | None = None
 
         logger.info(
-            f"[ww_card] 已加载 {len(self.adapters)} 款游戏适配器 ({', '.join(self.enabled_games)})，"
+            f"[game_card] 已加载 {len(self.adapters)} 款游戏适配器 ({', '.join(self.enabled_games)})，"
             f"持久化数据目录: {self.paths.data_dir}"
         )
 
@@ -304,9 +318,9 @@ class WwCardPlugin(Star):
     def _load_aliases(self) -> None:
         try:
             counts = self.multi_resolver.reload_all()
-            logger.info(f"[ww_card] 已重载多游戏别名映射: {counts}")
+            logger.info(f"[game_card] 已重载多游戏别名映射: {counts}")
         except Exception as e:
-            logger.error(f"[ww_card] 重载别名文件失败: {e}")
+            logger.error(f"[game_card] 重载别名文件失败: {e}")
 
     def _resolve_card_path(
         self,
@@ -364,7 +378,7 @@ class WwCardPlugin(Star):
         )
         if proc.returncode != 0:
             err_msg = (proc.stderr or proc.stdout or "").strip()[-300:]
-            logger.warning(f"[ww_card] 阶段二同步 {adapter.game_id} 返回 {proc.returncode}: {err_msg}")
+            logger.warning(f"[game_card] 阶段二同步 {adapter.game_id} 返回 {proc.returncode}: {err_msg}")
         return {"returncode": proc.returncode}
 
     async def _push_ready_items(self, ready_items: Sequence[ReadyPushItem]) -> int:
@@ -379,7 +393,7 @@ class WwCardPlugin(Star):
                         await self.context.send_message(umo, chain)
                         sent_count += 1
                     except Exception as exc:
-                        logger.warning(f"[ww_card] 推送 {item.char_name} 到 {umo} 失败: {exc}")
+                        logger.warning(f"[game_card] 推送 {item.char_name} 到 {umo} 失败: {exc}")
                     await asyncio.sleep(1.5)
 
             # 无论当前有无订阅者均记录为已推送，避免后续新建订阅时向新群补推历史老角色
@@ -423,19 +437,19 @@ class WwCardPlugin(Star):
                 try:
                     res = await self.run_patrol_once()
                     logger.info(
-                        f"[ww_card] 自动巡检完成: 检查 {res['games']} 款游戏, "
+                        f"[game_card] 自动巡检完成: 检查 {res['games']} 款游戏, "
                         f"就绪 {res['ready']} 名, 推送 {res['pushed']} 条"
                     )
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    logger.warning(f"[ww_card] 自动巡检本轮异常: {exc}")
+                    logger.warning(f"[game_card] 自动巡检本轮异常: {exc}")
                 await asyncio.sleep(self.sync_interval_minutes * 60)
         except asyncio.CancelledError:
-            logger.info("[ww_card] 后台自动巡检协程已停止")
+            logger.info("[game_card] 后台自动巡检协程已停止")
 
     @filter.regex(MULTI_QUERY_PATTERN)
-    async def on_ww_card_query(self, event: AstrMessageEvent):
+    async def on_game_card_query(self, event: AstrMessageEvent):
         """监听「<游戏> xx 一图流」自然语言消息并回复本地高清一图流图片。"""
         msg = event.get_message_str().strip()
         match = MULTI_QUERY_PATTERN.search(msg)
@@ -448,7 +462,7 @@ class WwCardPlugin(Star):
         canonical, card_path = self._resolve_card_path(raw_name, game_id=game_id)
 
         if card_path:
-            logger.info(f"[ww_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
+            logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
             event.stop_event()
             yield event.image_result(card_path)
             return
@@ -537,7 +551,7 @@ class WwCardPlugin(Star):
                 yield event.image_result(str(png_path))
                 return
         except Exception as exc:
-            logger.warning(f"[ww_card] 内置 Playwright 渲染 Help 卡片失败，尝试宿主降级: {exc}")
+            logger.warning(f"[game_card] 内置 Playwright 渲染 Help 卡片失败，尝试宿主降级: {exc}")
 
         # 第 2 层：尝试 AstrBot 宿主 html_render
         renderer = getattr(self, "html_render", None)
@@ -550,7 +564,7 @@ class WwCardPlugin(Star):
                         yield event.image_result(img_url)
                         return
                 except Exception as exc:
-                    logger.warning(f"[ww_card] html_render 渲染 Help 失败: {exc}")
+                    logger.warning(f"[game_card] html_render 渲染 Help 失败: {exc}")
 
         # 第 3 层：纯文本兜底
         yield event.plain_result(build_help_text(**help_kwargs))
@@ -853,7 +867,7 @@ class WwCardPlugin(Star):
                     self._sync_proc.terminate()
                 raise
             except Exception as e:
-                logger.exception(f"[ww_card] 后台同步异常: {e}")
+                logger.exception(f"[game_card] 后台同步异常: {e}")
                 report = f"一图流后台同步异常：{e}"
             finally:
                 self._sync_proc = None
@@ -861,7 +875,7 @@ class WwCardPlugin(Star):
         try:
             await self.context.send_message(umo, MessageChain().message(report))
         except Exception as e:
-            logger.error(f"[ww_card] 发送同步结果消息失败: {e}")
+            logger.error(f"[game_card] 发送同步结果消息失败: {e}")
 
     async def terminate(self) -> None:
         if self._sync_proc and self._sync_proc.returncode is None:

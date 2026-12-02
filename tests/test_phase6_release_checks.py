@@ -15,8 +15,10 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         meta_path = ROOT_DIR / "metadata.yaml"
         self.assertTrue(meta_path.is_file())
         meta_text = meta_path.read_text(encoding="utf-8")
-        self.assertIn("version: v2.0.0", meta_text)
-        self.assertEqual(get_project_version(), "v2.0.0")
+        self.assertIn("name: astrbot_plugin_game_card", meta_text)
+        self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", meta_text)
+        self.assertIn("version: v2.1.0", meta_text)
+        self.assertEqual(get_project_version(), "v2.1.0")
 
         req_path = ROOT_DIR / "requirements.txt"
         req_text = req_path.read_text(encoding="utf-8").lower()
@@ -48,7 +50,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
 
     def test_readme_assets_and_links_exist(self) -> None:
         readme_text = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
-        self.assertIn("v2.0.0" if "v2.0.0" in readme_text else "astrbot_plugin_ww_card", readme_text)
+        self.assertIn("astrbot_plugin_game_card", readme_text)
+        self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", readme_text)
         for img_rel in (
             "logo.png",
             "docs/preview_changli.jpg",

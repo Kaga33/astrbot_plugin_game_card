@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-PLUGIN_NAME = "astrbot_plugin_ww_card"
-ENV_DATA_DIR = "WW_CARD_DATA_DIR"
+PLUGIN_NAME = "astrbot_plugin_game_card"
+LEGACY_PLUGIN_NAME = "astrbot_plugin_ww_card"
+ENV_DATA_DIR = "GAME_CARD_DATA_DIR"
+LEGACY_ENV_DATA_DIR = "WW_CARD_DATA_DIR"
+ENV_PYTHON = "GAME_CARD_PYTHON"
+LEGACY_ENV_PYTHON = "WW_CARD_PYTHON"
 DEFAULT_GAME_ID = "wuthering_waves"
+
+_LOGGER = logging.getLogger("astrbot_plugin_game_card.paths")
 
 # 插件源码根目录（仅存放只读代码、模板、内置别名表、图标与默认覆盖补丁）
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -27,12 +35,34 @@ TEMPLATES_DIR = ROOT_DIR / "templates"
 TEMPLATE_PATH = TEMPLATES_DIR / "card.html"
 
 _MIGRATION_MARKER = ".migrated_v2"
+_PLUGIN_RENAME_MARKER = ".migrated_from_ww_card"
 _LEGACY_SUBDIRS = ("chars", "cards", "kb_docs", "assets")
+
+
+def resolve_env_value(
+    primary: str,
+    legacy: str,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> str:
+    """按新环境变量优先、旧环境变量兜底的顺序读取非空配置值。"""
+    env = os.environ if environ is None else environ
+    for key in (primary, legacy):
+        if key:
+            val = str(env.get(key) or "").strip()
+            if val:
+                return val
+    return ""
+
+
+def resolve_python_env(environ: Mapping[str, str] | None = None) -> str:
+    """读取 Playwright Python 路径环境变量（GAME_CARD_PYTHON 优先，WW_CARD_PYTHON 兜底）。"""
+    return resolve_env_value(ENV_PYTHON, LEGACY_ENV_PYTHON, environ=environ)
 
 
 def resolve_plugin_data_dir() -> Path:
     """解析运行时持久化数据目录（始终位于插件源码目录之外）。"""
-    env_dir = os.environ.get(ENV_DATA_DIR, "").strip()
+    env_dir = resolve_env_value(ENV_DATA_DIR, LEGACY_ENV_DATA_DIR)
     if env_dir:
         return Path(env_dir).expanduser().resolve()
 
@@ -45,9 +75,10 @@ def resolve_plugin_data_dir() -> Path:
     return (Path.cwd() / "data" / "plugin_data" / PLUGIN_NAME).resolve()
 
 
-def _merge_move_tree(src_dir: Path, dst_dir: Path) -> int:
-    """将 src_dir 内容安全迁移到 dst_dir，不覆盖目标中已存在的文件，返回迁移文件数。"""
+def _merge_move_tree_stats(src_dir: Path, dst_dir: Path) -> tuple[int, int]:
+    """将 src_dir 内容安全迁移到 dst_dir，绝不覆盖目标已存在文件；返回 (迁移文件数, 跳过冲突数)。"""
     moved = 0
+    skipped = 0
     dst_dir.mkdir(parents=True, exist_ok=True)
     for item in list(src_dir.iterdir()):
         target = dst_dir / item.name
@@ -56,7 +87,9 @@ def _merge_move_tree(src_dir: Path, dst_dir: Path) -> int:
                 shutil.move(str(item), str(target))
                 moved += sum(1 for p in target.rglob("*") if p.is_file())
             else:
-                moved += _merge_move_tree(item, target)
+                sub_moved, sub_skipped = _merge_move_tree_stats(item, target)
+                moved += sub_moved
+                skipped += sub_skipped
                 try:
                     item.rmdir()
                 except OSError:
@@ -65,11 +98,75 @@ def _merge_move_tree(src_dir: Path, dst_dir: Path) -> int:
             if not target.exists():
                 shutil.move(str(item), str(target))
                 moved += 1
+            else:
+                skipped += 1
     try:
         src_dir.rmdir()
     except OSError:
         pass
+    return moved, skipped
+
+
+def _merge_move_tree(src_dir: Path, dst_dir: Path) -> int:
+    """将 src_dir 内容安全迁移到 dst_dir，不覆盖目标中已存在的文件，返回迁移文件数。"""
+    moved, _ = _merge_move_tree_stats(src_dir, dst_dir)
     return moved
+
+
+def migrate_legacy_plugin_data_dir(
+    data_dir: Path | str,
+    *,
+    legacy_data_dir: Path | str | None = None,
+) -> bool:
+    """将旧插件数据目录 data/plugin_data/astrbot_plugin_ww_card 无损迁移至新目录（幂等且不覆盖新文件）。"""
+    base = Path(data_dir).expanduser().resolve()
+    if legacy_data_dir is not None:
+        legacy: Path | None = Path(legacy_data_dir).expanduser().resolve()
+    elif base.name == PLUGIN_NAME:
+        legacy = base.parent / LEGACY_PLUGIN_NAME
+    else:
+        legacy = None
+
+    if legacy is None or legacy == base or not legacy.is_dir():
+        return False
+
+    marker = base / _PLUGIN_RENAME_MARKER
+    if marker.exists():
+        return False
+
+    if not any(legacy.iterdir()):
+        return False
+
+    # 先确保旧目录内可能存在的 v1 鸣潮扁平结构归一化至 games/wuthering_waves/
+    migrate_legacy_ww_layout(legacy)
+
+    base.mkdir(parents=True, exist_ok=True)
+    moved, skipped = _merge_move_tree_stats(legacy, base)
+
+    marker.write_text(
+        json.dumps(
+            {
+                "migrated_at": datetime.now(timezone.utc).isoformat(),
+                "legacy_plugin": LEGACY_PLUGIN_NAME,
+                "target_plugin": PLUGIN_NAME,
+                "legacy_dir": str(legacy),
+                "moved_files": moved,
+                "skipped_files": skipped,
+            },
+            ensure_ascii=False,
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    _LOGGER.info(
+        "[%s] 已将旧插件数据目录 %s 无损迁移至 %s（迁移 %d 个文件，跳过新目录已有冲突文件 %d 个）",
+        PLUGIN_NAME,
+        legacy,
+        base,
+        moved,
+        skipped,
+    )
+    return True
 
 
 def migrate_legacy_ww_layout(data_dir: Path | str) -> bool:
@@ -147,6 +244,7 @@ class GameRuntimePaths:
 
     def ensure_dirs(self) -> None:
         """确保单游戏持久化目录与共用输出目录存在。"""
+        migrate_legacy_plugin_data_dir(self.root_data_dir)
         if self.game_id == DEFAULT_GAME_ID:
             migrate_legacy_ww_layout(self.root_data_dir)
         for d in (
@@ -209,6 +307,7 @@ class RuntimePaths:
 
     def ensure_dirs(self) -> None:
         """确保全局与默认游戏所需的输出与缓存目录存在。"""
+        migrate_legacy_plugin_data_dir(self.data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         migrate_legacy_ww_layout(self.data_dir)
         for d in (
@@ -234,6 +333,7 @@ def get_runtime_paths(
     target = resolve_plugin_data_dir() if data_dir is None else data_dir
     paths = RuntimePaths.from_data_dir(target)
     if auto_migrate:
+        migrate_legacy_plugin_data_dir(paths.data_dir)
         migrate_legacy_ww_layout(paths.data_dir)
     return paths
 

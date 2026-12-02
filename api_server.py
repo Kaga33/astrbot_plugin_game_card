@@ -22,10 +22,12 @@ from urllib.parse import parse_qs, quote, urlparse
 
 from core import (
     DEFAULT_GAME_ID,
+    PLUGIN_NAME,
     AliasResolver,
     RuntimePaths,
     discover_adapters,
     get_adapter,
+    get_project_version,
     get_runtime_paths,
 )
 
@@ -80,6 +82,8 @@ def dispatch_api_request(
             _json_bytes(
                 {
                     "status": "ok",
+                    "service": PLUGIN_NAME,
+                    "version": get_project_version(),
                     "cards_count": ww_stats["cards_count"],
                     "chars_count": ww_stats["chars_count"],
                     "online_sync_enabled": allow_online_sync,
@@ -212,7 +216,7 @@ class CardHttpHandler(BaseHTTPRequestHandler):
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="多游戏角色一图流轻量 HTTP 接口服务")
+    parser = argparse.ArgumentParser(description="astrbot_plugin_game_card 多游戏角色一图流轻量 HTTP 接口服务")
     parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
     parser.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
     parser.add_argument(
@@ -228,7 +232,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--data-dir",
         default=None,
-        help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_ww_card）",
+        help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_game_card）",
     )
     return parser
 
@@ -239,7 +243,7 @@ def main(argv: list[str] | None = None) -> None:
     CardHttpHandler.runtime_paths = get_runtime_paths(args.data_dir)
     CardHttpHandler.proxy = args.proxy
     server = ThreadingHTTPServer((args.host, args.port), CardHttpHandler)
-    print(f"[API] 多游戏一图流 HTTP 服务已启动: http://{args.host}:{args.port}")
+    print(f"[API] {PLUGIN_NAME} ({get_project_version()}) 多游戏一图流 HTTP 服务已启动: http://{args.host}:{args.port}")
     print(f"[API] 示例请求: http://{args.host}:{args.port}/card?game=zzz&name=星见雅")
     try:
         server.serve_forever()

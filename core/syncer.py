@@ -72,7 +72,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--char", nargs="*", help="仅同步指定角色名")
     parser.add_argument("--min-delay", type=float, default=1.5, help="角色间最小随机休眠秒数")
     parser.add_argument("--max-delay", type=float, default=3.0, help="角色间最大随机休眠秒数")
-    parser.add_argument("--data-dir", default=None, help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_ww_card）")
+    parser.add_argument("--data-dir", default=None, help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_game_card）")
     return parser
 
 

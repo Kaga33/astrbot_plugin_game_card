@@ -90,6 +90,8 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertIn("已订阅推送", html_str)
             self.assertIn("data:image/png;base64,", html_str)
             self.assertIn("/CARD &amp; /一图流", html_str)
+            self.assertIn("Kaga33/astrbot_plugin_game_card", html_str)
+            self.assertNotIn("astrbot_plugin_ww_card", html_str)
 
             txt = build_help_text(runtime_paths=paths, session_subscriptions=["zzz"])
             self.assertIn("绝区零 (zzz) [已订阅推送]", txt)
@@ -133,6 +135,8 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             st, _, body, _ = dispatch_api_request("/health", runtime_paths=paths)
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
+            self.assertEqual(health["service"], "astrbot_plugin_game_card")
+            self.assertEqual(health["version"], "v2.1.0")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 
@@ -181,12 +185,12 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
 
             saved_mods = _install_astrbot_stubs(data_dir)
             try:
-                spec = importlib.util.spec_from_file_location("ww_card_main_p5", ROOT_DIR / "main.py")
+                spec = importlib.util.spec_from_file_location("game_card_main_p5", ROOT_DIR / "main.py")
                 assert spec and spec.loader
                 main_mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(main_mod)
 
-                plugin = main_mod.WwCardPlugin(
+                plugin = main_mod.GameCardPlugin(
                     _FakeContext(),
                     config={"enable_auto_sync": False},
                 )
@@ -199,13 +203,13 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                     ("终末地42姐一图流", "莱万汀.png"),
                 ):
                     ev = _FakeEvent(umo="group:1", message_str=query_msg)
-                    res = _collect_async_gen(plugin.on_ww_card_query(ev))
+                    res = _collect_async_gen(plugin.on_game_card_query(ev))
                     self.assertEqual(res[0][0], "image")
                     self.assertTrue(res[0][1].endswith(expected_name))
 
                 # 噪音词防误触
                 ev_noise = _FakeEvent(umo="group:1", message_str="绝区零怎么一图流")
-                self.assertEqual(_collect_async_gen(plugin.on_ww_card_query(ev_noise)), [])
+                self.assertEqual(_collect_async_gen(plugin.on_game_card_query(ev_noise)), [])
 
                 # 2. /card <游戏> <角色> 与省略游戏全局唯一匹配 / 重名提示
                 ev_direct = _FakeEvent(umo="group:1", message_str="/card zzz 雅")
@@ -282,7 +286,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                         self.assertEqual(res_h3[0][0], "plain")
                         self.assertIn("常用指令", res_h3[0][1])
             finally:
-                sys.modules.pop("ww_card_main_p5", None)
+                sys.modules.pop("game_card_main_p5", None)
                 _restore_modules(saved_mods)
 
 
