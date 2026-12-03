@@ -884,7 +884,27 @@ class TestPhase2Zzz(unittest.TestCase):
             self.assertTrue(is_zzz_char_missing_data(bad_path, "h_bad"))
 
             good_json = {"meta": {"degraded": False, "quality_issues": []}}
-            self.assertTrue(should_preserve_existing_card(good_json, bad_json))
+            self.assertTrue(should_preserve_existing_card(good_json, bad_json, game_id="zzz"))
+
+            # pre-v2.2.0 残次旧卡（无 degraded 字段但存在英文泄漏）允许被质量更优的新卡覆盖自愈
+            legacy_bad = {
+                "meta": {"game_id": "zzz", "hoyowiki_id": ""},
+                "character": {"name": "比利·奇德", "role_comment": "", "mindscapes": [{"title": f"意象影画 {i}", "summary": ""} for i in range(1, 7)]},
+                "w_engines": {"items": [{"name": "The Brimstone", "main_stat": "Attack 30", "note": "精炼 P5"}]},
+                "drive_discs": {"four_pc": [{"name": "Woodpecker Electro", "two_pc": "CRIT Rate +8%", "four_pc": ""}], "main_stats": [], "sub_stats": []},
+                "bangboos": {"items": [{"name": "Snap"}]},
+                "teams": {"items": []},
+                "materials": {"ascension_60": [], "skill_upgrade": []},
+            }
+            improved_new = {
+                "meta": {"game_id": "zzz", "hoyowiki_id": "511", "degraded": True, "quality_issues": ["english_leak:bangboo_name"]},
+                "w_engines": {"items": [{"name": "硫磺石", "main_stat": "攻击力% 30%", "note": "精炼 P5"}]},
+                "drive_discs": {"four_pc": [{"name": "啄木鸟电音", "two_pc": "暴击率+8%", "four_pc": "暴击时攻击提升"}], "main_stats": [], "sub_stats": []},
+                "bangboos": {"items": [{"name": "Snap"}]},
+                "teams": {"items": []},
+                "materials": {"ascension_60": [{"name": "丁尼"}], "skill_upgrade": []},
+            }
+            self.assertFalse(should_preserve_existing_card(legacy_bad, improved_new, game_id="zzz"))
 
             # 4. 资产 URL 变更自动覆盖更新（不再被旧图锁死）
             gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")

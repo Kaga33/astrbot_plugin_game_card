@@ -138,7 +138,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.2.0")
+            self.assertEqual(health["version"], "v2.2.1")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 
@@ -488,6 +488,20 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                 self.assertEqual(res_amb[0][0], "plain")
                 self.assertIn("找到多个相似角色", res_amb[0][1])
                 self.assertEqual(sync_calls, [])
+
+                # _extract_sync_error_summary 优先提取 [ERROR] 行，不被末尾 [SKIP] 截断
+                fake_stdout = "\n".join(
+                    [
+                        "[1/67] [SYNC] 蕾米埃尔·丹...",
+                        "  -> [ERROR] 蕾米埃尔·丹: HoYoWiki 关键双语词典缺失",
+                        "[62/67] [SKIP] 比利·奇德 (up-to-date)",
+                        "[67/67] [SKIP] 安东·伊万诺夫 (up-to-date)",
+                        "[DONE] total=67, updated=0, skipped=66, failed=1",
+                    ]
+                )
+                err_sum = plugin._extract_sync_error_summary(fake_stdout, "")
+                self.assertIn("[ERROR] 蕾米埃尔·丹", err_sum)
+                self.assertNotIn("SKIP", err_sum)
             finally:
                 sys.modules.pop("game_card_main_p5_ondemand", None)
                 _restore_modules(saved_mods)

@@ -9,6 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .quality import evaluate_card_quality
+
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -108,13 +110,19 @@ def update_url_manifest_entry(
 def should_preserve_existing_card(
     old_json: dict[str, Any] | None,
     new_json: dict[str, Any],
+    *,
+    game_id: str = "",
 ) -> bool:
-    """防回退覆盖保护：若旧版为完整良品而新版处于降级/存在质量缺陷，拒绝覆盖。"""
+    """防回退覆盖保护：实时评估新旧卡片质量，仅当新版出现质量倒退时拒绝覆盖。"""
     if not isinstance(old_json, dict) or not old_json:
         return False
     old_meta = old_json.get("meta") or {}
     new_meta = new_json.get("meta") or {}
-
-    old_is_bad = bool(old_meta.get("degraded")) or bool(old_meta.get("quality_issues"))
-    new_is_bad = bool(new_meta.get("degraded")) or bool(new_meta.get("quality_issues"))
-    return (not old_is_bad) and new_is_bad
+    gid = (
+        game_id
+        or str(new_meta.get("game_id") or "")
+        or str(old_meta.get("game_id") or "")
+    )
+    old_issues = evaluate_card_quality(gid, old_json)
+    new_issues = evaluate_card_quality(gid, new_json)
+    return len(new_issues) > len(old_issues)

@@ -1193,10 +1193,14 @@ class GameCardPlugin(Star):
         tail = _extract_command_tail(event, _SYNC_PATTERNS)
         tokens = [t for t in re.split(r"[\s,，、]+", tail) if t]
         force = False
+        fix_missing = False
         game_tokens: list[str] = []
         for tok in tokens:
-            if tok.lower() in {"force", "--force", "强制", "全量"}:
+            low = tok.lower()
+            if low in {"force", "--force", "强制", "全量"}:
                 force = True
+            elif low in {"fix", "--fix-missing", "修复", "补全"}:
+                fix_missing = True
             else:
                 game_tokens.append(tok)
 
@@ -1214,9 +1218,14 @@ class GameCardPlugin(Star):
 
         umo = event.unified_msg_origin
         self._sync_task = asyncio.create_task(
-            self._run_multi_sync_background(umo=umo, game_ids=target_games, force=force)
+            self._run_multi_sync_background(
+                umo=umo,
+                game_ids=target_games,
+                force=force,
+                fix_missing=fix_missing,
+            )
         )
-        mode_text = "全量强制重刷" if force else "增量同步"
+        mode_text = "全量强制重刷" if force else ("残缺修复同步" if fix_missing else "增量同步")
         yield event.plain_result(
             f"已启动后台{mode_text}任务：{self._format_games_label(target_games)}，完成后将发送汇总结果。"
         )
@@ -1239,11 +1248,28 @@ class GameCardPlugin(Star):
             f"已启动鸣潮一图流后台{mode_text}任务，期间不影响正常聊天，完成后会自动发送更新结果。"
         )
 
+    @staticmethod
+    def _extract_sync_error_summary(stdout_text: str, stderr_text: str) -> str:
+        """从同步子进程输出中优先提取 [ERROR]/Traceback 关键行，避免末尾 [SKIP] 覆盖真实报错。"""
+        err_lines = [
+            ln.strip()[:120]
+            for ln in (stdout_text or "").splitlines()
+            if "[ERROR]" in ln
+        ]
+        if err_lines:
+            return "；".join(err_lines[:3])
+        stderr_clean = (stderr_text or "").strip()
+        if stderr_clean:
+            return stderr_clean[-250:]
+        stdout_clean = (stdout_text or "").strip()
+        return stdout_clean[-250:]
+
     async def _run_multi_sync_background(
         self,
         umo: str,
         game_ids: Sequence[str],
         force: bool = False,
+        fix_missing: bool = False,
     ) -> None:
         self.paths.ensure_dirs()
         py_exe = await asyncio.to_thread(_select_sync_python, self.sync_python_path)
@@ -1262,6 +1288,8 @@ class GameCardPlugin(Star):
                     cmd = [py_exe, "cli.py", "--game", gid, "--sync"]
                     if force:
                         cmd.append("--force")
+                    if fix_missing:
+                        cmd.append("--fix-missing")
                     if self.http_proxy:
                         cmd.extend(["--proxy", self.http_proxy])
 
@@ -1287,9 +1315,16 @@ class GameCardPlugin(Star):
                         )
                     elif proc.returncode == 0:
                         summary_lines.append(f"- {gname}：同步完成")
+                    elif done_match:
+                        total, upd_cnt, skip_cnt, fail_cnt = done_match.groups()
+                        err_detail = self._extract_sync_error_summary(stdout_text, stderr_text)
+                        detail_str = f"（{err_detail}）" if err_detail else ""
+                        summary_lines.append(
+                            f"- {gname}：共 {total}｜新增/更新 {upd_cnt}｜跳过 {skip_cnt}｜失败 {fail_cnt}{detail_str}"
+                        )
                     else:
-                        err_tail = (stderr_text.strip() or stdout_text.strip())[-250:]
-                        summary_lines.append(f"- {gname}：失败（退出码 {proc.returncode}）{err_tail}")
+                        err_detail = self._extract_sync_error_summary(stdout_text, stderr_text)
+                        summary_lines.append(f"- {gname}：失败（退出码 {proc.returncode}）{err_detail}")
                 self._load_aliases()
                 report = "一图流同步完成：\n" + "\n".join(summary_lines)
             except asyncio.CancelledError:

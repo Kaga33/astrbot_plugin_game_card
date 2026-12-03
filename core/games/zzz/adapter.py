@@ -36,6 +36,7 @@ from .sources import (
     fetch_prydwen_catalog_slugs,
     fetch_prydwen_character,
     load_i18n_terms,
+    norm_token,
 )
 
 
@@ -240,6 +241,7 @@ class ZzzAdapter(BaseGameAdapter):
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
                                     and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not self.evaluate_quality(old)
                                 ):
                                     print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
                                     stats["skipped"] += 1
@@ -249,7 +251,8 @@ class ZzzAdapter(BaseGameAdapter):
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (obc_id={agent.get('content_id')})...")
                     try:
-                        hoyo_ep = (dicts.get("agents_zh_to_ep") or {}).get(name, "")
+                        zh_to_ep = dicts.get("agents_zh_to_ep") or {}
+                        hoyo_ep = zh_to_ep.get(name) or zh_to_ep.get(norm_token(name)) or ""
                         hoyo_detail: dict[str, Any] = {}
                         if hoyo_ep:
                             try:
@@ -310,7 +313,7 @@ class ZzzAdapter(BaseGameAdapter):
                                     old_json = loaded_old
                             except Exception:
                                 old_json = None
-                        if should_preserve_existing_card(old_json, char_json):
+                        if should_preserve_existing_card(old_json, char_json, game_id=self.game_id):
                             raise RuntimeError(
                                 f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
                             )

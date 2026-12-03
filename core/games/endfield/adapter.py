@@ -251,6 +251,7 @@ class EndfieldAdapter(BaseGameAdapter):
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
                                     and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not self.evaluate_quality(old)
                                 ):
                                     print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
                                     stats["skipped"] += 1
@@ -309,7 +310,7 @@ class EndfieldAdapter(BaseGameAdapter):
                                     old_json = loaded_old
                             except Exception:
                                 old_json = None
-                        if should_preserve_existing_card(old_json, char_json):
+                        if should_preserve_existing_card(old_json, char_json, game_id=self.game_id):
                             raise RuntimeError(
                                 f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
                             )
