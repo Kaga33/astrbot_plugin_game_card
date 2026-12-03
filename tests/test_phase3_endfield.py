@@ -652,6 +652,64 @@ class TestPhase3Endfield(unittest.TestCase):
             self.assertEqual(resolver.resolve_card_match("莱万", gp.cards_dir)[0], "莱万汀")
             self.assertEqual(resolver.resolve_card_match("laevatain", gp.cards_dir)[0], "莱万汀")
 
+    def test_prydwen_endfield_rsc_undefined_fields_and_assembly(self) -> None:
+        terms = load_i18n_terms()
+        wp_fixture = parse_bwiki_weapons_index(_bwiki_weapons_html_fixture())
+        gear_fixture = parse_bwiki_gear_index(_bwiki_gear_html_fixture())
+        dicts = build_endfield_dictionaries(
+            [{"name": "佩丽卡", "rarity": 5, "element": "电磁", "op_class": "术师"}],
+            wp_fixture,
+            gear_fixture,
+            terms,
+        )
+
+        rsc_payload = {
+            "global": {"characters": [{"slug": "perlica", "name": "Perlica"}], "weapons": "$undefined", "gearSets": [], "gearPieces": []},
+            "character": {
+                "slug": "perlica",
+                "name": "Perlica",
+                "rarity": "5",
+                "element": "Electric",
+                "class": "Caster",
+                "weaponType": "Arts Unit",
+                "stats": "$undefined",
+                "endgameStats": "$undefined",
+            },
+            "tierRatings": "$undefined",
+            "weaponRecs": "$undefined",
+            "gearSetRecs": "$undefined",
+            "skillOrders": "$1b",
+            "teams": "$undefined",
+            "teamSetup": "$undefined",
+            "teamRotations": "$undefined",
+            "synergies": "$undefined",
+            "dupeCalcs": "$undefined",
+            "altPieces": "$undefined",
+        }
+        rsc_text = (
+            "1a:" + json.dumps(rsc_payload, ensure_ascii=False) + "\n"
+            "1b:$undefined\n"
+        )
+        html = f"<script>self.__next_f.push([1,{json.dumps(rsc_text)}])</script>"
+        parsed = parse_prydwen_endfield_rsc(html)
+        self.assertEqual(parsed["dupeCalcs"], {})
+        self.assertEqual(parsed["skillOrders"], [])
+        self.assertEqual(parsed["teams"], [])
+        self.assertEqual(parsed["teamSetup"], {})
+        self.assertEqual(parsed["weaponRecs"], [])
+        self.assertEqual(parsed["gearSetRecs"], [])
+
+        card_json, kb_md = assemble_endfield_character(
+            {"name": "佩丽卡", "rarity": 5, "element": "电磁", "op_class": "术师", "entry_id": "301"},
+            {},
+            parsed,
+            dicts,
+            terms,
+            template_hash="h_ef_undef",
+        )
+        self.assertEqual(card_json["character"]["name"], "佩丽卡")
+        self.assertIn("佩丽卡", kb_md)
+
 
 if __name__ == "__main__":
     unittest.main()

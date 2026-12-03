@@ -11,7 +11,7 @@ from typing import Any, ClassVar
 from playwright.sync_api import sync_playwright
 
 from ...aliases import normalize_key, safe_filename
-from ...dict_cache import should_preserve_existing_card
+from ...dict_cache import load_url_manifest, save_url_manifest, should_preserve_existing_card
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, get_runtime_paths
 from ...quality import evaluate_card_quality
@@ -226,6 +226,10 @@ class EndfieldAdapter(BaseGameAdapter):
         if proxy:
             launch_kwargs["proxy"] = {"server": proxy}
 
+        manifest_path = game_paths.assets_dir / ".url_manifest.json"
+        url_manifest = load_url_manifest(manifest_path)
+        failed_urls: set[str] = set()
+
         with sync_playwright() as p:
             browser = p.chromium.launch(**launch_kwargs)
             try:
@@ -289,6 +293,8 @@ class EndfieldAdapter(BaseGameAdapter):
                             catalog_update_at=str(rec_upd or ""),
                             game_paths=game_paths,
                             proxy=proxy,
+                            url_manifest=url_manifest,
+                            failed_urls=failed_urls,
                         )
                         char_json = apply_char_overrides(
                             char_json,
@@ -338,6 +344,7 @@ class EndfieldAdapter(BaseGameAdapter):
                         print(f"  [SLEEP] {delay:.2f}s")
                         time.sleep(delay)
             finally:
+                save_url_manifest(manifest_path, url_manifest)
                 browser.close()
 
         print(

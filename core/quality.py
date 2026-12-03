@@ -94,28 +94,45 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
 
     if gid == "zzz":
         for w in (char_json.get("w_engines") or {}).get("items") or []:
+            if not isinstance(w, dict):
+                continue
             checks.append(("w_engine_name", w.get("name")))
             checks.append(("w_engine_main_stat", w.get("main_stat")))
             checks.append(("w_engine_note", w.get("note")))
 
         dd = char_json.get("drive_discs") or {}
-        for d in dd.get("four_pc") or []:
-            checks.append(("drive_disc_4pc_name", d.get("name")))
-            checks.append(("drive_disc_2pc_desc", d.get("two_pc")))
-            checks.append(("drive_disc_4pc_desc", d.get("four_pc")))
-        for d in dd.get("two_pc") or []:
-            checks.append(("drive_disc_2pc_name", d.get("name")))
-        for ms in dd.get("main_stats") or []:
-            checks.append(("drive_disc_main_stat", ms.get("stat")))
-        for sub in dd.get("sub_stats") or []:
-            checks.append(("drive_disc_sub_stat", sub))
+        if isinstance(dd, dict):
+            for d in dd.get("four_pc") or []:
+                if not isinstance(d, dict):
+                    continue
+                checks.append(("drive_disc_4pc_name", d.get("name")))
+                checks.append(("drive_disc_2pc_desc", d.get("two_pc")))
+                checks.append(("drive_disc_4pc_desc", d.get("four_pc")))
+            for d in dd.get("two_pc") or []:
+                if not isinstance(d, dict):
+                    continue
+                checks.append(("drive_disc_2pc_name", d.get("name")))
+            for ms in dd.get("main_stats") or []:
+                if not isinstance(ms, dict):
+                    continue
+                checks.append(("drive_disc_main_stat", ms.get("stat")))
+            for sub in dd.get("sub_stats") or []:
+                checks.append(("drive_disc_sub_stat", sub))
+        else:
+            dd = {}
 
         for b in (char_json.get("bangboos") or {}).get("items") or []:
+            if not isinstance(b, dict):
+                continue
             checks.append(("bangboo_name", b.get("name")))
 
         for t in (char_json.get("teams") or {}).get("items") or []:
+            if not isinstance(t, dict):
+                continue
             checks.append(("team_name", t.get("name")))
             for m in t.get("members") or []:
+                if not isinstance(m, dict):
+                    continue
                 checks.append(("team_member_name", m.get("name")))
             if isinstance(t.get("bangboo"), dict):
                 checks.append(("team_bangboo_name", t["bangboo"].get("name")))
@@ -127,11 +144,13 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             or dd.get("main_stats")
         )
         mats = char_json.get("materials") or {}
-        has_mats = bool(mats.get("ascension_60") or mats.get("skill_upgrade"))
+        has_mats = isinstance(mats, dict) and bool(mats.get("ascension_60") or mats.get("skill_upgrade"))
         ch = char_json.get("character") or {}
-        mindscapes = ch.get("mindscapes") or []
+        mindscapes = (ch.get("mindscapes") or []) if isinstance(ch, dict) else []
         all_placeholder_ms = bool(mindscapes) and all(
-            str(m.get("title") or "").startswith("意象影画 ") and not str(m.get("summary") or "").strip()
+            isinstance(m, dict)
+            and str(m.get("title") or "").startswith("意象影画 ")
+            and not str(m.get("summary") or "").strip()
             for m in mindscapes
         )
         if (
@@ -139,39 +158,56 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             and not str(meta.get("hoyowiki_id") or "").strip()
             and not has_mats
             and all_placeholder_ms
-            and not str(ch.get("role_comment") or "").strip()
+            and not str((ch.get("role_comment") if isinstance(ch, dict) else "") or "").strip()
         ):
             issues.append("missing_hoyowiki_detail")
 
     elif gid == "endfield":
         for w in (char_json.get("weapons") or {}).get("items") or []:
+            if not isinstance(w, dict):
+                continue
             checks.append(("weapon_name", w.get("name")))
             checks.append(("weapon_main_stat", w.get("main_stat")))
 
         gear = char_json.get("gear") or {}
-        for gs in gear.get("sets") or []:
-            checks.append(("gear_set_name", gs.get("name")))
-            checks.append(("gear_set_desc", gs.get("three_pc")))
-        for gp in gear.get("pieces") or []:
-            checks.append(("gear_piece_name", gp.get("name")))
-        for sf in gear.get("stat_focus") or []:
-            checks.append(("gear_stat_focus", sf))
+        if isinstance(gear, dict):
+            for gs in gear.get("sets") or []:
+                if not isinstance(gs, dict):
+                    continue
+                checks.append(("gear_set_name", gs.get("name")))
+                checks.append(("gear_set_desc", gs.get("three_pc")))
+            for gp in gear.get("pieces") or []:
+                if not isinstance(gp, dict):
+                    continue
+                checks.append(("gear_piece_name", gp.get("name")))
+            for sf in gear.get("stat_focus") or []:
+                checks.append(("gear_stat_focus", sf))
 
         for t in (char_json.get("teams") or {}).get("items") or []:
+            if not isinstance(t, dict):
+                continue
             checks.append(("team_name", t.get("name")))
             checks.append(("team_tag", t.get("tag")))
             checks.append(("team_note", t.get("note")))
             for m in t.get("members") or []:
+                if not isinstance(m, dict):
+                    continue
                 checks.append(("team_member_name", m.get("name")))
                 if m.get("weapon"):
                     checks.append(("team_member_weapon", m.get("weapon")))
 
     else:
         for w in (char_json.get("weapons") or {}).get("items") or []:
+            if not isinstance(w, dict):
+                continue
             checks.append(("weapon_name", w.get("name")))
         for t in (char_json.get("teams") or {}).get("items") or []:
+            if not isinstance(t, dict):
+                continue
             checks.append(("team_name", t.get("name")))
             for m in t.get("members") or []:
+                if not isinstance(m, dict):
+                    continue
                 checks.append(("team_member_name", m.get("name")))
 
     _scan_fields_for_leaks(checks, issues, seen)

@@ -36,7 +36,7 @@ from core.games.zzz.sources import (
     parse_prydwen_rsc,
     translate_stat_expr,
 )
-from core.dict_cache import should_preserve_existing_card
+from core.dict_cache import compute_url_hash, should_preserve_existing_card
 from core.paths import TEMPLATES_DIR, RuntimePaths
 
 
@@ -964,6 +964,165 @@ class TestPhase2Zzz(unittest.TestCase):
             canon, hit_p, amb = resolver.resolve_card_match("阿尔", gp.cards_dir)
             self.assertIsNone(hit_p)
             self.assertEqual(set(amb), {"阿尔法·贝塔", "阿尔托·莉亚"})
+
+    def test_prydwen_rsc_undefined_refs_and_asset_localizer_cache(self) -> None:
+        terms = load_i18n_terms()
+        obc = parse_obc_catalog(_obc_fixture())
+        dicts = build_en_zh_dictionaries(_hoyo_lists_fixture(), obc, terms)
+
+        # 构造卡芙卡类前瞻角色：Prydwen RSC 字段大量为 "$undefined" / 无效引用
+        rsc_payload = {
+            "global": {"characters": [{"slug": "kafka", "name": "Kafka"}], "weapons": [], "discs": [], "bangboos": []},
+            "character": {
+                "slug": "kafka",
+                "name": "Kafka",
+                "rarity": "S",
+                "element": "Electric",
+                "role": "Anomaly",
+                "endgameStats": "$undefined",
+                "fullImageUrl": "https://example.com/kafka_full.png",
+            },
+            "analytics": "$undefined",
+            "skillOrder": "$1b",
+            "teams": "$undefined",
+            "shiyuTeamsAll": "$undefined",
+            "deadlyTeamsAll": "$undefined",
+            "statBuilds": "$undefined",
+            "engineBuilds": "$undefined",
+            "diskBuilds": "$undefined",
+            "bangboos": "$undefined",
+            "synergies": "$undefined",
+            "weapon": {"name": "Weeping Gemini"},
+            "skill": {"Core": "Core"},
+            "mindscapes": [],
+        }
+        rsc_text = (
+            "1a:" + json.dumps(rsc_payload, ensure_ascii=False) + "\n"
+            "1b:$undefined\n"
+        )
+        html = f"<script>self.__next_f.push([1,{json.dumps(rsc_text)}])</script>"
+        parsed = parse_prydwen_rsc(html)
+        self.assertEqual(parsed["analytics"], {})
+        self.assertEqual(parsed["skillOrder"], {})
+        self.assertEqual(parsed["teams"], [])
+        self.assertEqual(parsed["bangboos"], [])
+
+        # analytics 为 dict 但其内部 builds/teams 为 "$undefined" 时也能安全收敛
+        rsc_nested = dict(rsc_payload, analytics={"builds": "$undefined", "shiyuTeamsAll": "$undefined", "deadlyTeamsAll": "$undefined"})
+        html_nested = f"<script>self.__next_f.push([1,{json.dumps('1a:' + json.dumps(rsc_nested, ensure_ascii=False))}])</script>"
+        parsed_nested = parse_prydwen_rsc(html_nested)
+        self.assertEqual(parsed_nested["analytics"]["builds"], {})
+        self.assertEqual(parsed_nested["analytics"]["shiyuTeamsAll"], [])
+        self.assertEqual(parsed_nested["analytics"]["deadlyTeamsAll"], [])
+
+        obc_kafka = {
+            "entry_id": "2300",
+            "name": "卡芙卡",
+            "rarity": 5,
+            "element": "电",
+            "specialty": "异常",
+            "faction": "新艾利都",
+            "icon_url": "https://example.com/kafka.png",
+            "update_at": "2026-12-03",
+        }
+        card_json, kb_md = assemble_zzz_character(
+            obc_kafka,
+            {},
+            parsed,
+            None,
+            dicts,
+            terms,
+            template_hash="h_kafka",
+        )
+        self.assertEqual(card_json["character"]["name"], "卡芙卡")
+        self.assertIn("卡芙卡", kb_md)
+
+        # 验证 untracked 非立绘复用 + tracked URL 变更重下 + failed_urls 负缓存
+        import io
+        from PIL import Image
+
+        def _make_png_bytes() -> bytes:
+            buf = io.BytesIO()
+            Image.new("RGBA", (8, 8), (10, 20, 30, 255)).save(buf, format="PNG")
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+            gp.ensure_dirs()
+            shared_rel = "assets/shared/mat_existing.png"
+            shared_path = gp.data_dir / shared_rel
+            shared_path.parent.mkdir(parents=True, exist_ok=True)
+            shared_path.write_bytes(_make_png_bytes())
+
+            manifest: dict[str, str] = {}
+            failed_urls: set[str] = set()
+
+            class _FakeResp:
+                def __init__(self, payload: bytes):
+                    self._p = payload
+                def read(self):
+                    return self._p
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    return False
+
+            class _FlakyOpener:
+                def __init__(self):
+                    self.urls: list[str] = []
+                def open(self, req, timeout=12.0):
+                    u = req.full_url
+                    self.urls.append(u)
+                    if "broken" in u:
+                        raise RuntimeError("HTTP Error 404")
+                    return _FakeResp(_make_png_bytes())
+
+            opener = _FlakyOpener()
+            with mock.patch("core.games.zzz.sources.build_opener", return_value=opener):
+                # 1. 本地已有非立绘资产且 manifest 未记录：不重下并回填 manifest
+                got1 = _localize_asset(
+                    "https://example.com/mat_v1.png",
+                    shared_rel,
+                    gp,
+                    url_manifest=manifest,
+                    failed_urls=failed_urls,
+                )
+                self.assertEqual(got1, shared_rel)
+                self.assertEqual(opener.urls, [])
+                self.assertEqual(manifest.get(shared_rel), compute_url_hash("https://example.com/mat_v1.png"))
+
+                # 2. manifest 已记录后 URL 变更：自动重下并更新记录
+                got2 = _localize_asset(
+                    "https://example.com/mat_v2.png",
+                    shared_rel,
+                    gp,
+                    url_manifest=manifest,
+                    failed_urls=failed_urls,
+                )
+                self.assertEqual(got2, shared_rel)
+                self.assertEqual(opener.urls, ["https://example.com/mat_v2.png"])
+                self.assertEqual(manifest.get(shared_rel), compute_url_hash("https://example.com/mat_v2.png"))
+
+                # 3. 下载失败记录到 failed_urls 负缓存，后续同 URL 不重复撞网
+                opener.urls.clear()
+                fail1 = _localize_asset(
+                    "https://example.com/broken.png",
+                    "assets/shared/broken.png",
+                    gp,
+                    url_manifest=manifest,
+                    failed_urls=failed_urls,
+                )
+                fail2 = _localize_asset(
+                    "https://example.com/broken.png",
+                    "assets/shared/broken.png",
+                    gp,
+                    url_manifest=manifest,
+                    failed_urls=failed_urls,
+                )
+                self.assertEqual(fail1, "")
+                self.assertEqual(fail2, "")
+                self.assertIn("https://example.com/broken.png", failed_urls)
+                self.assertEqual(opener.urls, ["https://example.com/broken.png"])
 
 
 if __name__ == "__main__":

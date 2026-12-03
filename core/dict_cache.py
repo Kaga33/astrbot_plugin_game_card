@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -78,6 +79,8 @@ def should_redownload_asset(
     url: str,
     manifest: dict[str, str] | None,
     rel_key: str,
+    *,
+    redownload_if_untracked: bool = True,
 ) -> bool:
     """判断本地资产是否缺失或来源 URL 已变更需要重新下载覆盖。"""
     if not url:
@@ -87,7 +90,21 @@ def should_redownload_asset(
         return True
     if manifest is None or not rel_key:
         return False
-    return manifest.get(rel_key) != compute_url_hash(url)
+    if rel_key not in manifest:
+        return redownload_if_untracked
+    return manifest[rel_key] != compute_url_hash(url)
+
+
+def seed_url_manifest_entry(
+    manifest: dict[str, str] | None,
+    rel_key: str,
+    url: str,
+) -> None:
+    """在存量文件尚未追踪时平滑补种 URL 哈希（不触发重复下载）。"""
+    if manifest is None or not rel_key or not url:
+        return
+    if rel_key not in manifest:
+        manifest[rel_key] = compute_url_hash(url)
 
 
 def update_url_manifest_entry(
@@ -126,3 +143,150 @@ def should_preserve_existing_card(
     old_issues = evaluate_card_quality(gid, old_json)
     new_issues = evaluate_card_quality(gid, new_json)
     return len(new_issues) > len(old_issues)
+
+
+def resolve_rsc_value(
+    val: Any,
+    rsc_lines: dict[str, str],
+    *,
+    expect_type: type | None = None,
+) -> Any:
+    """解析 Next.js RSC 引用并清洗 '$undefined' 等占位字符串，防止 str.get 崩溃。"""
+    cur = val
+    for _ in range(4):
+        if isinstance(cur, str):
+            s = cur.strip()
+            if not s or s in ("$undefined", "$NaN", "$Infinity", "$-Infinity"):
+                cur = None
+                break
+            if s.startswith("$") and len(s) <= 8:
+                ref_id = s[1:]
+                if ref_id in rsc_lines:
+                    raw_ref = rsc_lines[ref_id].strip()
+                    if raw_ref.startswith(("{", "[")):
+                        try:
+                            cur = json.loads(raw_ref)
+                            continue
+                        except Exception:
+                            pass
+                    cur = raw_ref
+                    break
+                cur = None
+                break
+            if s.startswith(("{", "[")):
+                try:
+                    cur = json.loads(s)
+                    continue
+                except Exception:
+                    pass
+            break
+        break
+
+    if expect_type is dict:
+        return cur if isinstance(cur, dict) else {}
+    if expect_type is list:
+        if not isinstance(cur, list):
+            return []
+        return [x for x in cur if isinstance(x, dict)]
+    return cur
+
+
+class AssetLocalizer:
+    """批量收集并并发本地化图片资产，支持 URL 指纹增量跳过与失败负缓存。"""
+
+    def __init__(
+        self,
+        game_paths: Any | None,
+        *,
+        url_manifest: dict[str, str] | None = None,
+        failed_urls: set[str] | None = None,
+        download_fn: Any = None,
+    ):
+        self.game_paths = game_paths
+        self.manifest_path: Path | None = (
+            (game_paths.assets_dir / ".url_manifest.json") if game_paths is not None else None
+        )
+        self.url_manifest: dict[str, str] | None = (
+            url_manifest
+            if url_manifest is not None
+            else (load_url_manifest(self.manifest_path) if self.manifest_path is not None else None)
+        )
+        self.failed_urls: set[str] = failed_urls if failed_urls is not None else set()
+        self.download_fn = download_fn
+        self._jobs: list[tuple[dict[str, Any], str, str, str, bool]] = []
+
+    def bind(
+        self,
+        target: dict[str, Any],
+        field_key: str,
+        url: str,
+        rel_path: str,
+        *,
+        redownload_if_untracked: bool | None = None,
+    ) -> None:
+        if not url or self.game_paths is None:
+            target[field_key] = ""
+            return
+        if redownload_if_untracked is None:
+            redownload_if_untracked = rel_path.endswith(("/portrait.png", "/stand.png"))
+        self._jobs.append((target, field_key, url, rel_path, redownload_if_untracked))
+
+    def flush(self, *, max_workers: int = 6, save_manifest: bool = True) -> None:
+        if not self._jobs or self.game_paths is None or self.download_fn is None:
+            self._jobs.clear()
+            return
+        unique_downloads: dict[str, tuple[str, Path, bool]] = {}
+        results: dict[str, str] = {}
+
+        for _, _, url, rel_path, untracked_flag in self._jobs:
+            if rel_path in results or rel_path in unique_downloads:
+                continue
+            dest = self.game_paths.data_dir / rel_path
+            existing_ok = dest.is_file() and dest.stat().st_size > 0
+            if url in self.failed_urls:
+                results[rel_path] = rel_path if existing_ok else ""
+                continue
+            need_dl = should_redownload_asset(
+                dest,
+                url,
+                self.url_manifest,
+                rel_path,
+                redownload_if_untracked=untracked_flag,
+            )
+            if not need_dl and existing_ok:
+                seed_url_manifest_entry(self.url_manifest, rel_path, url)
+                results[rel_path] = rel_path
+            else:
+                unique_downloads[rel_path] = (url, dest, need_dl)
+
+        if unique_downloads:
+
+            def _run_one(item: tuple[str, tuple[str, Path, bool]]) -> tuple[str, str, bool]:
+                rel_p, (u, d, force_dl) = item
+                ok = bool(self.download_fn(u, d, force=force_dl))
+                return rel_p, u, ok
+
+            if max_workers > 1 and len(unique_downloads) > 1:
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(max_workers, len(unique_downloads))
+                ) as pool:
+                    done_list = list(pool.map(_run_one, unique_downloads.items()))
+            else:
+                done_list = [_run_one(it) for it in unique_downloads.items()]
+
+            for rel_p, u, ok in done_list:
+                dest = self.game_paths.data_dir / rel_p
+                existing_ok = dest.is_file() and dest.stat().st_size > 0
+                if ok:
+                    update_url_manifest_entry(None, self.url_manifest, rel_p, u)
+                    results[rel_p] = rel_p
+                else:
+                    self.failed_urls.add(u)
+                    results[rel_p] = rel_p if existing_ok else ""
+
+        for target, field_key, _, rel_path, _ in self._jobs:
+            target[field_key] = results.get(rel_path, "")
+        self._jobs.clear()
+
+        if save_manifest and self.manifest_path is not None and self.url_manifest is not None:
+            save_url_manifest(self.manifest_path, self.url_manifest)

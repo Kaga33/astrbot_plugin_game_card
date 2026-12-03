@@ -18,10 +18,13 @@ from typing import Any
 from PIL import Image
 
 from ...dict_cache import (
+    AssetLocalizer,
     load_cached_dict,
     load_url_manifest,
+    resolve_rsc_value,
     save_cached_dict,
     save_url_manifest,
+    seed_url_manifest_entry,
     should_redownload_asset,
     update_url_manifest_entry,
 )
@@ -800,13 +803,12 @@ def parse_prydwen_endfield_rsc(html: str) -> dict[str, Any]:
     if not char_bundle:
         return {}
 
-    def _resolve_ref(val: Any) -> str:
-        if isinstance(val, str) and val.startswith("$") and val != "$undefined" and len(val) <= 8:
-            return rsc_lines.get(val[1:], "")
-        return "" if val in (None, "$undefined") else str(val)
-
-    character_obj = char_bundle.get("character") or {}
-    endgame_raw = _resolve_ref(character_obj.get("endgameStats"))
+    character_obj = resolve_rsc_value(char_bundle.get("character"), rsc_lines, expect_type=dict)
+    if "stats" in character_obj:
+        character_obj = dict(character_obj)
+        character_obj["stats"] = resolve_rsc_value(character_obj.get("stats"), rsc_lines, expect_type=dict)
+    endgame_val = resolve_rsc_value(character_obj.get("endgameStats"), rsc_lines)
+    endgame_raw = str(endgame_val or "")
     endgame_items: list[dict[str, str]] = []
     for li in re.findall(r"<li>(.*?)</li>", endgame_raw, flags=re.I | re.S):
         txt = clean_html_text(li).replace("\n", " ").strip()
@@ -817,21 +819,21 @@ def parse_prydwen_endfield_rsc(html: str) -> dict[str, Any]:
 
     return {
         "character": character_obj,
-        "tierRatings": char_bundle.get("tierRatings") or [],
-        "weaponRecs": char_bundle.get("weaponRecs") or [],
-        "gearSetRecs": char_bundle.get("gearSetRecs") or [],
-        "skillOrders": char_bundle.get("skillOrders") or [],
-        "teams": char_bundle.get("teams") or [],
-        "teamSetup": char_bundle.get("teamSetup"),
-        "teamRotations": char_bundle.get("teamRotations") or [],
-        "synergies": char_bundle.get("synergies") or [],
-        "dupeCalcs": char_bundle.get("dupeCalcs") or {},
-        "altPieces": char_bundle.get("altPieces") or [],
+        "tierRatings": resolve_rsc_value(char_bundle.get("tierRatings"), rsc_lines, expect_type=list),
+        "weaponRecs": resolve_rsc_value(char_bundle.get("weaponRecs"), rsc_lines, expect_type=list),
+        "gearSetRecs": resolve_rsc_value(char_bundle.get("gearSetRecs"), rsc_lines, expect_type=list),
+        "skillOrders": resolve_rsc_value(char_bundle.get("skillOrders"), rsc_lines, expect_type=list),
+        "teams": resolve_rsc_value(char_bundle.get("teams"), rsc_lines, expect_type=list),
+        "teamSetup": resolve_rsc_value(char_bundle.get("teamSetup"), rsc_lines, expect_type=dict),
+        "teamRotations": resolve_rsc_value(char_bundle.get("teamRotations"), rsc_lines, expect_type=list),
+        "synergies": resolve_rsc_value(char_bundle.get("synergies"), rsc_lines, expect_type=list),
+        "dupeCalcs": resolve_rsc_value(char_bundle.get("dupeCalcs"), rsc_lines, expect_type=dict),
+        "altPieces": resolve_rsc_value(char_bundle.get("altPieces"), rsc_lines, expect_type=list),
         "endgameItems": endgame_items,
-        "global_characters": global_data.get("characters") or [],
-        "global_weapons": global_data.get("weapons") or [],
-        "global_gear_sets": global_data.get("gearSets") or [],
-        "global_gear_pieces": global_data.get("gearPieces") or [],
+        "global_characters": resolve_rsc_value(global_data.get("characters"), rsc_lines, expect_type=list),
+        "global_weapons": resolve_rsc_value(global_data.get("weapons"), rsc_lines, expect_type=list),
+        "global_gear_sets": resolve_rsc_value(global_data.get("gearSets"), rsc_lines, expect_type=list),
+        "global_gear_pieces": resolve_rsc_value(global_data.get("gearPieces"), rsc_lines, expect_type=list),
     }
 
 
@@ -1024,7 +1026,7 @@ def _download_image_png(
     fallback_url: str = "",
     referer: str = BWIKI_REFERER,
     proxy: str | None = None,
-    timeout: float = 20.0,
+    timeout: float = 12.0,
     force: bool = False,
 ) -> bool:
     if not url and not fallback_url:
@@ -1062,14 +1064,32 @@ def _localize_asset(
     prefer_full: bool = False,
     proxy: str | None = None,
     url_manifest: dict[str, str] | None = None,
+    failed_urls: set[str] | None = None,
+    redownload_if_untracked: bool | None = None,
 ) -> str:
     if not url or game_paths is None:
         return ""
     primary, fallback = _upgrade_bwiki_thumb_url(url, prefer_full=prefer_full)
     dest = game_paths.data_dir / rel_path
+    existing_ok = dest.is_file() and dest.stat().st_size > 0
+    if failed_urls is not None and primary in failed_urls:
+        return rel_path if existing_ok else ""
     manifest_path = game_paths.assets_dir / ".url_manifest.json"
     local_manifest = url_manifest if url_manifest is not None else load_url_manifest(manifest_path)
-    need_download = should_redownload_asset(dest, primary, local_manifest, rel_path)
+    if redownload_if_untracked is None:
+        redownload_if_untracked = rel_path.endswith(("/portrait.png", "/stand.png"))
+    need_download = should_redownload_asset(
+        dest,
+        primary,
+        local_manifest,
+        rel_path,
+        redownload_if_untracked=redownload_if_untracked,
+    )
+    if not need_download and existing_ok:
+        seed_url_manifest_entry(local_manifest, rel_path, primary)
+        if url_manifest is None:
+            save_url_manifest(manifest_path, local_manifest)
+        return rel_path
     ok = _download_image_png(
         primary,
         dest,
@@ -1086,7 +1106,9 @@ def _localize_asset(
             primary,
         )
         return rel_path
-    if dest.is_file() and dest.stat().st_size > 0:
+    if failed_urls is not None:
+        failed_urls.add(primary)
+    if existing_ok:
         return rel_path
     return ""
 
@@ -1151,16 +1173,55 @@ def assemble_endfield_character(
     catalog_update_at: str = "",
     game_paths: GameRuntimePaths | None = None,
     proxy: str | None = None,
+    url_manifest: dict[str, str] | None = None,
+    failed_urls: set[str] | None = None,
 ) -> tuple[dict[str, Any], str]:
     """零 Token 合并 Layer A (BWIKI) + Layer B (Prydwen) 数据为终末地标准 JSON 与 KB Markdown。"""
-    bwiki_detail = bwiki_detail or {}
-    prydwen_data = prydwen_data or {}
-    manifest_path = (game_paths.assets_dir / ".url_manifest.json") if game_paths is not None else None
-    url_manifest: dict[str, str] | None = load_url_manifest(manifest_path) if manifest_path is not None else None
+    bwiki_detail = bwiki_detail if isinstance(bwiki_detail, dict) else {}
+    prydwen_data = prydwen_data if isinstance(prydwen_data, dict) else {}
+    fallback_urls: dict[str, str] = {}
+    localizer = AssetLocalizer(
+        game_paths,
+        url_manifest=url_manifest,
+        failed_urls=failed_urls,
+        download_fn=lambda u, d, force=False: _download_image_png(
+            u,
+            d,
+            fallback_url=fallback_urls.get(u, ""),
+            referer=_asset_referer(u),
+            proxy=proxy,
+            force=force,
+        ),
+    )
+
+    def _bind_asset(
+        target: dict[str, Any],
+        field_key: str,
+        raw_url: str,
+        rel_path: str,
+        *,
+        prefer_full: bool = False,
+        redownload_if_untracked: bool | None = None,
+    ) -> None:
+        if not raw_url or game_paths is None:
+            target[field_key] = ""
+            return
+        primary, fallback = _upgrade_bwiki_thumb_url(raw_url, prefer_full=prefer_full)
+        if fallback and fallback != primary:
+            fallback_urls[primary] = fallback
+        localizer.bind(
+            target,
+            field_key,
+            primary,
+            rel_path,
+            redownload_if_untracked=redownload_if_untracked,
+        )
 
     char_name = clean_cjk_name(bwiki_detail.get("name") or catalog_op.get("name") or "")
     sname = re.sub(r'[\\/:*?"<>|]+', "_", char_name).strip()
-    p_char = prydwen_data.get("character") or {}
+    p_char = prydwen_data.get("character")
+    if not isinstance(p_char, dict):
+        p_char = {}
 
     rarity = int(bwiki_detail.get("rarity") or catalog_op.get("rarity") or p_char.get("rarity") or 5)
     element = bwiki_detail.get("element") or catalog_op.get("element") or ""
@@ -1190,6 +1251,8 @@ def assemble_endfield_character(
     # 定位标签（最多 3 个中文标签）
     role_tags: list[str] = []
     for tr in prydwen_data.get("tierRatings") or []:
+        if not isinstance(tr, dict):
+            continue
         cat = str(tr.get("category") or "").strip()
         zh_cat = (terms.get("categories") or {}).get(cat)
         if zh_cat and zh_cat not in role_tags:
@@ -1204,7 +1267,7 @@ def assemble_endfield_character(
 
     role_comment = bwiki_detail.get("role_comment") or ""
 
-    # 图片资产本地化
+    # 图片资产本地化（统一收集，末尾并发下载）
     imgs = bwiki_detail.get("images") or {}
     alt_map: dict[str, str] = imgs.get("alt_map") or {}
     item_icons: dict[str, str] = imgs.get("item_icons") or {}
@@ -1217,30 +1280,31 @@ def assemble_endfield_character(
     )
     avatar_url = catalog_op.get("icon_url") or str(p_char.get("thumbnailUrl") or "") or portrait_url
 
-    portrait_local = _localize_asset(portrait_url, f"assets/chars/{sname}/portrait.png", game_paths, proxy=proxy, url_manifest=url_manifest)
-    avatar_local = _localize_asset(avatar_url, f"assets/chars/{sname}/avatar.png", game_paths, proxy=proxy, url_manifest=url_manifest)
+    char_assets: dict[str, Any] = {}
+    _bind_asset(char_assets, "portrait_local", portrait_url, f"assets/chars/{sname}/portrait.png")
+    _bind_asset(char_assets, "avatar_local", avatar_url, f"assets/chars/{sname}/avatar.png")
 
     el_hash = hashlib.md5(element.encode("utf-8")).hexdigest()[:8] if element else "none"
     cls_hash = hashlib.md5(op_class.encode("utf-8")).hexdigest()[:8] if op_class else "none"
-    element_icon_local = _localize_asset(
+    _bind_asset(
+        char_assets,
+        "element_icon_local",
         alt_map.get(element, ""),
         f"assets/shared/elem_{el_hash}.png",
-        game_paths,
         prefer_full=True,
-        proxy=proxy,
-        url_manifest=url_manifest,
     )
-    class_icon_local = _localize_asset(
+    _bind_asset(
+        char_assets,
+        "class_icon_local",
         alt_map.get(op_class, ""),
         f"assets/shared/class_{cls_hash}.png",
-        game_paths,
         prefer_full=True,
-        proxy=proxy,
-        url_manifest=url_manifest,
     )
 
     # 潜能 1~5 与关键节点标星
-    dupe_calcs = prydwen_data.get("dupeCalcs") or {}
+    dupe_calcs = prydwen_data.get("dupeCalcs")
+    if not isinstance(dupe_calcs, dict):
+        dupe_calcs = {}
     rec_nodes: set[int] = set()
     gains: list[tuple[int, float]] = []
     for n in range(1, 6):
@@ -1294,7 +1358,9 @@ def assemble_endfield_character(
 
     # 推荐武器与基质词条方向
     global_weapons_by_name = {
-        norm_token(w.get("Name") or ""): w for w in (prydwen_data.get("global_weapons") or [])
+        norm_token(w.get("Name") or ""): w
+        for w in (prydwen_data.get("global_weapons") or [])
+        if isinstance(w, dict)
     }
     weapon_items: list[dict[str, Any]] = []
     seen_weapons: set[str] = set()
@@ -1303,6 +1369,8 @@ def assemble_endfield_character(
     essence_prefixes: list[str] = []
 
     for idx, wr in enumerate(prydwen_data.get("weaponRecs") or []):
+        if not isinstance(wr, dict):
+            continue
         en_wp = str(wr.get("Weapon") or "").strip()
         if not en_wp or norm_token(en_wp) in seen_weapons:
             continue
@@ -1346,24 +1414,22 @@ def assemble_endfield_character(
             note_parts.append(f"适配{op_class or '干员'}定位")
 
         w_hash = hashlib.md5(zh_wp.encode("utf-8")).hexdigest()[:8]
-        w_icon_local = _localize_asset(
+        w_item: dict[str, Any] = {
+            "name": zh_wp,
+            "rarity": w_rar,
+            "tier": tier_label,
+            "atk_90": atk_90,
+            "main_stat": main_stat_txt,
+            "note": " · ".join(note_parts),
+            "icon_local": "",
+        }
+        _bind_asset(
+            w_item,
+            "icon_local",
             bw_wp.get("icon_url") or str(g_wp.get("image") or ""),
             f"assets/shared/weapon_{w_hash}.png",
-            game_paths,
-            proxy=proxy,
-            url_manifest=url_manifest,
         )
-        weapon_items.append(
-            {
-                "name": zh_wp,
-                "rarity": w_rar,
-                "tier": tier_label,
-                "atk_90": atk_90,
-                "main_stat": main_stat_txt,
-                "note": " · ".join(note_parts),
-                "icon_local": w_icon_local,
-            }
-        )
+        weapon_items.append(w_item)
         if len(weapon_items) >= 4:
             break
 
@@ -1381,7 +1447,8 @@ def assemble_endfield_character(
     skill_name_map: dict[str, str] = terms.get("skills") or {}
     bw_skill_titles = bwiki_detail.get("skills_by_slot") or {}
     ordered_slots: list[str] = []
-    raw_so = str(((prydwen_data.get("skillOrders") or [{}])[0]).get("Order") or "")
+    skill_orders = [s for s in (prydwen_data.get("skillOrders") or []) if isinstance(s, dict)]
+    raw_so = str(skill_orders[0].get("Order") or "") if skill_orders else ""
     if raw_so:
         clean_so = clean_html_text(raw_so).replace("\n", " ")
         for tok in re.split(r"\s*(?:>=|>|=|≥)\s*", clean_so):
@@ -1397,28 +1464,28 @@ def assemble_endfield_character(
         slot_zh = skill_name_map.get(slot_en, slot_en)
         sk_title = bw_skill_titles.get(slot_en) or slot_zh
         sk_hash = hashlib.md5(sk_title.encode("utf-8")).hexdigest()[:8]
-        sk_icon_local = _localize_asset(
+        sk_item: dict[str, Any] = {
+            "slot": slot_zh,
+            "name": sk_title,
+            "rank": idx,
+            "level_target": _MASTERY_TARGETS_BY_RANK[min(idx - 1, len(_MASTERY_TARGETS_BY_RANK) - 1)],
+            "icon_local": "",
+        }
+        _bind_asset(
+            sk_item,
+            "icon_local",
             alt_map.get(sk_title, ""),
             f"assets/chars/{sname}/skill_{sk_hash}.png",
-            game_paths,
             prefer_full=True,
-            proxy=proxy,
-            url_manifest=url_manifest,
         )
-        skill_priority.append(
-            {
-                "slot": slot_zh,
-                "name": sk_title,
-                "rank": idx,
-                "level_target": _MASTERY_TARGETS_BY_RANK[min(idx - 1, len(_MASTERY_TARGETS_BY_RANK) - 1)],
-                "icon_local": sk_icon_local,
-            }
-        )
+        skill_priority.append(sk_item)
     skill_prio_text = " > ".join(s["slot"] for s in skill_priority)
 
     # 满级参考面板（优先 Prydwen endgameItems，否则回退 character.stats Lv.90 基础面板）
     grad_items: list[dict[str, Any]] = []
     for idx, eg in enumerate(prydwen_data.get("endgameItems") or []):
+        if not isinstance(eg, dict):
+            continue
         zh_lbl = translate_stat_expr(eg.get("label", ""), terms)
         val_txt = str(eg.get("value") or "").strip()
         if zh_lbl and val_txt:
@@ -1426,7 +1493,9 @@ def assemble_endfield_character(
         if len(grad_items) >= 4:
             break
 
-    p_stats = p_char.get("stats") or {}
+    p_stats = p_char.get("stats")
+    if not isinstance(p_stats, dict):
+        p_stats = {}
     if not grad_items and p_stats:
         stat_key_map = {"Strength": "str_max", "Agility": "agi_max", "Intellect": "int_max", "Will": "will_max"}
         ms_en = str(p_stats.get("main_stat") or "")
@@ -1454,6 +1523,8 @@ def assemble_endfield_character(
     seen_pieces: set[str] = set()
 
     for idx, gr in enumerate(prydwen_data.get("gearSetRecs") or []):
+        if not isinstance(gr, dict):
+            continue
         en_set = str(gr.get("Set") or "").strip()
         is_none_set = not en_set or en_set.lower() in ("none", "no set", "rainbow", "n/a", "-")
         zh_set = "" if is_none_set else set_en_to_zh.get(norm_token(en_set), en_set)
@@ -1465,27 +1536,25 @@ def assemble_endfield_character(
             if len(eff_zh) > 95:
                 eff_zh = eff_zh[:93] + "…"
             s_hash = hashlib.md5(zh_set.encode("utf-8")).hexdigest()[:8]
-            s_icon = _localize_asset(
-                bw_set.get("icon_url", ""),
-                f"assets/shared/gearset_{s_hash}.png",
-                game_paths,
-                proxy=proxy,
-                url_manifest=url_manifest,
-            )
             perc_team = _parse_pct_float(gr.get("Perc_team") or gr.get("Perc_solo"))
             tag_txt = (
                 f"3件套首选 · {perc_team:.0f}%"
                 if len(gear_sets) == 0 and perc_team
                 else ("3件套首选" if len(gear_sets) == 0 else "备选套装")
             )
-            gear_sets.append(
-                {
-                    "name": zh_set,
-                    "tag": tag_txt,
-                    "three_pc": eff_zh or "匹配干员核心输出/辅助循环的 3 件套方案。",
-                    "icon_local": s_icon,
-                }
+            gs_item: dict[str, Any] = {
+                "name": zh_set,
+                "tag": tag_txt,
+                "three_pc": eff_zh or "匹配干员核心输出/辅助循环的 3 件套方案。",
+                "icon_local": "",
+            }
+            _bind_asset(
+                gs_item,
+                "icon_local",
+                bw_set.get("icon_url", ""),
+                f"assets/shared/gearset_{s_hash}.png",
             )
+            gear_sets.append(gs_item)
 
         # 解析推荐具体 3 件装备散件（如 Gear 字段）
         raw_gear_list = str(gr.get("Gear") or "")
@@ -1496,21 +1565,19 @@ def assemble_endfield_character(
                 continue
             seen_pieces.add(p_name)
             p_hash = hashlib.md5(p_name.encode("utf-8")).hexdigest()[:8]
-            p_icon = _localize_asset(
+            gp_item: dict[str, Any] = {
+                "name": p_name,
+                "slot": p_info.get("slot") or "装备",
+                "set_name": p_info.get("set_name") or zh_set or "散件",
+                "icon_local": "",
+            }
+            _bind_asset(
+                gp_item,
+                "icon_local",
                 p_info.get("icon_url", ""),
                 f"assets/shared/gearpiece_{p_hash}.png",
-                game_paths,
-                proxy=proxy,
-                url_manifest=url_manifest,
             )
-            gear_pieces.append(
-                {
-                    "name": p_name,
-                    "slot": p_info.get("slot") or "装备",
-                    "set_name": p_info.get("set_name") or zh_set or "散件",
-                    "icon_local": p_icon,
-                }
-            )
+            gear_pieces.append(gp_item)
 
     # 词条培养优先级方向（规范化简写避免“攻击”与“攻击力”重复）
     _stat_alias = {"攻击": "攻击力", "生命": "生命值", "防御": "防御力", "暴击": "暴击率"}
@@ -1523,7 +1590,11 @@ def assemble_endfield_character(
             break
 
     # 4 人连携配队
-    global_chars_by_slug = {str(c.get("slug") or ""): c for c in (prydwen_data.get("global_characters") or [])}
+    global_chars_by_slug = {
+        str(c.get("slug") or ""): c
+        for c in (prydwen_data.get("global_characters") or [])
+        if isinstance(c, dict)
+    }
     team_items: list[dict[str, Any]] = []
     seen_team_keys: set[tuple[str, ...]] = set()
 
@@ -1534,13 +1605,6 @@ def assemble_endfield_character(
                 continue
             info = _resolve_operator_info(slug_or_name, dicts, global_chars_by_slug, terms)
             m_sname = re.sub(r'[\\/:*?"<>|]+', "_", info["name"]).strip()
-            av_local = _localize_asset(
-                info["avatar_url"],
-                f"assets/chars/{m_sname}/avatar.png",
-                game_paths,
-                proxy=proxy,
-                url_manifest=url_manifest,
-            )
             wp_zh = ""
             if wp_en:
                 mapped_wp = (dicts.get("wp_en_to_zh") or {}).get(norm_token(wp_en), "")
@@ -1548,14 +1612,14 @@ def assemble_endfield_character(
                     wp_zh = mapped_wp
                 elif has_cjk(wp_en):
                     wp_zh = wp_en
-            resolved_members.append(
-                {
-                    "name": info["name"],
-                    "role": info["role"],
-                    "weapon": wp_zh,
-                    "avatar_local": av_local,
-                }
-            )
+            m_entry: dict[str, Any] = {
+                "name": info["name"],
+                "role": info["role"],
+                "weapon": wp_zh,
+                "avatar_local": "",
+            }
+            _bind_asset(m_entry, "avatar_local", info["avatar_url"], f"assets/chars/{m_sname}/avatar.png")
+            resolved_members.append(m_entry)
 
         # 当前干员置于首位，严格保留最多 4 名队友
         resolved_members.sort(key=lambda m: 0 if m["name"] == char_name else 1)
@@ -1579,6 +1643,8 @@ def assemble_endfield_character(
         )
 
     for idx, t in enumerate(prydwen_data.get("teams") or [], start=1):
+        if not isinstance(t, dict):
+            continue
         members = [
             (str(t.get(f"Member_{i}_Name") or ""), str(t.get(f"Member_{i}_Weapon") or ""))
             for i in range(1, 5)
@@ -1595,7 +1661,7 @@ def assemble_endfield_character(
             break
 
     # 若 teams 为空，优先用 teamSetup，其次用 synergies 组合成 4 人协同编队（如佩丽卡）
-    if not team_items and isinstance(prydwen_data.get("teamSetup"), dict):
+    if not team_items and isinstance(prydwen_data.get("teamSetup"), dict) and prydwen_data["teamSetup"]:
         ts = prydwen_data["teamSetup"]
         members = [
             (str(ts.get(f"Member_{i}_Name") or ""), str(ts.get(f"Member_{i}_Weapon") or ""))
@@ -1605,7 +1671,11 @@ def assemble_endfield_character(
         _add_team(members, "实战轴配队", f"基于{char_name}核心机制构建的 4 人循环阵容。")
 
     if not team_items and prydwen_data.get("synergies"):
-        syn_slugs = [str(s.get("Synergy") or "").strip() for s in prydwen_data["synergies"] if s.get("Synergy")]
+        syn_slugs = [
+            str(s.get("Synergy") or "").strip()
+            for s in prydwen_data["synergies"]
+            if isinstance(s, dict) and s.get("Synergy")
+        ]
         if syn_slugs:
             mates = [(char_name, "")] + [(s, "") for s in syn_slugs[:3]]
             _add_team(mates, "机制协同推荐", "基于属性附着、增幅与连携技触发条件自动组建。")
@@ -1618,43 +1688,29 @@ def assemble_endfield_character(
             continue
         seen_el.add(m_name)
         m_hash = hashlib.md5(m_name.encode("utf-8")).hexdigest()[:8]
-        m_icon = _localize_asset(
-            item_icons.get(m_name, ""),
-            f"assets/shared/mat_{m_hash}.png",
-            game_paths,
-            proxy=proxy,
-            url_manifest=url_manifest,
-        )
-        elite_mats.append(
-            {
-                "name": m_name,
-                "count": 0,
-                "tag": "精英化",
-                "rarity": _infer_material_rarity(m_name),
-                "icon_local": m_icon,
-            }
-        )
+        el_item: dict[str, Any] = {
+            "name": m_name,
+            "count": 0,
+            "tag": "精英化",
+            "rarity": _infer_material_rarity(m_name),
+            "icon_local": "",
+        }
+        _bind_asset(el_item, "icon_local", item_icons.get(m_name, ""), f"assets/shared/mat_{m_hash}.png")
+        elite_mats.append(el_item)
     # 补充页面中通用货币/经验材料
     for std_name, std_tag in (("协议圆盘组", "突破"), ("高级作战记录", "升级"), ("折金票", "货币")):
         if std_name not in seen_el and std_name in item_icons:
             seen_el.add(std_name)
             m_hash = hashlib.md5(std_name.encode("utf-8")).hexdigest()[:8]
-            m_icon = _localize_asset(
-                item_icons.get(std_name, ""),
-                f"assets/shared/mat_{m_hash}.png",
-                game_paths,
-                proxy=proxy,
-                url_manifest=url_manifest,
-            )
-            elite_mats.append(
-                {
-                    "name": std_name,
-                    "count": 0,
-                    "tag": std_tag,
-                    "rarity": _infer_material_rarity(std_name),
-                    "icon_local": m_icon,
-                }
-            )
+            el_item = {
+                "name": std_name,
+                "count": 0,
+                "tag": std_tag,
+                "rarity": _infer_material_rarity(std_name),
+                "icon_local": "",
+            }
+            _bind_asset(el_item, "icon_local", item_icons.get(std_name, ""), f"assets/shared/mat_{m_hash}.png")
+            elite_mats.append(el_item)
 
     mastery_bucket: dict[str, dict[str, Any]] = {}
     for sk_tag, m_list in bwiki_detail.get("mastery_sources") or []:
@@ -1669,23 +1725,18 @@ def assemble_endfield_character(
         m_tags = info["tags"]
         tag_label = "全技能专精" if len(m_tags) >= 4 else "·".join(m_tags[:2])
         m_hash = hashlib.md5(m_name.encode("utf-8")).hexdigest()[:8]
-        m_icon = _localize_asset(
-            item_icons.get(m_name, ""),
-            f"assets/shared/mat_{m_hash}.png",
-            game_paths,
-            proxy=proxy,
-            url_manifest=url_manifest,
-        )
-        mastery_mats.append(
-            {
-                "name": m_name,
-                "count": 0,
-                "tag": tag_label,
-                "rarity": _infer_material_rarity(m_name),
-                "icon_local": m_icon,
-            }
-        )
+        mt_item: dict[str, Any] = {
+            "name": m_name,
+            "count": 0,
+            "tag": tag_label,
+            "rarity": _infer_material_rarity(m_name),
+            "icon_local": "",
+        }
+        _bind_asset(mt_item, "icon_local", item_icons.get(m_name, ""), f"assets/shared/mat_{m_hash}.png")
+        mastery_mats.append(mt_item)
     mastery_mats.sort(key=lambda x: (-int(x.get("rarity") or 4), x["name"]))
+
+    localizer.flush(save_manifest=(url_manifest is None))
 
     fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     card_json: dict[str, Any] = {
@@ -1712,10 +1763,10 @@ def assemble_endfield_character(
             "sub_stat": sub_stat,
             "role_tags": role_tags,
             "role_comment": role_comment,
-            "portrait_local": portrait_local,
-            "avatar_local": avatar_local,
-            "element_icon_local": element_icon_local,
-            "class_icon_local": class_icon_local,
+            "portrait_local": char_assets.get("portrait_local", ""),
+            "avatar_local": char_assets.get("avatar_local", ""),
+            "element_icon_local": char_assets.get("element_icon_local", ""),
+            "class_icon_local": char_assets.get("class_icon_local", ""),
             "potentials": potentials,
             "potential_summary": potential_summary,
         },
@@ -1750,9 +1801,6 @@ def assemble_endfield_character(
             "summary_note": "注：材料按 BWIKI 干员图鉴精英化及技能专精所需地图/副本素材汇总。",
         },
     }
-
-    if manifest_path is not None and url_manifest is not None:
-        save_url_manifest(manifest_path, url_manifest)
 
     quality_issues = evaluate_card_quality("endfield", card_json)
     card_json["meta"]["quality_issues"] = quality_issues

@@ -13,7 +13,13 @@ from typing import Any
 
 from PIL import Image
 
-from ...dict_cache import load_url_manifest, should_redownload_asset, update_url_manifest_entry
+from ...dict_cache import (
+    load_url_manifest,
+    save_url_manifest,
+    seed_url_manifest_entry,
+    should_redownload_asset,
+    update_url_manifest_entry,
+)
 from ...paths import DEFAULT_GAME_ID, GameRuntimePaths, RuntimePaths, get_runtime_paths
 from ...quality import evaluate_card_quality
 
@@ -183,7 +189,15 @@ def download_image(
     manifest_path = base_dir / "assets" / ".url_manifest.json"
     manifest = load_url_manifest(manifest_path)
 
-    if should_redownload_asset(target_path, url, manifest, rel_key):
+    redownload_if_untracked = "portrait" in target_path.name
+    downloaded = False
+    if should_redownload_asset(
+        target_path,
+        url,
+        manifest,
+        rel_key,
+        redownload_if_untracked=redownload_if_untracked,
+    ):
         try:
             resp = context.request.get(
                 url,
@@ -205,6 +219,7 @@ def download_image(
                 tmp_path.write_bytes(resp.body())
                 tmp_path.replace(target_path)
                 update_url_manifest_entry(manifest_path, manifest, rel_key, url)
+                downloaded = True
         except Exception as e:
             print(f"  [WARN] Image download failed ({url}): {e}")
             if not (target_path.exists() and target_path.stat().st_size > 0):
@@ -219,6 +234,10 @@ def download_image(
         print(f"  [WARN] Invalid image {target_path}: {e}")
         target_path.unlink(missing_ok=True)
         return "", None
+
+    if not downloaded and rel_key not in manifest:
+        seed_url_manifest_entry(manifest, rel_key, url)
+        save_url_manifest(manifest_path, manifest)
 
     rel = target_path.resolve().relative_to(base_dir).as_posix()
     return rel, size
