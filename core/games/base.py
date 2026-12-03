@@ -9,7 +9,8 @@ from typing import Any, ClassVar
 
 from ..aliases import AliasResolver
 from ..models import CatalogEntry, ReadinessResult
-from ..paths import ALIASES_PATH, DEFAULT_GAME_ID, TEMPLATES_DIR, GameRuntimePaths
+from ..paths import ALIASES_PATH, DEFAULT_GAME_ID, TEMPLATES_DIR, GameRuntimePaths, RuntimePaths
+from ..quality import evaluate_card_quality
 
 
 class BaseGameAdapter(ABC):
@@ -23,20 +24,40 @@ class BaseGameAdapter(ABC):
     default_theme_rgb: ClassVar[str] = "243, 210, 107"
     schema_version: ClassVar[int] = 2
 
-    def get_aliases_paths(self) -> list[Path]:
-        """返回该游戏内置别名 JSON 路径列表（子类目录优先，鸣潮兼容 root data/aliases.json）。"""
+    def get_aliases_paths(
+        self,
+        *,
+        runtime_paths: RuntimePaths | GameRuntimePaths | None = None,
+    ) -> list[Path]:
+        """返回别名路径列表（低->高优先级：i18n_terms 英文表 -> 内置 aliases.json -> 运行时 overrides 别名）。"""
         mod_file = inspect.getfile(type(self))
-        local_aliases = Path(mod_file).resolve().parent / "aliases.json"
+        adapter_dir = Path(mod_file).resolve().parent
+        i18n_terms = adapter_dir / "i18n_terms.json"
+        local_aliases = adapter_dir / "aliases.json"
         paths: list[Path] = []
+        if i18n_terms.is_file():
+            paths.append(i18n_terms)
         if self.game_id == DEFAULT_GAME_ID and ALIASES_PATH.is_file():
             paths.append(ALIASES_PATH)
         if local_aliases.is_file() and local_aliases not in paths:
             paths.append(local_aliases)
+
+        if runtime_paths is not None:
+            if isinstance(runtime_paths, GameRuntimePaths):
+                rt_aliases = runtime_paths.overrides_dir / "aliases.json"
+            else:
+                rt_aliases = runtime_paths.overrides_dir / self.game_id / "aliases.json"
+            if rt_aliases.is_file() and rt_aliases not in paths:
+                paths.append(rt_aliases)
         return paths
 
-    def get_resolver(self) -> AliasResolver:
+    def get_resolver(
+        self,
+        *,
+        runtime_paths: RuntimePaths | GameRuntimePaths | None = None,
+    ) -> AliasResolver:
         """构造绑定当前游戏作用域别名表的 AliasResolver。"""
-        return AliasResolver(self.get_aliases_paths())
+        return AliasResolver(self.get_aliases_paths(runtime_paths=runtime_paths))
 
     def get_template_path(self) -> Path:
         """返回当前游戏对应的 Jinja2 HTML 卡片模板路径。"""
@@ -79,3 +100,7 @@ class BaseGameAdapter(ABC):
     @abstractmethod
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         """攻略就绪门控：判断角色攻略核心字段是否齐备，可用于自动推送。"""
+
+    def evaluate_quality(self, char_json: dict[str, Any]) -> list[str]:
+        """统一卡片质量校验钩子：检测英文泄漏、降级标记与关键信息缺失。"""
+        return evaluate_card_quality(self.game_id, char_json)

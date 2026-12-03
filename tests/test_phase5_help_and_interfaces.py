@@ -138,7 +138,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.1.5")
+            self.assertEqual(health["version"], "v2.2.0")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 
@@ -453,6 +453,41 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                     self.assertEqual(len(res_off), 1)
                     self.assertEqual(res_off[0][0], "plain")
                     self.assertEqual(sync_calls, [])
+
+                # 7. 动态自然语言正则（含模拟未来新增游戏）+ 蕾米前缀匹配/歧义提示
+                plugin.enable_on_demand_sync = True
+                self.assertIsNotNone(main_mod.MULTI_QUERY_PATTERN.search("明日方舟终末地 佩丽卡 一图流"))
+
+                class _FakeFutureAdapter:
+                    game_id = "new_future_rpg"
+                    display_name = "星穹幻想"
+                    aliases = ("星穹", "xqhx")
+
+                dyn_pat = main_mod._build_multi_query_pattern([*plugin.adapters, _FakeFutureAdapter()])
+                self.assertIsNotNone(dyn_pat.search("星穹幻想 角色甲 一图流"))
+
+                gp_zzz = plugin.paths.for_game("zzz")
+                (gp_zzz.cards_dir / "蕾米埃尔·丹.png").write_bytes(b"REMI-PNG")
+                (gp_zzz.chars_dir / "蕾米埃尔·丹.json").write_text(
+                    json.dumps({"character": {"name": "蕾米埃尔·丹", "en_name": "REMIELLE"}}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                for q_msg in ("绝区零 蕾米 一图流", "/card 蕾米", "/card zzz remielle"):
+                    ev_r = _FakeEvent(umo="group:1", message_str=q_msg)
+                    fn = plugin.on_game_card_query if q_msg.endswith("一图流") else plugin.on_card_direct_query
+                    res_r = _collect_async_gen(fn(ev_r))
+                    self.assertEqual(res_r[0][0], "image")
+                    self.assertTrue(res_r[0][1].endswith("蕾米埃尔·丹.png"))
+
+                # 未设别名的本地歧义前缀只提示候选，不拉起同步
+                (gp_zzz.cards_dir / "阿尔法·贝塔.png").write_bytes(b"ALPHA-PNG")
+                (gp_zzz.cards_dir / "阿尔托·莉亚.png").write_bytes(b"ALTO-PNG")
+                sync_calls.clear()
+                ev_amb = _FakeEvent(umo="group:1", message_str="绝区零 阿尔 一图流")
+                res_amb = _collect_async_gen(plugin.on_game_card_query(ev_amb))
+                self.assertEqual(res_amb[0][0], "plain")
+                self.assertIn("找到多个相似角色", res_amb[0][1])
+                self.assertEqual(sync_calls, [])
             finally:
                 sys.modules.pop("game_card_main_p5_ondemand", None)
                 _restore_modules(saved_mods)

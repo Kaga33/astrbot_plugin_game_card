@@ -292,7 +292,7 @@ def render_local_cards(
     adapter, resolved_tpl, tpl_path = _resolve_adapter_and_template(game_id, template_name)
     template_hash = get_template_hash(tpl_path)
     jinja_env = create_jinja_env()
-    resolver = adapter.get_resolver() if adapter is not None else AliasResolver()
+    resolver = adapter.get_resolver(runtime_paths=root_paths) if adapter is not None else AliasResolver()
 
     json_files = sorted(game_paths.chars_dir.glob("*.json"))
     if char_names:

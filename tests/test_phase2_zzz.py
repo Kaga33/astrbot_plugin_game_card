@@ -19,12 +19,16 @@ from core import (
     get_template_hash,
     resolve_game_id,
 )
+from core.games.zzz.adapter import is_zzz_char_missing_data
 from core.games.zzz.sources import (
+    _format_engine_substat,
+    _localize_asset,
     _resolve_prydwen_slug,
     assemble_zzz_character,
     build_en_zh_dictionaries,
     build_zzz_kb_markdown,
     fetch_hoyowiki_agent_detail,
+    fetch_hoyowiki_dictionaries,
     load_i18n_terms,
     parse_hoyowiki_agent_detail,
     parse_obc_catalog,
@@ -32,7 +36,8 @@ from core.games.zzz.sources import (
     parse_prydwen_rsc,
     translate_stat_expr,
 )
-from core.paths import TEMPLATES_DIR
+from core.dict_cache import should_preserve_existing_card
+from core.paths import TEMPLATES_DIR, RuntimePaths
 
 
 def _obc_fixture() -> dict:
@@ -802,6 +807,143 @@ class TestPhase2Zzz(unittest.TestCase):
         self.assertEqual(len(card_json["teams"]["items"]), 1)
         self.assertEqual([m["name"] for m in card_json["teams"]["items"][0]["members"]], ["挽昼", "知更鸟", "苍角"])
         self.assertIn("可替换位", card_json["teams"]["items"][0]["note"])
+
+    def test_stat_phrases_dict_cache_quality_gate_asset_refresh_and_smart_matching(self) -> None:
+        terms = load_i18n_terms()
+        # 1. Attack 25 -> 攻击力% 25%，in statscreen / Lumen DMG% 无英文残片
+        self.assertEqual(
+            _format_engine_substat({"stat": "Attack", "max_special": 25}, terms),
+            "攻击力% 25%",
+        )
+        self.assertEqual(
+            translate_stat_expr("ATK% (Until 4000 in statscreen) > Anomaly Proficiency > PEN", terms),
+            "攻击力% (达4000 面板) > 异常精通 > 穿透值",
+        )
+        self.assertEqual(translate_stat_expr("Lumen DMG% = ATK%", terms), "流明属性伤害% = 攻击力%")
+
+        # 2. HoYoWiki 词典分栏目容错 + 磁盘缓存回退 + 双缺失 Fail-Fast
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache" / "hoyowiki_dicts.json"
+            fixture_lists = _hoyo_lists_fixture()
+
+            def _ok_menu(mid, lang, **_kw):
+                key_map = {"8": "agents", "11": "w_engines", "12": "drive_discs", "14": "materials", "15": "bangboos"}
+                lang_k = "en" if lang == "en-us" else "zh"
+                return list(fixture_lists[key_map[str(mid)]][lang_k])
+
+            with mock.patch("core.games.zzz.sources.fetch_hoyowiki_menu", side_effect=_ok_menu):
+                loaded = fetch_hoyowiki_dictionaries(cache_path=cache_path)
+            self.assertTrue(cache_path.is_file())
+            self.assertEqual(len(loaded["w_engines"]["zh"]), 2)
+
+            # 在线全部失败时回退使用缓存
+            with mock.patch("core.games.zzz.sources.fetch_hoyowiki_menu", side_effect=RuntimeError("timeout")):
+                fallback_loaded = fetch_hoyowiki_dictionaries(cache_path=cache_path)
+            self.assertEqual(len(fallback_loaded["agents"]["en"]), 3)
+
+            # 无缓存且在线失败时 Fail-Fast 抛错
+            with mock.patch("core.games.zzz.sources.fetch_hoyowiki_menu", side_effect=RuntimeError("timeout")):
+                with self.assertRaises(RuntimeError):
+                    fetch_hoyowiki_dictionaries(cache_path=Path(tmp) / "missing.json")
+
+            # 3. 驱动盘未命中中文时不泄漏 Prydwen 英文长句，且残次卡片被质量门控拦截
+            obc = parse_obc_catalog(_obc_fixture())
+            empty_dicts = build_en_zh_dictionaries({}, obc, terms)
+            prydwen_bad = {
+                "character": {"name": "Remielle", "rarity": "S", "element": "Lumen", "style": "Anomaly"},
+                "engineBuilds": [{"Engine": "Ode of Resurrected Wings", "Dupes": 1, "Percentage_top": "100%"}],
+                "diskBuilds": [{"Set": "Feathered Fate", "Percentage": "100%", "Set_small_1": "Freedom Blues"}],
+                "statBuilds": [{"Disk_4": "Anomaly Proficiency", "Disk_5": "ATK%", "Disk_6": "ATK%"}],
+                "teams": [{"Member_1": "remielle", "Member_2": "miyabi", "Member_3": "soukaku"}],
+                "global_drive_sets": [
+                    {
+                        "name": "Feathered Fate",
+                        "piece_2": "Anomaly Proficiency +30",
+                        "piece_4": "When the equipper enters the battlefield, gain 20% DMG.",
+                    }
+                ],
+                "global_engines": [],
+                "global_characters": [],
+            }
+            bad_json, _ = assemble_zzz_character(
+                {"content_id": "2299", "name": "蕾米埃尔·丹", "rarity_grade": "S", "element": "流明", "specialty": "异常"},
+                {},
+                prydwen_bad,
+                None,
+                empty_dicts,
+                terms,
+                template_hash="h_bad",
+            )
+            self.assertEqual(bad_json["drive_discs"]["four_pc"][0]["four_pc"], "")
+            self.assertTrue(bad_json["meta"]["degraded"])
+            self.assertTrue(bad_json["meta"]["quality_issues"])
+            zzz = get_adapter("zzz")
+            self.assertFalse(zzz.check_guide_readiness(bad_json).ready)
+            bad_path = Path(tmp) / "bad.json"
+            bad_path.write_text(json.dumps(bad_json, ensure_ascii=False), encoding="utf-8")
+            self.assertTrue(is_zzz_char_missing_data(bad_path, "h_bad"))
+
+            good_json = {"meta": {"degraded": False, "quality_issues": []}}
+            self.assertTrue(should_preserve_existing_card(good_json, bad_json))
+
+            # 4. 资产 URL 变更自动覆盖更新（不再被旧图锁死）
+            gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+            gp.ensure_dirs()
+            import io
+            from PIL import Image
+
+            def _make_png_bytes(color):
+                buf = io.BytesIO()
+                Image.new("RGBA", (8, 8), color).save(buf, format="PNG")
+                return buf.getvalue()
+
+            class _FakeResp:
+                def __init__(self, payload: bytes):
+                    self._p = payload
+                def read(self):
+                    return self._p
+                def __enter__(self):
+                    return self
+                def __exit__(self, *_a):
+                    return False
+
+            class _FakeOpener:
+                def __init__(self):
+                    self.calls = 0
+                def open(self, req, timeout=20.0):
+                    self.calls += 1
+                    return _FakeResp(_make_png_bytes((255, 0, 0, 255) if self.calls == 1 else (0, 255, 0, 255)))
+
+            fake_opener = _FakeOpener()
+            with mock.patch("core.games.zzz.sources.build_opener", return_value=fake_opener):
+                _localize_asset("https://example.com/thumb.png", "assets/chars/test/stand.png", gp)
+                _localize_asset("https://example.com/thumb.png", "assets/chars/test/stand.png", gp)
+                self.assertEqual(fake_opener.calls, 1)
+                _localize_asset("https://example.com/official_full.png", "assets/chars/test/stand.png", gp)
+                self.assertEqual(fake_opener.calls, 2)
+
+            # 5. 多级智能匹配：蕾米 / remielle / 未来新角色零人工别名 + 歧义只提示不乱猜
+            (gp.cards_dir / "蕾米埃尔·丹.png").write_bytes(b"PNG-REMI")
+            (gp.chars_dir / "蕾米埃尔·丹.json").write_text(
+                json.dumps({"character": {"name": "蕾米埃尔·丹", "en_name": "REMIELLE"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (gp.cards_dir / "阿尔法·贝塔.png").write_bytes(b"PNG-ALPHA")
+            (gp.chars_dir / "阿尔法·贝塔.json").write_text(
+                json.dumps({"character": {"name": "阿尔法·贝塔", "en_name": "ALPHA"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            resolver = zzz.get_resolver()
+            self.assertEqual(resolver.resolve_card_match("蕾米", gp.cards_dir)[0], "蕾米埃尔·丹")
+            self.assertEqual(resolver.resolve_card_match("remielle", gp.cards_dir)[0], "蕾米埃尔·丹")
+            self.assertEqual(resolver.resolve_card_match("阿尔", gp.cards_dir)[0], "阿尔法·贝塔")
+            self.assertEqual(resolver.resolve_card_match("alpha", gp.cards_dir)[0], "阿尔法·贝塔")
+
+            # 新增同前缀角色制造歧义：仅返回 ambiguous 列表而不误命中
+            (gp.cards_dir / "阿尔托·莉亚.png").write_bytes(b"PNG-ALT")
+            canon, hit_p, amb = resolver.resolve_card_match("阿尔", gp.cards_dir)
+            self.assertIsNone(hit_p)
+            self.assertEqual(set(amb), {"阿尔法·贝塔", "阿尔托·莉亚"})
 
 
 if __name__ == "__main__":

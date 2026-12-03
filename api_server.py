@@ -101,7 +101,7 @@ def dispatch_api_request(
             return HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", _json_bytes({"error": str(e)}), {}
 
         gp = paths.for_game(adapter.game_id)
-        resolver = adapter.get_resolver()
+        resolver = adapter.get_resolver(runtime_paths=paths)
         return (
             HTTPStatus.OK,
             "application/json; charset=utf-8",

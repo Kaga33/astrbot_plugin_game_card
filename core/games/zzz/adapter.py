@@ -11,8 +11,10 @@ from typing import Any, ClassVar
 from playwright.sync_api import sync_playwright
 
 from ...aliases import normalize_key, safe_filename
+from ...dict_cache import should_preserve_existing_card
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, get_runtime_paths
+from ...quality import evaluate_card_quality
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -54,6 +56,8 @@ def is_zzz_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
     if not (dd.get("four_pc") or dd.get("main_stats")):
         return True
     if not (data.get("teams") or {}).get("items"):
+        return True
+    if evaluate_card_quality("zzz", data):
         return True
     return False
 
@@ -111,6 +115,10 @@ class ZzzAdapter(BaseGameAdapter):
         if not has_team:
             missing.append("teams")
 
+        for issue in self.evaluate_quality(char_json):
+            if issue not in missing:
+                missing.append(issue)
+
         return ReadinessResult(ready=len(missing) == 0, missing_fields=missing)
 
     def sync_all(
@@ -154,12 +162,11 @@ class ZzzAdapter(BaseGameAdapter):
         agents = obc_catalog.get("agents") or []
         print(f"[INIT] Discovered {len(agents)} ZZZ agents in OBC catalog.")
 
-        hoyo_lists: dict[str, dict[str, list[dict[str, Any]]]] = {}
-        try:
-            print("[INIT] Fetching HoYoWiki EN/ZH dictionaries...")
-            hoyo_lists = fetch_hoyowiki_dictionaries(proxy=proxy)
-        except Exception as e:
-            print(f"[WARN] HoYoWiki dictionary fetch failed (fallback active): {e}")
+        print("[INIT] Fetching HoYoWiki EN/ZH dictionaries...")
+        hoyo_lists = fetch_hoyowiki_dictionaries(
+            proxy=proxy,
+            cache_path=game_paths.data_dir / "cache" / "hoyowiki_dicts.json",
+        )
 
         dicts = build_en_zh_dictionaries(hoyo_lists, obc_catalog, terms)
 
@@ -171,17 +178,21 @@ class ZzzAdapter(BaseGameAdapter):
         except Exception as e:
             print(f"[WARN] Prydwen catalog fetch failed (fallback active): {e}")
 
-        resolver = self.get_resolver()
-        wanted_norm: set[str] = set()
-        if chars:
-            for c in chars:
-                if c and c.strip():
-                    wanted_norm.add(normalize_key(c))
-                    wanted_norm.add(normalize_key(resolver.resolve_name(c)))
-
+        resolver = self.get_resolver(runtime_paths=root_paths)
         targets = agents
-        if wanted_norm:
-            targets = [a for a in targets if normalize_key(a.get("name", "")) in wanted_norm]
+        if chars:
+            all_names = [str(a.get("name") or "") for a in agents if a.get("name")]
+            matched_norms: set[str] = set()
+            for c in chars:
+                if not c or not c.strip():
+                    continue
+                res = resolver.match_candidates(c, all_names, allow_prefix=True, allow_substring=False)
+                if res.canonical:
+                    matched_norms.add(normalize_key(res.canonical))
+                else:
+                    matched_norms.add(normalize_key(c))
+                    matched_norms.add(normalize_key(resolver.resolve_name(c)))
+            targets = [a for a in targets if normalize_key(a.get("name", "")) in matched_norms]
         if fix_missing:
             targets = [
                 a
@@ -287,6 +298,22 @@ class ZzzAdapter(BaseGameAdapter):
                         )
                         if (char_json.get("meta") or {}).get("overrides_applied"):
                             kb_md = build_zzz_kb_markdown(char_json)
+                            issues = self.evaluate_quality(char_json)
+                            char_json.setdefault("meta", {})["quality_issues"] = issues
+                            char_json["meta"]["degraded"] = bool(issues)
+
+                        old_json: dict[str, Any] | None = None
+                        if json_path.is_file() and json_path.stat().st_size > 0:
+                            try:
+                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
+                                if isinstance(loaded_old, dict):
+                                    old_json = loaded_old
+                            except Exception:
+                                old_json = None
+                        if should_preserve_existing_card(old_json, char_json):
+                            raise RuntimeError(
+                                f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
+                            )
 
                         json_path.write_text(json.dumps(char_json, ensure_ascii=False, indent=2), encoding="utf-8")
                         md_path.write_text(kb_md, encoding="utf-8")
@@ -334,10 +361,17 @@ class ZzzAdapter(BaseGameAdapter):
         """根据绝区零代理人名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取生成。"""
         root_paths = get_runtime_paths(data_dir)
         game_paths = root_paths.for_game(self.game_id)
-        resolver = self.get_resolver()
-        canonical, card_path = resolver.resolve_card_path(raw_name, cards_dir=game_paths.cards_dir)
+        resolver = self.get_resolver(runtime_paths=root_paths)
+        canonical, card_path, ambiguous = resolver.resolve_card_match(
+            raw_name,
+            cards_dir=game_paths.cards_dir,
+            allow_prefix=True,
+            allow_substring=True,
+        )
         if not canonical:
             raise ValueError("角色名不能为空")
+        if ambiguous:
+            raise ValueError(f"匹配到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。")
 
         if force_sync:
             if not allow_online_sync:
@@ -351,7 +385,14 @@ class ZzzAdapter(BaseGameAdapter):
         if not force_render and card_path is not None:
             return canonical, card_path
 
-        json_name, json_path = resolver.resolve_json_path(canonical, data_chars_dir=game_paths.chars_dir)
+        json_name, json_path, j_amb = resolver.resolve_json_match(
+            canonical,
+            data_chars_dir=game_paths.chars_dir,
+            allow_prefix=True,
+            allow_substring=True,
+        )
+        if j_amb:
+            raise ValueError(f"匹配到多个相似角色：{'、'.join(j_amb)}，请补充更完整的角色名。")
         if json_path is not None:
             target_png = game_paths.cards_dir / f"{json_path.stem}.png"
             render_single_json(

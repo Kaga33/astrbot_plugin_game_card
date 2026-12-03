@@ -12,6 +12,7 @@ from typing import Any, ClassVar
 from playwright.sync_api import sync_playwright
 
 from ...aliases import normalize_key, safe_filename
+from ...dict_cache import should_preserve_existing_card
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import (
     DEFAULT_GAME_ID,
@@ -163,6 +164,10 @@ class WutheringWavesAdapter(BaseGameAdapter):
         if not has_team:
             missing.append("teams")
 
+        for issue in self.evaluate_quality(char_json):
+            if issue not in missing:
+                missing.append(issue)
+
         return ReadinessResult(ready=len(missing) == 0, missing_fields=missing)
 
     def sync_all(
@@ -201,13 +206,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
             return stats
 
         jinja_env = create_jinja_env(TEMPLATES_DIR)
-        resolver = self.get_resolver()
-        wanted_norm: set[str] = set()
-        if chars:
-            for c in chars:
-                if c and c.strip():
-                    wanted_norm.add(normalize_key(c))
-                    wanted_norm.add(normalize_key(resolver.resolve_name(c)))
+        resolver = self.get_resolver(runtime_paths=root_paths)
 
         launch_kwargs: dict[str, Any] = {"headless": True}
         if proxy:
@@ -265,8 +264,19 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 print(f"[INIT] Cached {len(weapon_records)} weapons.")
 
                 targets = resonator_records
-                if wanted_norm:
-                    targets = [r for r in targets if normalize_key(r.get("name", "")) in wanted_norm]
+                if chars:
+                    all_names = [str(r.get("name") or "") for r in resonator_records if r.get("name")]
+                    matched_norms: set[str] = set()
+                    for c in chars:
+                        if not c or not c.strip():
+                            continue
+                        res = resolver.match_candidates(c, all_names, allow_prefix=True, allow_substring=False)
+                        if res.canonical:
+                            matched_norms.add(normalize_key(res.canonical))
+                        else:
+                            matched_norms.add(normalize_key(c))
+                            matched_norms.add(normalize_key(resolver.resolve_name(c)))
+                    targets = [r for r in targets if normalize_key(r.get("name", "")) in matched_norms]
                 if fix_missing:
                     targets = [
                         r
@@ -327,6 +337,23 @@ class WutheringWavesAdapter(BaseGameAdapter):
                             name,
                             runtime_overrides_dir=root_paths.overrides_dir,
                         )
+                        issues = self.evaluate_quality(char_json)
+                        char_json.setdefault("meta", {})["quality_issues"] = issues
+                        char_json["meta"]["degraded"] = bool(issues)
+
+                        old_json: dict[str, Any] | None = None
+                        if json_path.is_file() and json_path.stat().st_size > 0:
+                            try:
+                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
+                                if isinstance(loaded_old, dict):
+                                    old_json = loaded_old
+                            except Exception:
+                                old_json = None
+                        if should_preserve_existing_card(old_json, char_json):
+                            raise RuntimeError(
+                                f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
+                            )
+
                         json_path.write_text(json.dumps(char_json, ensure_ascii=False, indent=2), encoding="utf-8")
                         md_path.write_text(kb_md, encoding="utf-8")
                         pw, ph = render_card_png(
@@ -375,10 +402,17 @@ class WutheringWavesAdapter(BaseGameAdapter):
         """根据角色名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取生成。"""
         root_paths = get_runtime_paths(data_dir)
         game_paths = root_paths.for_game(self.game_id)
-        resolver = self.get_resolver()
-        canonical, card_path = resolver.resolve_card_path(raw_name, cards_dir=game_paths.cards_dir)
+        resolver = self.get_resolver(runtime_paths=root_paths)
+        canonical, card_path, ambiguous = resolver.resolve_card_match(
+            raw_name,
+            cards_dir=game_paths.cards_dir,
+            allow_prefix=True,
+            allow_substring=True,
+        )
         if not canonical:
             raise ValueError("角色名不能为空")
+        if ambiguous:
+            raise ValueError(f"匹配到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。")
 
         if force_sync:
             if not allow_online_sync:
@@ -392,7 +426,14 @@ class WutheringWavesAdapter(BaseGameAdapter):
         if not force_render and card_path is not None:
             return canonical, card_path
 
-        json_name, json_path = resolver.resolve_json_path(canonical, data_chars_dir=game_paths.chars_dir)
+        json_name, json_path, j_amb = resolver.resolve_json_match(
+            canonical,
+            data_chars_dir=game_paths.chars_dir,
+            allow_prefix=True,
+            allow_substring=True,
+        )
+        if j_amb:
+            raise ValueError(f"匹配到多个相似角色：{'、'.join(j_amb)}，请补充更完整的角色名。")
         if json_path is not None:
             target_png = game_paths.cards_dir / f"{json_path.stem}.png"
             render_single_json(

@@ -17,7 +17,16 @@ from typing import Any
 
 from PIL import Image
 
+from ...dict_cache import (
+    load_cached_dict,
+    load_url_manifest,
+    save_cached_dict,
+    save_url_manifest,
+    should_redownload_asset,
+    update_url_manifest_entry,
+)
 from ...paths import GameRuntimePaths
+from ...quality import evaluate_card_quality, has_cjk
 
 BWIKI_API_URL = "https://wiki.biligame.com/zmd/api.php"
 BWIKI_REFERER = "https://wiki.biligame.com/zmd/"
@@ -480,6 +489,55 @@ def fetch_bwiki_gear_index(*, proxy: str | None = None, timeout: float = 20.0) -
     return parse_bwiki_gear_index(html)
 
 
+def fetch_bwiki_dictionaries(
+    *,
+    proxy: str | None = None,
+    timeout: float = 20.0,
+    cache_path: Path | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """拉取 BWIKI 终末地武器与装备词典，支持分项容错、磁盘缓存回退与双缺失熔断。"""
+    cached = load_cached_dict(cache_path) if cache_path is not None else None
+    cached_weapons = (cached or {}).get("weapons") if isinstance((cached or {}).get("weapons"), list) else []
+    cached_gear = (cached or {}).get("gear") if isinstance((cached or {}).get("gear"), dict) else {}
+
+    weapons: list[dict[str, Any]] = []
+    gear: dict[str, Any] = {}
+    fetched_any = False
+
+    try:
+        weapons = fetch_bwiki_weapons_index(proxy=proxy, timeout=timeout)
+        if weapons:
+            fetched_any = True
+    except Exception as exc:
+        print(f"[WARN] BWIKI weapons index failed: {exc}")
+    if not weapons:
+        weapons = list(cached_weapons)
+
+    try:
+        gear = fetch_bwiki_gear_index(proxy=proxy, timeout=timeout)
+        if gear and (gear.get("sets_by_name") or gear.get("pieces_by_name")):
+            fetched_any = True
+        else:
+            gear = {}
+    except Exception as exc:
+        print(f"[WARN] BWIKI gear index failed: {exc}")
+    if not gear:
+        gear = dict(cached_gear)
+
+    if cache_path is not None and fetched_any:
+        try:
+            save_cached_dict(cache_path, {"weapons": weapons, "gear": gear})
+        except Exception as exc:
+            print(f"[WARN] Save Endfield BWIKI dictionary cache failed: {exc}")
+
+    if not weapons or not gear:
+        missing = [name for name, val in (("weapons", weapons), ("gear", gear)) if not val]
+        raise RuntimeError(
+            f"BWIKI 终末地关键词典缺失（{', '.join(missing)}）且无可用本地缓存，中止同步以防产出英文残次卡片"
+        )
+    return weapons, gear
+
+
 def _extract_operator_template_fields(wikitext: str) -> dict[str, str]:
     """按行首 |key= 切分 {{干员|...}} 模板，正确保留跨行描述字段。"""
     fields: dict[str, str] = {}
@@ -805,6 +863,14 @@ def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
     text = re.sub(r"\s*>=\s*", " ≥ ", text)
     text = re.sub(r"\s*>\s*", " > ", text)
     text = re.sub(r"\s*=\s*", " = ", text)
+    text = re.sub(r"\(\s*Until\s+([^)]+)\)", r"(达\1)", text, flags=re.I)
+    for en_p, zh_p in (
+        ("in statscreen", "面板"),
+        ("in combat", "局内"),
+        ("before combat", "进战前"),
+        ("if needed", "按需"),
+    ):
+        text = re.sub(r"(?<![A-Za-z])" + re.escape(en_p) + r"(?![A-Za-z])", zh_p, text, flags=re.I)
     for en_key in sorted(stat_map.keys(), key=len, reverse=True):
         zh_val = stat_map[en_key]
         pattern = re.compile(r"(?<![A-Za-z])" + re.escape(en_key) + r"(?![A-Za-z%])", re.I)
@@ -959,10 +1025,11 @@ def _download_image_png(
     referer: str = BWIKI_REFERER,
     proxy: str | None = None,
     timeout: float = 20.0,
+    force: bool = False,
 ) -> bool:
     if not url and not fallback_url:
         return False
-    if dest_path.is_file() and dest_path.stat().st_size > 0:
+    if not force and dest_path.is_file() and dest_path.stat().st_size > 0:
         return True
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     opener = build_opener(proxy)
@@ -974,10 +1041,12 @@ def _download_image_png(
             )
             with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read()
+            tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
             with Image.open(io.BytesIO(raw)) as im:
                 if im.mode not in ("RGB", "RGBA"):
                     im = im.convert("RGBA")
-                im.save(dest_path, format="PNG")
+                im.save(tmp_path, format="PNG")
+            tmp_path.replace(dest_path)
             if dest_path.is_file() and dest_path.stat().st_size > 0:
                 return True
         except Exception:
@@ -992,19 +1061,34 @@ def _localize_asset(
     *,
     prefer_full: bool = False,
     proxy: str | None = None,
+    url_manifest: dict[str, str] | None = None,
 ) -> str:
     if not url or game_paths is None:
         return ""
     primary, fallback = _upgrade_bwiki_thumb_url(url, prefer_full=prefer_full)
     dest = game_paths.data_dir / rel_path
+    manifest_path = game_paths.assets_dir / ".url_manifest.json"
+    local_manifest = url_manifest if url_manifest is not None else load_url_manifest(manifest_path)
+    need_download = should_redownload_asset(dest, primary, local_manifest, rel_path)
     ok = _download_image_png(
         primary,
         dest,
         fallback_url=fallback if fallback != primary else "",
         referer=_asset_referer(primary),
         proxy=proxy,
+        force=need_download,
     )
-    return rel_path if ok else ""
+    if ok:
+        update_url_manifest_entry(
+            None if url_manifest is not None else manifest_path,
+            local_manifest,
+            rel_path,
+            primary,
+        )
+        return rel_path
+    if dest.is_file() and dest.stat().st_size > 0:
+        return rel_path
+    return ""
 
 
 def _infer_material_rarity(name: str) -> int:
@@ -1071,6 +1155,8 @@ def assemble_endfield_character(
     """零 Token 合并 Layer A (BWIKI) + Layer B (Prydwen) 数据为终末地标准 JSON 与 KB Markdown。"""
     bwiki_detail = bwiki_detail or {}
     prydwen_data = prydwen_data or {}
+    manifest_path = (game_paths.assets_dir / ".url_manifest.json") if game_paths is not None else None
+    url_manifest: dict[str, str] | None = load_url_manifest(manifest_path) if manifest_path is not None else None
 
     char_name = clean_cjk_name(bwiki_detail.get("name") or catalog_op.get("name") or "")
     sname = re.sub(r'[\\/:*?"<>|]+', "_", char_name).strip()
@@ -1131,8 +1217,8 @@ def assemble_endfield_character(
     )
     avatar_url = catalog_op.get("icon_url") or str(p_char.get("thumbnailUrl") or "") or portrait_url
 
-    portrait_local = _localize_asset(portrait_url, f"assets/chars/{sname}/portrait.png", game_paths, proxy=proxy)
-    avatar_local = _localize_asset(avatar_url, f"assets/chars/{sname}/avatar.png", game_paths, proxy=proxy)
+    portrait_local = _localize_asset(portrait_url, f"assets/chars/{sname}/portrait.png", game_paths, proxy=proxy, url_manifest=url_manifest)
+    avatar_local = _localize_asset(avatar_url, f"assets/chars/{sname}/avatar.png", game_paths, proxy=proxy, url_manifest=url_manifest)
 
     el_hash = hashlib.md5(element.encode("utf-8")).hexdigest()[:8] if element else "none"
     cls_hash = hashlib.md5(op_class.encode("utf-8")).hexdigest()[:8] if op_class else "none"
@@ -1142,6 +1228,7 @@ def assemble_endfield_character(
         game_paths,
         prefer_full=True,
         proxy=proxy,
+        url_manifest=url_manifest,
     )
     class_icon_local = _localize_asset(
         alt_map.get(op_class, ""),
@@ -1149,6 +1236,7 @@ def assemble_endfield_character(
         game_paths,
         prefer_full=True,
         proxy=proxy,
+        url_manifest=url_manifest,
     )
 
     # 潜能 1~5 与关键节点标星
@@ -1263,6 +1351,7 @@ def assemble_endfield_character(
             f"assets/shared/weapon_{w_hash}.png",
             game_paths,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         weapon_items.append(
             {
@@ -1314,6 +1403,7 @@ def assemble_endfield_character(
             game_paths,
             prefer_full=True,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         skill_priority.append(
             {
@@ -1380,6 +1470,7 @@ def assemble_endfield_character(
                 f"assets/shared/gearset_{s_hash}.png",
                 game_paths,
                 proxy=proxy,
+                url_manifest=url_manifest,
             )
             perc_team = _parse_pct_float(gr.get("Perc_team") or gr.get("Perc_solo"))
             tag_txt = (
@@ -1410,6 +1501,7 @@ def assemble_endfield_character(
                 f"assets/shared/gearpiece_{p_hash}.png",
                 game_paths,
                 proxy=proxy,
+                url_manifest=url_manifest,
             )
             gear_pieces.append(
                 {
@@ -1447,10 +1539,15 @@ def assemble_endfield_character(
                 f"assets/chars/{m_sname}/avatar.png",
                 game_paths,
                 proxy=proxy,
+                url_manifest=url_manifest,
             )
             wp_zh = ""
             if wp_en:
-                wp_zh = (dicts.get("wp_en_to_zh") or {}).get(norm_token(wp_en), wp_en)
+                mapped_wp = (dicts.get("wp_en_to_zh") or {}).get(norm_token(wp_en), "")
+                if mapped_wp and has_cjk(mapped_wp):
+                    wp_zh = mapped_wp
+                elif has_cjk(wp_en):
+                    wp_zh = wp_en
             resolved_members.append(
                 {
                     "name": info["name"],
@@ -1487,13 +1584,12 @@ def assemble_endfield_character(
             for i in range(1, 5)
             if t.get(f"Member_{i}_Name")
         ]
-        t_title = str(t.get("Name") or "").strip()
-        tag = t_title if t_title else ("主力配队" if idx == 1 else f"推荐配队 #{idx}")
-        note = clean_html_text(t.get("Writeup") or "").replace("\n", " ")
+        raw_title = str(t.get("Name") or "").strip()
+        tag = raw_title if (raw_title and has_cjk(raw_title)) else ("主力配队" if idx == 1 else f"推荐配队 #{idx}")
+        raw_note = clean_html_text(t.get("Writeup") or "").replace("\n", " ")
+        note = raw_note if (raw_note and has_cjk(raw_note)) else f"围绕{char_name}的连携技与异常爆发构筑的 4 人实战编队。"
         if len(note) > 85:
             note = note[:83] + "…"
-        if not note:
-            note = f"围绕{char_name}的连携技与异常爆发构筑的 4 人实战编队。"
         _add_team(members, tag, note)
         if len(team_items) >= 4:
             break
@@ -1527,6 +1623,7 @@ def assemble_endfield_character(
             f"assets/shared/mat_{m_hash}.png",
             game_paths,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         elite_mats.append(
             {
@@ -1547,6 +1644,7 @@ def assemble_endfield_character(
                 f"assets/shared/mat_{m_hash}.png",
                 game_paths,
                 proxy=proxy,
+                url_manifest=url_manifest,
             )
             elite_mats.append(
                 {
@@ -1576,6 +1674,7 @@ def assemble_endfield_character(
             f"assets/shared/mat_{m_hash}.png",
             game_paths,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         mastery_mats.append(
             {
@@ -1651,6 +1750,13 @@ def assemble_endfield_character(
             "summary_note": "注：材料按 BWIKI 干员图鉴精英化及技能专精所需地图/副本素材汇总。",
         },
     }
+
+    if manifest_path is not None and url_manifest is not None:
+        save_url_manifest(manifest_path, url_manifest)
+
+    quality_issues = evaluate_card_quality("endfield", card_json)
+    card_json["meta"]["quality_issues"] = quality_issues
+    card_json["meta"]["degraded"] = bool(quality_issues)
 
     kb_md = build_endfield_kb_markdown(card_json)
     return card_json, kb_md

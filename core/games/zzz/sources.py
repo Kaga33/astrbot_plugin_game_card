@@ -16,7 +16,16 @@ from typing import Any
 
 from PIL import Image
 
+from ...dict_cache import (
+    load_cached_dict,
+    load_url_manifest,
+    save_cached_dict,
+    save_url_manifest,
+    should_redownload_asset,
+    update_url_manifest_entry,
+)
 from ...paths import GameRuntimePaths
+from ...quality import evaluate_card_quality, has_cjk
 
 OBC_CATALOG_URL = (
     "https://act-api-takumi-static.mihoyo.com/common/blackboard/zzz_wiki/v1/home/content/list"
@@ -38,19 +47,25 @@ I18N_TERMS_PATH = Path(__file__).resolve().parent / "i18n_terms.json"
 
 _PERCENT_STATS = frozenset(
     {
+        "Attack",
+        "Attack%",
+        "ATK%",
         "Crit Rate",
+        "Crit Rate%",
         "CRIT Rate",
         "CRIT Rate%",
         "Crit DMG",
+        "Crit DMG%",
         "CRIT DMG",
         "CRIT DMG%",
-        "ATK%",
         "HP%",
         "DEF%",
         "PEN Ratio",
         "PEN Ratio%",
         "Energy Regen",
+        "Energy Regen%",
         "Impact",
+        "Impact%",
         "Physical DMG",
         "Fire DMG",
         "Ice DMG",
@@ -58,6 +73,11 @@ _PERCENT_STATS = frozenset(
         "Ether DMG",
         "Wind DMG",
         "Frost DMG",
+        "Lumen DMG",
+        "Auric Ink DMG",
+        "Honed Edge DMG",
+        "Blazing Source DMG",
+        "Sheer DMG",
     }
 )
 
@@ -371,7 +391,7 @@ def fetch_hoyowiki_menu(
     proxy: str | None = None,
     timeout: float = 15.0,
 ) -> list[dict[str, Any]]:
-    """分页拉取 HoYoWiki 指定栏目全量列表（完全免登录）。"""
+    """分页拉取 HoYoWiki 指定栏目全量列表（完全免登录，带单页指数退避重试）。"""
     items: list[dict[str, Any]] = []
     headers = {
         "x-rpc-language": lang,
@@ -380,13 +400,25 @@ def fetch_hoyowiki_menu(
         "Origin": "https://wiki.hoyolab.com",
     }
     for page_num in range(1, 15):
-        data = http_post_json(
-            HOYOWIKI_LIST_URL,
-            {"filters": [], "menu_id": str(menu_id), "page_num": page_num, "page_size": 50, "use_es": True},
-            headers=headers,
-            proxy=proxy,
-            timeout=timeout,
-        )
+        data: dict[str, Any] = {}
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                data = http_post_json(
+                    HOYOWIKI_LIST_URL,
+                    {"filters": [], "menu_id": str(menu_id), "page_num": page_num, "page_size": 50, "use_es": True},
+                    headers=headers,
+                    proxy=proxy,
+                    timeout=timeout,
+                )
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt < 2:
+                    time.sleep(1.0 * (2**attempt))
+        if last_exc is not None:
+            raise last_exc
         lst = ((data.get("data") or {}).get("list")) or []
         if not lst:
             break
@@ -400,8 +432,9 @@ def fetch_hoyowiki_dictionaries(
     *,
     proxy: str | None = None,
     timeout: float = 15.0,
+    cache_path: Path | None = None,
 ) -> dict[str, dict[str, list[dict[str, Any]]]]:
-    """拉取 HoYoWiki EN/ZH 双语列表，供自动词典构建。"""
+    """拉取 HoYoWiki EN/ZH 双语列表，支持分栏目容错、磁盘缓存回退与关键词典缺失熔断。"""
     menus = {
         "agents": "8",
         "w_engines": "11",
@@ -409,12 +442,40 @@ def fetch_hoyowiki_dictionaries(
         "materials": "14",
         "bangboos": "15",
     }
+    cached = load_cached_dict(cache_path) if cache_path is not None else None
     out: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    fetched_any = False
+
     for key, mid in menus.items():
-        out[key] = {
-            "en": fetch_hoyowiki_menu(mid, "en-us", proxy=proxy, timeout=timeout),
-            "zh": fetch_hoyowiki_menu(mid, "zh-cn", proxy=proxy, timeout=timeout),
-        }
+        cached_cat = (cached or {}).get(key) if isinstance((cached or {}).get(key), dict) else {}
+        cat_result: dict[str, list[dict[str, Any]]] = {}
+        for lang_key, lang_code in (("en", "en-us"), ("zh", "zh-cn")):
+            items: list[dict[str, Any]] = []
+            try:
+                items = fetch_hoyowiki_menu(mid, lang_code, proxy=proxy, timeout=timeout)
+            except Exception as exc:
+                print(f"[WARN] HoYoWiki {key}/{lang_code} fetch failed: {exc}")
+            if items:
+                cat_result[lang_key] = items
+                fetched_any = True
+            else:
+                cached_items = cached_cat.get(lang_key) if isinstance(cached_cat, dict) else None
+                cat_result[lang_key] = list(cached_items) if isinstance(cached_items, list) else []
+        out[key] = cat_result
+
+    if cache_path is not None and fetched_any:
+        try:
+            save_cached_dict(cache_path, out)
+        except Exception as exc:
+            print(f"[WARN] Save HoYoWiki dictionary cache failed: {exc}")
+
+    missing_critical = [
+        k for k in ("agents", "w_engines", "drive_discs") if not out[k]["en"] or not out[k]["zh"]
+    ]
+    if missing_critical:
+        raise RuntimeError(
+            f"HoYoWiki 关键双语词典缺失（{', '.join(missing_critical)}）且无可用本地缓存，中止同步以防产出英文残次卡片"
+        )
     return out
 
 
@@ -432,7 +493,37 @@ def build_en_zh_dictionaries(
     obc_bangboos_by_norm = {norm_token(b["name"]): b for b in obc_catalog.get("bangboos", [])}
     obc_mats_by_norm = {norm_token(m["name"]): m for m in obc_catalog.get("materials", [])}
 
-    def _pair_category(cat_key: str, obc_by_norm: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    def _match_obc_by_zh(
+        zh_name: str,
+        obc_by_norm: dict[str, dict[str, Any]],
+        *,
+        allow_prefix: bool = False,
+    ) -> dict[str, Any] | None:
+        if not zh_name:
+            return None
+        direct = obc_by_norm.get(norm_token(zh_name))
+        if direct is not None:
+            return direct
+        if not allow_prefix:
+            return None
+        zn = norm_token(zh_name)
+        if len(zn) < 2:
+            return None
+        cands = [
+            obj
+            for obj in obc_by_norm.values()
+            if clean_cjk_name(obj.get("name") or "").startswith(f"{zh_name}·")
+            or clean_cjk_name(obj.get("name") or "").startswith(f"{zh_name}&")
+            or norm_token(obj.get("name") or "").startswith(zn)
+        ]
+        return cands[0] if len(cands) == 1 else None
+
+    def _pair_category(
+        cat_key: str,
+        obc_by_norm: dict[str, dict[str, Any]],
+        *,
+        allow_prefix: bool = False,
+    ) -> dict[str, dict[str, Any]]:
         en_items = (hoyo_lists.get(cat_key) or {}).get("en") or []
         zh_items = (hoyo_lists.get(cat_key) or {}).get("zh") or []
         zh_by_id = {str(x.get("entry_page_id") or ""): x for x in zh_items if x.get("entry_page_id")}
@@ -444,7 +535,7 @@ def build_en_zh_dictionaries(
                 continue
             zh = zh_by_id.get(ep_id) or {}
             zh_name = clean_cjk_name(zh.get("name") or "")
-            obc_hit = obc_by_norm.get(norm_token(zh_name)) if zh_name else None
+            obc_hit = _match_obc_by_zh(zh_name, obc_by_norm, allow_prefix=allow_prefix)
             canonical_zh = (obc_hit or {}).get("name") or zh_name
             if not canonical_zh:
                 continue
@@ -459,7 +550,7 @@ def build_en_zh_dictionaries(
             mapping[norm_token(en_name)] = info
         return mapping
 
-    agents_map = _pair_category("agents", obc_agents_by_norm)
+    agents_map = _pair_category("agents", obc_agents_by_norm, allow_prefix=True)
     hoyo_en_agents_by_norm = {
         norm_token(x.get("name") or ""): x
         for x in (hoyo_lists.get("agents") or {}).get("en") or []
@@ -566,13 +657,17 @@ def build_en_zh_dictionaries(
                 **({"obc": obc_hit} if obc_hit else {}),
             }
 
+    agents_zh_to_ep: dict[str, str] = {}
+    for v in agents_map.values():
+        zh_n = v.get("zh_name")
+        ep = v.get("entry_page_id")
+        if zh_n and ep:
+            agents_zh_to_ep[zh_n] = ep
+            agents_zh_to_ep.setdefault(norm_token(zh_n), ep)
+
     return {
         "agents_en_norm": agents_map,
-        "agents_zh_to_ep": {
-            v["zh_name"]: v["entry_page_id"]
-            for v in agents_map.values()
-            if v.get("zh_name") and v.get("entry_page_id")
-        },
+        "agents_zh_to_ep": agents_zh_to_ep,
         "engines_en_norm": engines_map,
         "discs_en_norm": discs_map,
         "bangboos_en_norm": bangboos_map,
@@ -848,12 +943,17 @@ def fetch_hoyowiki_agent_detail(
         materials_by_ep_id=materials_by_ep_id,
         obc_mats_by_norm=obc_mats_by_norm,
     )
-    is_stub = (
-        not parsed.get("portrait_url")
-        and not parsed.get("skills_info")
-        and not parsed.get("ascension_materials")
+    needs_en_fallback = any(
+        not parsed.get(field)
+        for field in (
+            "portrait_url",
+            "skills_info",
+            "ascension_materials",
+            "skill_materials",
+            "mindscapes",
+        )
     )
-    if not is_stub:
+    if not needs_en_fallback:
         return parsed
 
     try:
@@ -1120,17 +1220,32 @@ def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
         return ""
 
     stat_map: dict[str, str] = terms.get("stats") or {}
+    phrase_map: dict[str, str] = terms.get("stat_phrases") or {
+        "in statscreen": "面板",
+        "in combat": "局内",
+        "before combat": "进战前",
+        "out of combat": "局外",
+        "with sig": "带专武",
+        "without sig": "无专武",
+        "if needed": "按需",
+    }
     # 先把常见比较符与条件词做规范化
     text = re.sub(r"\s*>=\s*", " ≥ ", text)
     text = re.sub(r"\s*>\s*", " > ", text)
     text = re.sub(r"\s*=\s*", " = ", text)
     text = re.sub(r"\(\s*Until\s+([^)]+)\)", r"(达\1)", text, flags=re.I)
 
+    for en_phrase in sorted(phrase_map.keys(), key=len, reverse=True):
+        zh_phrase = phrase_map[en_phrase]
+        pattern = re.compile(r"(?<![A-Za-z])" + re.escape(en_phrase) + r"(?![A-Za-z])", re.I)
+        text = pattern.sub(zh_phrase, text)
+
     for en_key in sorted(stat_map.keys(), key=len, reverse=True):
         zh_val = stat_map[en_key]
         pattern = re.compile(r"(?<![A-Za-z])" + re.escape(en_key) + r"(?![A-Za-z%])", re.I)
         text = pattern.sub(zh_val, text)
 
+    text = re.sub(r"\b(?:and|or)\b", "/", text, flags=re.I)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -1140,10 +1255,19 @@ def _format_engine_substat(stats_obj: dict[str, Any], terms: dict[str, Any]) -> 
     val = stats_obj.get("max_special") or stats_obj.get("base_special")
     if not raw_stat:
         return ""
+    is_pct = (
+        raw_stat in _PERCENT_STATS
+        or raw_stat.lower() in {s.lower() for s in _PERCENT_STATS}
+        or "DMG" in raw_stat
+        or "Rate" in raw_stat
+        or "Ratio" in raw_stat
+    )
     zh_stat = translate_stat_expr(raw_stat, terms)
+    if is_pct and zh_stat in {"攻击力", "生命值", "防御力", "暴击率", "暴击伤害", "穿透率", "能量自动回复", "冲击力"}:
+        zh_stat = f"{zh_stat}%"
     if val in (None, "", 0):
         return zh_stat
-    suffix = "%" if raw_stat in _PERCENT_STATS or "DMG" in raw_stat or "Rate" in raw_stat or "Ratio" in raw_stat else ""
+    suffix = "%" if is_pct else ""
     return f"{zh_stat} {val}{suffix}"
 
 
@@ -1221,11 +1345,12 @@ def _download_image_png(
     referer: str = "https://baike.mihoyo.com/",
     proxy: str | None = None,
     timeout: float = 20.0,
+    force: bool = False,
 ) -> bool:
     """下载远程图片并统一经 Pillow 校验转换为 PNG，确保无头浏览器离线加载零破图。"""
     if not url:
         return False
-    if dest_path.is_file() and dest_path.stat().st_size > 0:
+    if not force and dest_path.is_file() and dest_path.stat().st_size > 0:
         return True
     dest_path.parent.mkdir(parents=True, exist_ok=True)
     req = urllib.request.Request(
@@ -1239,10 +1364,12 @@ def _download_image_png(
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
+        tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
         with Image.open(io.BytesIO(raw)) as im:
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGBA")
-            im.save(dest_path, format="PNG")
+            im.save(tmp_path, format="PNG")
+        tmp_path.replace(dest_path)
         return dest_path.is_file() and dest_path.stat().st_size > 0
     except Exception:
         return False
@@ -1262,12 +1389,32 @@ def _localize_asset(
     game_paths: GameRuntimePaths | None,
     *,
     proxy: str | None = None,
+    url_manifest: dict[str, str] | None = None,
 ) -> str:
     if not url or game_paths is None:
         return ""
     dest = game_paths.data_dir / rel_path
-    ok = _download_image_png(url, dest, referer=_asset_referer(url), proxy=proxy)
-    return rel_path if ok else ""
+    manifest_path = game_paths.assets_dir / ".url_manifest.json"
+    local_manifest = url_manifest if url_manifest is not None else load_url_manifest(manifest_path)
+    need_download = should_redownload_asset(dest, url, local_manifest, rel_path)
+    ok = _download_image_png(
+        url,
+        dest,
+        referer=_asset_referer(url),
+        proxy=proxy,
+        force=need_download,
+    )
+    if ok:
+        update_url_manifest_entry(
+            None if url_manifest is not None else manifest_path,
+            local_manifest,
+            rel_path,
+            url,
+        )
+        return rel_path
+    if dest.is_file() and dest.stat().st_size > 0:
+        return rel_path
+    return ""
 
 
 def _parse_pct_float(val: Any) -> float:
@@ -1292,6 +1439,8 @@ def assemble_zzz_character(
     hoyo_detail = hoyo_detail or {}
     prydwen_data = prydwen_data or {}
     bwiki_data = bwiki_data or {}
+    manifest_path = (game_paths.assets_dir / ".url_manifest.json") if game_paths is not None else None
+    url_manifest: dict[str, str] | None = load_url_manifest(manifest_path) if manifest_path is not None else None
 
     char_name = clean_cjk_name(obc_agent.get("name") or hoyo_detail.get("name") or "")
     sname = re.sub(r'[\\/:*?"<>|]+', "_", char_name).strip()
@@ -1343,9 +1492,9 @@ def assemble_zzz_character(
         portrait_stand_url = str(p_char["fullImage"])
     avatar_url = obc_agent.get("icon_url") or hoyo_detail.get("icon_url") or str(p_char.get("thumbnailUrl") or "")
 
-    portrait_local = _localize_asset(portrait_url, f"assets/chars/{sname}/portrait.png", game_paths, proxy=proxy)
-    portrait_stand_local = _localize_asset(portrait_stand_url, f"assets/chars/{sname}/stand.png", game_paths, proxy=proxy)
-    avatar_local = _localize_asset(avatar_url, f"assets/chars/{sname}/avatar.png", game_paths, proxy=proxy)
+    portrait_local = _localize_asset(portrait_url, f"assets/chars/{sname}/portrait.png", game_paths, proxy=proxy, url_manifest=url_manifest)
+    portrait_stand_local = _localize_asset(portrait_stand_url, f"assets/chars/{sname}/stand.png", game_paths, proxy=proxy, url_manifest=url_manifest)
+    avatar_local = _localize_asset(avatar_url, f"assets/chars/{sname}/avatar.png", game_paths, proxy=proxy, url_manifest=url_manifest)
 
     el_hash = hashlib.md5(element.encode("utf-8")).hexdigest()[:8] if element else "none"
     sp_hash = hashlib.md5(specialty.encode("utf-8")).hexdigest()[:8] if specialty else "none"
@@ -1354,12 +1503,14 @@ def assemble_zzz_character(
         f"assets/shared/elem_{el_hash}.png",
         game_paths,
         proxy=proxy,
+        url_manifest=url_manifest,
     )
     specialty_icon_local = _localize_asset(
         hoyo_detail.get("specialty_icon_url", ""),
         f"assets/shared/spec_{sp_hash}.png",
         game_paths,
         proxy=proxy,
+        url_manifest=url_manifest,
     )
 
     # 影画 1~6 与推荐节点（基于 Prydwen 持有率或默认关键节点）
@@ -1384,6 +1535,7 @@ def assemble_zzz_character(
             f"assets/chars/{sname}/m{idx}.png",
             game_paths,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         mindscapes.append(
             {
@@ -1434,7 +1586,13 @@ def assemble_zzz_character(
         sub_stat = _format_engine_substat(e_stats, terms)
         e_icon_url = mapped.get("icon_url") or str(g_eng.get("image") or "")
         e_hash = hashlib.md5(zh_eng.encode("utf-8")).hexdigest()[:8]
-        e_icon_local = _localize_asset(e_icon_url, f"assets/shared/wengine_{e_hash}.png", game_paths, proxy=proxy)
+        e_icon_local = _localize_asset(
+            e_icon_url,
+            f"assets/shared/wengine_{e_hash}.png",
+            game_paths,
+            proxy=proxy,
+            url_manifest=url_manifest,
+        )
 
         note_parts = [f"精炼 P{dupes}"]
         if sub_stat:
@@ -1482,6 +1640,7 @@ def assemble_zzz_character(
             f"assets/chars/{sname}/skill_{sk_hash}.png",
             game_paths,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         lvl_target = "核心 F" if sk_name == "核心技" else _SKILL_TARGET_BY_RANK[min(idx - 2, len(_SKILL_TARGET_BY_RANK) - 1)]
         skill_priority.append(
@@ -1534,8 +1693,21 @@ def assemble_zzz_character(
         zh_disc = mapped.get("zh_name") or clean_cjk_name(en_disc)
         obc_disc = mapped.get("obc") or (dicts.get("obc_discs_by_norm") or {}).get(norm_token(zh_disc)) or {}
         g_disc = global_discs_by_norm.get(norm_token(en_disc)) or {}
-        two_pc = obc_disc.get("two_pc") or clean_html_text(g_disc.get("piece_2") or "")
-        four_pc = obc_disc.get("four_pc") or clean_html_text(g_disc.get("piece_4") or "")
+        two_pc = obc_disc.get("two_pc") or ""
+        if not two_pc:
+            raw_p2 = clean_html_text(g_disc.get("piece_2") or "")
+            if has_cjk(raw_p2):
+                two_pc = raw_p2
+            elif raw_p2 and len(raw_p2) <= 40:
+                tr_p2 = translate_stat_expr(raw_p2, terms)
+                if has_cjk(tr_p2) and not re.search(r"\b[A-Za-z]{3,}\b", tr_p2):
+                    two_pc = tr_p2
+
+        four_pc = obc_disc.get("four_pc") or ""
+        if not four_pc:
+            raw_p4 = clean_html_text(g_disc.get("piece_4") or "")
+            if has_cjk(raw_p4):
+                four_pc = raw_p4
         if len(four_pc) > 90:
             four_pc = four_pc[:88] + "…"
         d_hash = hashlib.md5(zh_disc.encode("utf-8")).hexdigest()[:8]
@@ -1544,6 +1716,7 @@ def assemble_zzz_character(
             f"assets/shared/disc_{d_hash}.png",
             game_paths,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         return {
             "name": zh_disc,
@@ -1623,6 +1796,7 @@ def assemble_zzz_character(
             f"assets/shared/bangboo_{b_hash}.png",
             game_paths,
             proxy=proxy,
+            url_manifest=url_manifest,
         )
         bangboo_items.append({"name": zh_b, "rarity": b_rar, "icon_local": b_icon})
         if len(bangboo_items) >= 4:
@@ -1645,6 +1819,7 @@ def assemble_zzz_character(
                 f"assets/chars/{m_sname}/avatar.png",
                 game_paths,
                 proxy=proxy,
+                url_manifest=url_manifest,
             )
             resolved_members.append(
                 {"name": info["name"], "role": info["role"], "avatar_local": av_local}
@@ -1661,14 +1836,31 @@ def assemble_zzz_character(
 
         bb_name, bb_icon = "", ""
         if bangboo_slug:
-            bb_mapped = bangboos_en_norm.get(norm_token(bangboo_slug)) or {}
-            bb_name = bb_mapped.get("zh_name") or bangboo_slug
+            raw_bb = str(bangboo_slug).strip()
+            p_bb = prydwen_bangboos_by_slug.get(raw_bb) or {}
+            bb_mapped = (
+                bangboos_en_norm.get(norm_token(raw_bb))
+                or (bangboos_en_norm.get(norm_token(p_bb.get("name") or "")) if p_bb else None)
+                or {}
+            )
+            obc_bb = (
+                bb_mapped.get("obc")
+                or (dicts.get("obc_bangboos_by_norm") or {}).get(norm_token(raw_bb))
+                or {}
+            )
+            bb_name = bb_mapped.get("zh_name") or obc_bb.get("name") or raw_bb
+            bb_icon_url = (
+                bb_mapped.get("icon_url")
+                or obc_bb.get("icon_url")
+                or str(p_bb.get("thumbnailUrl") or "")
+            )
             bb_hash = hashlib.md5(bb_name.encode("utf-8")).hexdigest()[:8]
             bb_icon = _localize_asset(
-                bb_mapped.get("icon_url") or "",
+                bb_icon_url,
                 f"assets/shared/bangboo_{bb_hash}.png",
                 game_paths,
                 proxy=proxy,
+                url_manifest=url_manifest,
             )
 
         team_items.append(
@@ -1754,7 +1946,13 @@ def assemble_zzz_character(
         for m in mat_list:
             m_name = m["name"]
             m_hash = hashlib.md5(m_name.encode("utf-8")).hexdigest()[:8]
-            m_icon = _localize_asset(m.get("icon_url", ""), f"assets/shared/mat_{m_hash}.png", game_paths, proxy=proxy)
+            m_icon = _localize_asset(
+                m.get("icon_url", ""),
+                f"assets/shared/mat_{m_hash}.png",
+                game_paths,
+                proxy=proxy,
+                url_manifest=url_manifest,
+            )
             out_mats.append(
                 {
                     "name": m_name,
@@ -1768,12 +1966,19 @@ def assemble_zzz_character(
     asc_mats = _localize_mats(hoyo_detail.get("ascension_materials") or [])
     sk_mats = _localize_mats(hoyo_detail.get("skill_materials") or [])
 
+    if manifest_path is not None and url_manifest is not None:
+        save_url_manifest(manifest_path, url_manifest)
+
     fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     card_json: dict[str, Any] = {
         "meta": {
             "game_id": "zzz",
             "entry_id": str(obc_agent.get("content_id") or ""),
-            "hoyowiki_id": str((dicts.get("agents_zh_to_ep") or {}).get(char_name) or ""),
+            "hoyowiki_id": str(
+                (dicts.get("agents_zh_to_ep") or {}).get(char_name)
+                or (dicts.get("agents_zh_to_ep") or {}).get(norm_token(char_name))
+                or ""
+            ),
             "catalog_update_at": catalog_update_at or obc_agent.get("update_at") or "",
             "template_hash": template_hash,
             "schema_version": SCHEMA_VERSION,
@@ -1832,6 +2037,10 @@ def assemble_zzz_character(
             "summary_note": "注：技能材料按核心技满级(F) + 3 项常用主动技能满级估算，实际按需分配可更节省。",
         },
     }
+
+    quality_issues = evaluate_card_quality("zzz", card_json)
+    card_json["meta"]["quality_issues"] = quality_issues
+    card_json["meta"]["degraded"] = bool(quality_issues)
 
     kb_md = build_zzz_kb_markdown(card_json)
     return card_json, kb_md

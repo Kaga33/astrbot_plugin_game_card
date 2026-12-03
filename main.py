@@ -81,11 +81,45 @@ _LEADING_TAG_PREFIX_PATTERN = r"(?:\s*[\[【][^\]】]{1,64}[\]】])*"
 _LEADING_TAG_PREFIX_RE = re.compile(rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*")
 _CMD_BOUNDARY = r"(?:^|(?<=[\s\]】)）>:：/!！.]))(?:[/!！.]?\s*)?"
 _YITULIU_CMD_PATTERN = re.compile(rf"{_CMD_BOUNDARY}一图流(?:\s+|$)")
+_FALLBACK_GAME_TOKENS = ("鸣潮", "mc", "ww", "绝区零", "zzz", "终末地", "zmd", "endfield")
 
-MULTI_QUERY_PATTERN = re.compile(
-    r"(鸣潮|mc|ww|绝区零|zzz|终末地|zmd|endfield)\s*的?\s*([^，。！？,!?\n]{1,18}?)\s*的?\s*一图流",
-    re.IGNORECASE,
-)
+
+def _build_multi_query_pattern(adapters: Sequence[Any] | None = None) -> re.Pattern[str]:
+    """基于已注册适配器动态构造自然语言查图正则（支持未来新增游戏零改动生效）。"""
+    tokens: list[str] = []
+    seen: set[str] = set()
+    try:
+        adapter_list = list(adapters) if adapters is not None else discover_adapters()
+    except Exception:
+        adapter_list = []
+
+    for adapter in adapter_list:
+        raw_tokens = [
+            getattr(adapter, "game_id", ""),
+            getattr(adapter, "display_name", ""),
+            *(getattr(adapter, "aliases", ()) or ()),
+        ]
+        for tok in raw_tokens:
+            t = str(tok or "").strip()
+            # 过滤单字别名（如 "绝"），避免自然语言聊天误触发
+            if len(t) < 2:
+                continue
+            low = t.lower()
+            if low not in seen:
+                seen.add(low)
+                tokens.append(t)
+
+    if not tokens:
+        tokens = list(_FALLBACK_GAME_TOKENS)
+    tokens.sort(key=len, reverse=True)
+    alts = "|".join(re.escape(t) for t in tokens)
+    return re.compile(
+        rf"({alts})\s*的?\s*([^，。！？,!?\n]{{1,20}}?)\s*的?\s*一图流",
+        re.IGNORECASE,
+    )
+
+
+MULTI_QUERY_PATTERN = _build_multi_query_pattern()
 QUERY_PATTERN = MULTI_QUERY_PATTERN
 CARD_DIRECT_QUERY_PATTERN = re.compile(
     rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*[/!！.]?(?:card)\s+(?!(?:help|games|subs|sub|unsub|sync)\b)(.+)$",
@@ -93,7 +127,6 @@ CARD_DIRECT_QUERY_PATTERN = re.compile(
 )
 CHAT_NOISE_WORDS = ("有没有", "怎么", "为什么", "什么", "哪里", "吗", "呢")
 _CACHED_SYNC_PYTHON: str | None = None
-_DEFAULT_GAMES = ["wuthering_waves", "zzz", "endfield"]
 _HELP_RENDER_OPTIONS: dict[str, Any] = {
     "type": "png",
     "full_page": True,
@@ -289,7 +322,7 @@ class GameCardPlugin(Star):
         self.adapters = discover_adapters()
         registered_ids = [a.game_id for a in self.adapters]
         self.enabled_games = [
-            g for g in _parse_game_list_config(self.config.get("enabled_games"), _DEFAULT_GAMES)
+            g for g in _parse_game_list_config(self.config.get("enabled_games"), registered_ids)
             if g in registered_ids
         ] or list(registered_ids)
         self.default_games = [
@@ -306,16 +339,17 @@ class GameCardPlugin(Star):
         self.http_proxy = str(self.config.get("http_proxy") or "").strip()
         self.sync_python_path = str(self.config.get("sync_python_path") or "").strip()
 
-        self.multi_resolver = MultiGameAliasResolver.from_adapters(self.adapters)
+        self.multi_resolver = MultiGameAliasResolver.from_adapters(self.adapters, runtime_paths=self.paths)
         self.resolver = self.multi_resolver.get_resolver(DEFAULT_GAME_ID)
         self.sub_store = SubscriptionStore(self.paths.subscriptions_path)
         self.push_state = PushStateStore(self.paths.push_state_path)
+        self._multi_query_pattern = _build_multi_query_pattern(self.adapters)
 
         self._sync_lock = asyncio.Lock()
         self._sync_task: asyncio.Task[Any] | None = None
         self._patrol_task: asyncio.Task[Any] | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
-        self._catalog_name_cache: dict[str, tuple[float, dict[str, str]]] = {}
+        self._catalog_name_cache: dict[str, tuple[float, list[str], dict[str, str]]] = {}
         self._in_flight_chars: set[tuple[str, str]] = set()
 
         logger.info(
@@ -352,14 +386,32 @@ class GameCardPlugin(Star):
         except Exception as e:
             logger.error(f"[game_card] 重载别名文件失败: {e}")
 
+    def _resolve_card_match(
+        self,
+        raw_name: str,
+        game_id: str = DEFAULT_GAME_ID,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> tuple[str, str | None, list[str]]:
+        """将输入角色名/外号多级匹配并定位本地卡片 PNG 绝对路径，返回 (标准名, 路径或None, 歧义列表)。"""
+        canonical, path, ambiguous = self.multi_resolver.resolve_card_match(
+            game_id,
+            raw_name,
+            self.paths,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
+        return canonical, str(path) if path else None, ambiguous
+
     def _resolve_card_path(
         self,
         raw_name: str,
         game_id: str = DEFAULT_GAME_ID,
     ) -> tuple[str, str | None]:
         """将输入角色名/外号归一化并定位本地卡片 PNG 绝对路径。"""
-        canonical, path = self.multi_resolver.resolve_card_path(game_id, raw_name, self.paths)
-        return canonical, str(path) if path else None
+        canonical, path, _ = self._resolve_card_match(raw_name, game_id=game_id)
+        return canonical, path
 
     def _get_adapter(self, game_id: str) -> Any | None:
         for adapter in self.adapters:
@@ -367,24 +419,41 @@ class GameCardPlugin(Star):
                 return adapter
         return None
 
-    async def _lookup_catalog_entry_name(self, game_id: str, canonical: str) -> str | None:
-        """阶段一纯 HTTP 目录探测查找官方标准角色名（带 600s 内存缓存与 60s 未命中冷却）。"""
+    async def _lookup_catalog_entry_match(
+        self,
+        game_id: str,
+        raw_or_canonical: str,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> tuple[str | None, list[str]]:
+        """阶段一纯 HTTP 目录探测多级匹配官方标准角色名（带 600s 内存缓存与 60s 未命中冷却）。"""
         adapter = self._get_adapter(game_id)
         if adapter is None:
-            return None
-        target_norm = normalize_key(canonical)
-        if not target_norm:
-            return None
+            return None, []
+        query = (raw_or_canonical or "").strip()
+        if not query:
+            return None, []
 
+        resolver = self.multi_resolver.get_resolver(game_id)
         now = time.monotonic()
         cached = self._catalog_name_cache.get(game_id)
         if cached is not None:
-            fetched_at, name_map = cached
+            fetched_at, cached_names, cached_en = cached
             if (now - fetched_at) < 600.0:
-                if target_norm in name_map:
-                    return name_map[target_norm]
+                res = resolver.match_candidates(
+                    query,
+                    cached_names,
+                    en_names=cached_en,
+                    allow_prefix=allow_prefix,
+                    allow_substring=allow_substring,
+                )
+                if res.canonical:
+                    return res.canonical, []
+                if res.ambiguous:
+                    return None, res.ambiguous
                 if (now - fetched_at) <= 60.0:
-                    return None
+                    return None, []
 
         try:
             entries = await asyncio.to_thread(
@@ -394,24 +463,67 @@ class GameCardPlugin(Star):
         except Exception as exc:
             logger.warning(f"[game_card] 阶段一目录探测 {game_id} 失败: {exc}")
             if cached is not None:
-                return cached[1].get(target_norm)
-            return None
+                res = resolver.match_candidates(
+                    query,
+                    cached[1],
+                    en_names=cached[2],
+                    allow_prefix=allow_prefix,
+                    allow_substring=allow_substring,
+                )
+                return res.canonical, res.ambiguous
+            return None, []
 
-        fresh_map = {
-            normalize_key(e.name): e.name
-            for e in entries
-            if getattr(e, "name", "") and normalize_key(e.name)
-        }
-        self._catalog_name_cache[game_id] = (time.monotonic(), fresh_map)
-        return fresh_map.get(target_norm)
+        fresh_names: list[str] = []
+        fresh_en: dict[str, str] = {}
+        seen_n: set[str] = set()
+        for e in entries:
+            ename = str(getattr(e, "name", "") or "").strip()
+            if not ename or ename in seen_n:
+                continue
+            seen_n.add(ename)
+            fresh_names.append(ename)
+            raw_obj = getattr(e, "raw", None)
+            if isinstance(raw_obj, dict):
+                en_val = str(raw_obj.get("en_name") or raw_obj.get("prydwen_slug") or "").strip()
+                if en_val:
+                    fresh_en[ename] = en_val
 
-    async def _try_render_local_json(self, game_id: str, canonical: str) -> tuple[str, str | None]:
+        self._catalog_name_cache[game_id] = (time.monotonic(), fresh_names, fresh_en)
+        res = resolver.match_candidates(
+            query,
+            fresh_names,
+            en_names=fresh_en,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
+        return res.canonical, res.ambiguous
+
+    async def _lookup_catalog_entry_name(self, game_id: str, canonical: str) -> str | None:
+        """阶段一纯 HTTP 目录探测查找官方标准角色名（兼容旧签名）。"""
+        matched, _ = await self._lookup_catalog_entry_match(game_id, canonical)
+        return matched
+
+    async def _try_render_local_json(
+        self,
+        game_id: str,
+        raw_or_canonical: str,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> tuple[str, str | None, list[str]]:
         """若本地已有结构化 JSON 但缺失 PNG 卡片，直接离线单卡渲染。"""
         game_paths = self.paths.for_game(game_id)
         resolver = self.multi_resolver.get_resolver(game_id)
-        json_name, json_path = resolver.resolve_json_path(canonical, data_chars_dir=game_paths.chars_dir)
+        json_name, json_path, ambiguous = resolver.resolve_json_match(
+            raw_or_canonical,
+            data_chars_dir=game_paths.chars_dir,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
+        if ambiguous:
+            return json_name, None, ambiguous
         if json_path is None:
-            return canonical, None
+            return json_name, None, []
         adapter = self._get_adapter(game_id)
         template_name = getattr(adapter, "template_name", "card_ww.html") if adapter else "card_ww.html"
         target_png = game_paths.cards_dir / f"{json_path.stem}.png"
@@ -425,10 +537,10 @@ class GameCardPlugin(Star):
                 template_name=template_name,
             )
             if target_png.is_file() and target_png.stat().st_size > 0:
-                return json_name, str(target_png)
+                return json_name, str(target_png), []
         except Exception as exc:
-            logger.warning(f"[game_card] 本地 JSON 离线补绘失败 ({game_id}/{canonical}): {exc}")
-        return canonical, None
+            logger.warning(f"[game_card] 本地 JSON 离线补绘失败 ({game_id}/{raw_or_canonical}): {exc}")
+        return json_name, None, []
 
     async def _sync_single_char_subprocess(self, game_id: str, char_name: str) -> tuple[bool, str]:
         """在外部 Playwright Python 子进程中同步并渲染指定单个角色。"""
@@ -478,26 +590,60 @@ class GameCardPlugin(Star):
         raw_name: str,
         *,
         not_found_text: str,
+        allow_substring: bool = False,
     ) -> Any:
-        """统一查图管线：本地卡片 -> 本地 JSON 补绘 -> 阶段一目录命中按需单角色同步 -> 未找到提示。"""
-        canonical, card_path = self._resolve_card_path(raw_name, game_id=game_id)
+        """统一查图管线：本地卡片 -> 本地 JSON 补绘 -> 阶段一目录命中按需单角色同步 -> 未找到/歧义提示。"""
+        gname = self._adapter_display_map().get(game_id, game_id)
+        canonical, card_path, ambiguous = self._resolve_card_match(
+            raw_name,
+            game_id=game_id,
+            allow_prefix=True,
+            allow_substring=allow_substring,
+        )
         if card_path:
             logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
             event.stop_event()
             yield event.image_result(card_path)
             return
+        if ambiguous:
+            event.stop_event()
+            yield event.plain_result(
+                f"在《{gname}》中找到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。"
+            )
+            return
 
-        r_name, r_path = await self._try_render_local_json(game_id, canonical)
+        r_name, r_path, j_amb = await self._try_render_local_json(
+            game_id,
+            raw_name,
+            allow_prefix=True,
+            allow_substring=allow_substring,
+        )
         if r_path:
             logger.info(f"[game_card] 离线补绘命中({game_id}): {raw_name} -> {r_name} ({r_path})")
             event.stop_event()
             yield event.image_result(r_path)
             return
+        if j_amb:
+            event.stop_event()
+            yield event.plain_result(
+                f"在《{gname}》中找到多个相似角色：{'、'.join(j_amb)}，请补充更完整的角色名。"
+            )
+            return
 
         if self.enable_on_demand_sync and game_id in self.enabled_games:
-            matched_name = await self._lookup_catalog_entry_name(game_id, canonical)
+            matched_name, cat_amb = await self._lookup_catalog_entry_match(
+                game_id,
+                raw_name,
+                allow_prefix=True,
+                allow_substring=allow_substring,
+            )
+            if cat_amb:
+                event.stop_event()
+                yield event.plain_result(
+                    f"在《{gname}》目录中找到多个相似角色：{'、'.join(cat_amb)}，请补充更完整的角色名。"
+                )
+                return
             if matched_name:
-                gname = self._adapter_display_map().get(game_id, game_id)
                 key = (game_id, matched_name)
                 if key in self._in_flight_chars:
                     event.stop_event()
@@ -662,14 +808,20 @@ class GameCardPlugin(Star):
     async def on_game_card_query(self, event: AstrMessageEvent):
         """监听「<游戏> xx 一图流」自然语言消息并回复本地高清一图流图片（缺失时支持按需同步）。"""
         msg = _strip_leading_identity_tags(_get_event_message_text(event))
-        match = MULTI_QUERY_PATTERN.search(msg)
+        pattern = getattr(self, "_multi_query_pattern", MULTI_QUERY_PATTERN)
+        match = pattern.search(msg) or MULTI_QUERY_PATTERN.search(msg)
         if not match:
             return
 
         game_token = match.group(1).strip()
         raw_name = match.group(2).strip()
         game_id = resolve_game_id(game_token, adapters=self.adapters) or DEFAULT_GAME_ID
-        canonical, card_path = self._resolve_card_path(raw_name, game_id=game_id)
+        canonical, card_path, ambiguous = self._resolve_card_match(
+            raw_name,
+            game_id=game_id,
+            allow_prefix=True,
+            allow_substring=False,
+        )
 
         if card_path:
             logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
@@ -677,10 +829,17 @@ class GameCardPlugin(Star):
             yield event.image_result(card_path)
             return
 
-        if len(raw_name) > 12 or any(w in raw_name for w in CHAT_NOISE_WORDS):
+        if len(raw_name) > 20 or any(w in raw_name for w in CHAT_NOISE_WORDS):
             return
 
         gname = self._adapter_display_map().get(game_id, game_id)
+        if ambiguous:
+            event.stop_event()
+            yield event.plain_result(
+                f"在《{gname}》中找到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。"
+            )
+            return
+
         hint = (
             "请检查角色名或尝试常见简称；漂泊者请区分形态，例如：光主、暗主、风主、雷主。"
             if game_id == DEFAULT_GAME_ID
@@ -692,6 +851,7 @@ class GameCardPlugin(Star):
             game_id,
             raw_name,
             not_found_text=not_found_text,
+            allow_substring=False,
         ):
             yield res
 
@@ -717,15 +877,18 @@ class GameCardPlugin(Star):
                 first_gid,
                 raw_name,
                 not_found_text=not_found_text,
+                allow_substring=True,
             ):
                 yield res
             return
 
-        # 未显式指定游戏前缀时，在已启用游戏中跨作用域精确检索
-        hits = self.multi_resolver.resolve_any_game(
+        # 未显式指定游戏前缀时，在已启用游戏中跨作用域智能检索
+        hits, amb_by_game = self.multi_resolver.resolve_any_game_detailed(
             query,
             self.paths,
             enabled_games=self.enabled_games,
+            allow_prefix=True,
+            allow_substring=True,
         )
         if len(hits) == 1:
             _, _, hit_path = hits[0]
@@ -738,14 +901,30 @@ class GameCardPlugin(Star):
                 f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
             )
             return
+        if amb_by_game:
+            amb_parts = [
+                f"{names_map.get(gid, gid)}({'、'.join(cands)})"
+                for gid, cands in amb_by_game.items()
+            ]
+            yield event.plain_result(
+                f"「{query}」匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
+            )
+            return
 
         if self.enable_on_demand_sync:
             catalog_hits: list[tuple[str, str]] = []
+            catalog_amb: dict[str, list[str]] = {}
             for gid in self.enabled_games:
-                canonical = self.multi_resolver.resolve_name(gid, query)
-                matched = await self._lookup_catalog_entry_name(gid, canonical)
+                matched, amb = await self._lookup_catalog_entry_match(
+                    gid,
+                    query,
+                    allow_prefix=True,
+                    allow_substring=True,
+                )
                 if matched:
                     catalog_hits.append((gid, matched))
+                elif amb:
+                    catalog_amb[gid] = amb
             if len(catalog_hits) == 1:
                 hit_gid, hit_name = catalog_hits[0]
                 gname = names_map.get(hit_gid, hit_gid)
@@ -754,6 +933,7 @@ class GameCardPlugin(Star):
                     hit_gid,
                     hit_name,
                     not_found_text=f"未找到《{gname}》角色「{query}」的本地一图流卡片。",
+                    allow_substring=True,
                 ):
                     yield res
                 return
@@ -761,6 +941,15 @@ class GameCardPlugin(Star):
                 choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname in catalog_hits)
                 yield event.plain_result(
                     f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
+                )
+                return
+            if catalog_amb:
+                amb_parts = [
+                    f"{names_map.get(gid, gid)}({'、'.join(cands)})"
+                    for gid, cands in catalog_amb.items()
+                ]
+                yield event.plain_result(
+                    f"「{query}」在目录中匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
                 )
                 return
 

@@ -1,0 +1,178 @@
+"""跨游戏统一卡片质量门控与英文泄漏检测（零 AstrBot 依赖）。"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+
+# 合法出现在中文一图流中的缩写/代号/游戏专有名词（忽略大小写或按精确边界剔除）
+_SAFE_TOKEN_RE = re.compile(
+    r"(?:"
+    r"O\.B\.J\.|J\.E\.T\.|M\.I\."
+    r"|\bLv\.?\s*\d+(?:\s*[~-]\s*\d+)?"
+    r"|\b[PMCT]\d+\b"
+    r"|\bv\d+(?:\.\d+)*\b"
+    r"|\b(?:SP|NPC|COST|DPS|CD|AOE|DoT|HP%|ATK%|DEF%)\b"
+    r")",
+    re.I,
+)
+
+# 明确未翻译的属性/条件词（即便夹在中文中也判定为英文泄漏）
+_UNTRANSLATED_STAT_WORD_RE = re.compile(
+    r"\b(?:"
+    r"Attack|Defense|Health|Impact|Crit\s*Rate|Crit\s*DMG|CRIT\s*RATE|CRIT\s*DMG"
+    r"|Anomaly\s*Proficiency|Anomaly\s*Mastery|Energy\s*Regen|PEN\s*Ratio|Sheer\s*Force"
+    r"|Physical\s*DMG|Fire\s*DMG|Ice\s*DMG|Frost\s*DMG|Electric\s*DMG|Ether\s*DMG"
+    r"|Wind\s*DMG|Lumen\s*DMG|Auric\s*Ink\s*DMG|Honed\s*Edge\s*DMG|Blazing\s*Source\s*DMG"
+    r"|Until|in\s+statscreen|in\s+combat|before\s+combat|out\s+of\s+combat"
+    r")\b",
+    re.I,
+)
+
+_MULTI_EN_WORDS_RE = re.compile(r"\b[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){1,}\b")
+_SINGLE_EN_WORD_RE = re.compile(r"\b[A-Za-z]{3,}\b")
+
+
+def has_cjk(text: str) -> bool:
+    """判断字符串是否包含中文汉字。"""
+    return bool(_CJK_RE.search(str(text or "")))
+
+
+def detect_english_leak(text: Any) -> bool:
+    """检测本应为中文的展示字段是否发生英文原文或未译属性泄漏。"""
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+
+    cleaned = _SAFE_TOKEN_RE.sub(" ", raw)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    if not cleaned:
+        return False
+
+    if _UNTRANSLATED_STAT_WORD_RE.search(cleaned):
+        return True
+
+    if not has_cjk(cleaned):
+        return bool(_SINGLE_EN_WORD_RE.search(cleaned))
+
+    # 含中文的文本中如果夹杂 2 个及以上连续英文词（如 "(达4000 in statscreen)"），判定为泄漏
+    if _MULTI_EN_WORDS_RE.search(cleaned):
+        return True
+
+    return False
+
+
+def _scan_fields_for_leaks(
+    items: list[tuple[str, Any]],
+    issues: list[str],
+    seen: set[str],
+) -> None:
+    for label, val in items:
+        if detect_english_leak(val):
+            key = f"english_leak:{label}"
+            if key not in seen:
+                seen.add(key)
+                issues.append(key)
+
+
+def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
+    """校验角色卡片结构化数据是否存在降级、英文泄漏或关键详情缺失，返回问题列表。"""
+    if not isinstance(char_json, dict) or not char_json:
+        return []
+
+    issues: list[str] = []
+    seen: set[str] = set()
+    meta = char_json.get("meta") or {}
+    if meta.get("degraded"):
+        issues.append("degraded_sync")
+        seen.add("degraded_sync")
+
+    gid = (game_id or meta.get("game_id") or "").strip().lower()
+    checks: list[tuple[str, Any]] = []
+
+    if gid == "zzz":
+        for w in (char_json.get("w_engines") or {}).get("items") or []:
+            checks.append(("w_engine_name", w.get("name")))
+            checks.append(("w_engine_main_stat", w.get("main_stat")))
+            checks.append(("w_engine_note", w.get("note")))
+
+        dd = char_json.get("drive_discs") or {}
+        for d in dd.get("four_pc") or []:
+            checks.append(("drive_disc_4pc_name", d.get("name")))
+            checks.append(("drive_disc_2pc_desc", d.get("two_pc")))
+            checks.append(("drive_disc_4pc_desc", d.get("four_pc")))
+        for d in dd.get("two_pc") or []:
+            checks.append(("drive_disc_2pc_name", d.get("name")))
+        for ms in dd.get("main_stats") or []:
+            checks.append(("drive_disc_main_stat", ms.get("stat")))
+        for sub in dd.get("sub_stats") or []:
+            checks.append(("drive_disc_sub_stat", sub))
+
+        for b in (char_json.get("bangboos") or {}).get("items") or []:
+            checks.append(("bangboo_name", b.get("name")))
+
+        for t in (char_json.get("teams") or {}).get("items") or []:
+            checks.append(("team_name", t.get("name")))
+            for m in t.get("members") or []:
+                checks.append(("team_member_name", m.get("name")))
+            if isinstance(t.get("bangboo"), dict):
+                checks.append(("team_bangboo_name", t["bangboo"].get("name")))
+
+        # 若已有攻略框架但 HoYoWiki 详情完全缺失（无 ID、无材料、全占位影画且无简评），标记残缺
+        has_core_guide = bool(
+            (char_json.get("w_engines") or {}).get("items")
+            or dd.get("four_pc")
+            or dd.get("main_stats")
+        )
+        mats = char_json.get("materials") or {}
+        has_mats = bool(mats.get("ascension_60") or mats.get("skill_upgrade"))
+        ch = char_json.get("character") or {}
+        mindscapes = ch.get("mindscapes") or []
+        all_placeholder_ms = bool(mindscapes) and all(
+            str(m.get("title") or "").startswith("意象影画 ") and not str(m.get("summary") or "").strip()
+            for m in mindscapes
+        )
+        if (
+            has_core_guide
+            and not str(meta.get("hoyowiki_id") or "").strip()
+            and not has_mats
+            and all_placeholder_ms
+            and not str(ch.get("role_comment") or "").strip()
+        ):
+            issues.append("missing_hoyowiki_detail")
+
+    elif gid == "endfield":
+        for w in (char_json.get("weapons") or {}).get("items") or []:
+            checks.append(("weapon_name", w.get("name")))
+            checks.append(("weapon_main_stat", w.get("main_stat")))
+
+        gear = char_json.get("gear") or {}
+        for gs in gear.get("sets") or []:
+            checks.append(("gear_set_name", gs.get("name")))
+            checks.append(("gear_set_desc", gs.get("three_pc")))
+        for gp in gear.get("pieces") or []:
+            checks.append(("gear_piece_name", gp.get("name")))
+        for sf in gear.get("stat_focus") or []:
+            checks.append(("gear_stat_focus", sf))
+
+        for t in (char_json.get("teams") or {}).get("items") or []:
+            checks.append(("team_name", t.get("name")))
+            checks.append(("team_tag", t.get("tag")))
+            checks.append(("team_note", t.get("note")))
+            for m in t.get("members") or []:
+                checks.append(("team_member_name", m.get("name")))
+                if m.get("weapon"):
+                    checks.append(("team_member_weapon", m.get("weapon")))
+
+    else:
+        for w in (char_json.get("weapons") or {}).get("items") or []:
+            checks.append(("weapon_name", w.get("name")))
+        for t in (char_json.get("teams") or {}).get("items") or []:
+            checks.append(("team_name", t.get("name")))
+            for m in t.get("members") or []:
+                checks.append(("team_member_name", m.get("name")))
+
+    _scan_fields_for_leaks(checks, issues, seen)
+    return issues

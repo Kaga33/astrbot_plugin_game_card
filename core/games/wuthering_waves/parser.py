@@ -13,7 +13,9 @@ from typing import Any
 
 from PIL import Image
 
+from ...dict_cache import load_url_manifest, should_redownload_asset, update_url_manifest_entry
 from ...paths import DEFAULT_GAME_ID, GameRuntimePaths, RuntimePaths, get_runtime_paths
+from ...quality import evaluate_card_quality
 
 HOME_URL = "https://wiki.kurobbs.com/mc/home"
 CATALOGUE_API_URL = "https://api.kurobbs.com/wiki/core/catalogue/item/getPage"
@@ -173,7 +175,15 @@ def download_image(
     if not url:
         return "", None
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    if not target_path.exists() or target_path.stat().st_size == 0:
+    base_dir = Path(data_dir).resolve() if data_dir is not None else get_runtime_paths().for_game(DEFAULT_GAME_ID).data_dir.resolve()
+    try:
+        rel_key = target_path.resolve().relative_to(base_dir).as_posix()
+    except ValueError:
+        rel_key = target_path.name
+    manifest_path = base_dir / "assets" / ".url_manifest.json"
+    manifest = load_url_manifest(manifest_path)
+
+    if should_redownload_asset(target_path, url, manifest, rel_key):
         try:
             resp = context.request.get(
                 url,
@@ -188,11 +198,17 @@ def download_image(
             )
             if not resp.ok:
                 print(f"  [WARN] Image HTTP {resp.status}: {url}")
-                return "", None
-            target_path.write_bytes(resp.body())
+                if not (target_path.exists() and target_path.stat().st_size > 0):
+                    return "", None
+            else:
+                tmp_path = target_path.with_name(f".{target_path.name}.tmp")
+                tmp_path.write_bytes(resp.body())
+                tmp_path.replace(target_path)
+                update_url_manifest_entry(manifest_path, manifest, rel_key, url)
         except Exception as e:
             print(f"  [WARN] Image download failed ({url}): {e}")
-            return "", None
+            if not (target_path.exists() and target_path.stat().st_size > 0):
+                return "", None
 
     try:
         with Image.open(target_path) as img:
@@ -204,7 +220,6 @@ def download_image(
         target_path.unlink(missing_ok=True)
         return "", None
 
-    base_dir = Path(data_dir).resolve() if data_dir is not None else get_runtime_paths().for_game(DEFAULT_GAME_ID).data_dir
     rel = target_path.resolve().relative_to(base_dir).as_posix()
     return rel, size
 
@@ -479,6 +494,8 @@ def is_char_missing_data(json_path: Path, template_hash: str) -> bool:
     if not weapons or not has_echo:
         return True
     if not t_items and (not t_note or meta_hash != template_hash):
+        return True
+    if evaluate_card_quality(DEFAULT_GAME_ID, d):
         return True
     return False
 

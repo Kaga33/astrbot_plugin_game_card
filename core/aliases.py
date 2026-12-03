@@ -1,10 +1,11 @@
-"""角色名称归一化、多游戏作用域别名解析与本地卡片/JSON 文件定位。"""
+"""角色名称归一化、多游戏作用域多级智能别名匹配与本地卡片/JSON 文件定位。"""
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .paths import (
@@ -14,10 +15,28 @@ from .paths import (
     get_runtime_paths,
 )
 
+GENERIC_QUERY_STOPWORDS = frozenset(
+    {
+        "角色",
+        "干员",
+        "代理人",
+        "共鸣者",
+        "攻略",
+        "一图流",
+        "新角色",
+        "全角色",
+        "卡片",
+        "图鉴",
+        "面板",
+        "配队",
+        "推荐",
+    }
+)
+
 
 def normalize_key(text: str) -> str:
-    """去除空白、间隔号与常见符号后转小写，用于模糊匹配。"""
-    return re.sub(r"[\s·•\-_.]+", "", str(text or "")).lower()
+    """去除空白、间隔号、常见符号与书名号后转小写，用于模糊匹配。"""
+    return re.sub(r"[\s·•\-_.「」『』【】\[\]()（）]+", "", str(text or "")).lower()
 
 
 def safe_filename(name: str) -> str:
@@ -25,8 +44,87 @@ def safe_filename(name: str) -> str:
     return re.sub(r'[\\/:*?"<>|]+', "_", str(name or "")).strip()
 
 
+def extract_auto_aliases(canonical_name: str, en_name: str = "") -> list[str]:
+    """从标准角色名与英文名自动派生分段简称与英文检索键（零人工维护）。"""
+    aliases: list[str] = []
+    seen: set[str] = set()
+
+    def _add(tok: str) -> None:
+        cleaned = re.sub(r"[「」『』【】]+", "", str(tok or "")).strip()
+        nk = normalize_key(cleaned)
+        if not nk or nk in seen:
+            return
+        if re.search(r"[\u4e00-\u9fff]", cleaned):
+            if len(nk) < 2:
+                return
+        elif len(nk) < 3:
+            return
+        seen.add(nk)
+        aliases.append(cleaned)
+
+    raw_cn = str(canonical_name or "").strip()
+    if raw_cn:
+        # 仅按复名分隔符（· / • / &）拆分，不按 '-' 拆分以防漂泊者形态歧义
+        for seg in re.split(r"[·•&]+", raw_cn):
+            _add(seg)
+        stripped = re.sub(r"[「」『』【】]+", "", raw_cn).strip()
+        if stripped and stripped != raw_cn:
+            _add(stripped)
+
+    raw_en = str(en_name or "").strip()
+    if raw_en:
+        _add(raw_en)
+        for tok in re.split(r"[^a-zA-Z0-9]+", raw_en):
+            if len(tok) >= 3:
+                _add(tok)
+
+    return aliases
+
+
+def _is_prefix_or_substr_eligible(query: str) -> bool:
+    """校验前缀/子串匹配门控：过滤通用停用词，要求中文>=2字或纯ASCII>=3字符。"""
+    raw = (query or "").strip()
+    norm_q = normalize_key(raw)
+    if not norm_q:
+        return False
+    if raw in GENERIC_QUERY_STOPWORDS or norm_q in GENERIC_QUERY_STOPWORDS:
+        return False
+    if re.search(r"[\u4e00-\u9fff]", norm_q):
+        return len(norm_q) >= 2
+    return len(norm_q) >= 3
+
+
+def _load_en_names_from_chars_dir(chars_dir: Path, stems: Sequence[str]) -> dict[str, str]:
+    """从本地 chars/*.json 轻量读取 character.en_name，用于英文名/slug 自动匹配。"""
+    if not chars_dir.is_dir():
+        return {}
+    out: dict[str, str] = {}
+    for stem in stems:
+        jp = chars_dir / f"{stem}.json"
+        if not jp.is_file() or jp.stat().st_size == 0:
+            continue
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(data, dict):
+            en_name = str(((data.get("character") or {}).get("en_name")) or "").strip()
+            if en_name:
+                out[stem] = en_name
+    return out
+
+
+@dataclass(frozen=True)
+class MatchResult:
+    """多级智能角色匹配结果。"""
+
+    canonical: str | None
+    ambiguous: list[str] = field(default_factory=list)
+    match_tier: str = ""
+
+
 class AliasResolver:
-    """基于 aliases.json 的角色外号/简称归一化解析器（支持单文件或多文件合并）。"""
+    """基于 aliases.json 的角色外号/简称归一化解析器（支持多文件合并与多级智能匹配）。"""
 
     def __init__(self, aliases_path: Path | Sequence[Path] | None = ALIASES_PATH):
         if aliases_path is None:
@@ -49,15 +147,23 @@ class AliasResolver:
         for path in self.aliases_paths:
             if not path.is_file():
                 continue
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                for alias, canonical in data.items():
-                    a = str(alias).strip()
-                    c = str(canonical).strip()
-                    if a and c:
-                        self.exact[a] = c
-                        self.lower[a.lower()] = c
-                        self.norm[normalize_key(a)] = c
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            if path.name == "i18n_terms.json" and isinstance(data.get("character_overrides"), dict):
+                entries = data["character_overrides"]
+            else:
+                entries = data
+            for alias, canonical in entries.items():
+                a = str(alias).strip()
+                c = str(canonical).strip()
+                if a and c:
+                    self.exact[a] = c
+                    self.lower[a.lower()] = c
+                    self.norm[normalize_key(a)] = c
         return len(self.exact)
 
     def resolve_name(self, raw_name: str) -> str:
@@ -72,37 +178,168 @@ class AliasResolver:
             or query
         )
 
+    def match_candidates(
+        self,
+        raw_name: str,
+        candidates: Sequence[str],
+        *,
+        en_names: Mapping[str, str] | None = None,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> MatchResult:
+        """按 L1精确 -> L2自动派生分段/英文名 -> L3唯一前缀 -> L4唯一包含 执行多级匹配。"""
+        query = (raw_name or "").strip()
+        if not query or not candidates:
+            return MatchResult(None)
+
+        dedup_cands: list[str] = []
+        cand_by_norm: dict[str, str] = {}
+        for c in candidates:
+            cs = str(c or "").strip()
+            if not cs:
+                continue
+            nc = normalize_key(cs)
+            if nc and nc not in cand_by_norm:
+                cand_by_norm[nc] = cs
+                dedup_cands.append(cs)
+
+        if not dedup_cands:
+            return MatchResult(None)
+
+        resolved = self.resolve_name(query)
+        norm_query = normalize_key(query)
+        norm_resolved = normalize_key(resolved)
+
+        # L1: 精确别名或归一化全等命中
+        if norm_resolved and norm_resolved in cand_by_norm:
+            return MatchResult(cand_by_norm[norm_resolved], match_tier="L1")
+        if norm_query and norm_query in cand_by_norm:
+            return MatchResult(cand_by_norm[norm_query], match_tier="L1")
+
+        # L2: 自动派生分段名 / 英文名全等命中
+        auto_cache: dict[str, list[str]] = {}
+
+        def _get_auto(cand: str) -> list[str]:
+            if cand not in auto_cache:
+                en = (en_names or {}).get(cand, "")
+                auto_cache[cand] = extract_auto_aliases(cand, en)
+            return auto_cache[cand]
+
+        l2_hits: list[str] = []
+        for cand in dedup_cands:
+            auto_norms = {normalize_key(a) for a in _get_auto(cand)}
+            if (norm_query and norm_query in auto_norms) or (norm_resolved and norm_resolved in auto_norms):
+                l2_hits.append(cand)
+        if len(l2_hits) == 1:
+            return MatchResult(l2_hits[0], match_tier="L2")
+        if len(l2_hits) > 1:
+            return MatchResult(None, ambiguous=l2_hits, match_tier="L2")
+
+        if not _is_prefix_or_substr_eligible(query):
+            return MatchResult(None)
+
+        # L3: 唯一前缀匹配（中文>=2字 / 英文>=3字母）
+        if allow_prefix and norm_query:
+            l3_hits: list[str] = []
+            for cand in dedup_cands:
+                keys = [normalize_key(cand), *(normalize_key(a) for a in _get_auto(cand))]
+                if any(k.startswith(norm_query) for k in keys if k):
+                    l3_hits.append(cand)
+            if len(l3_hits) == 1:
+                return MatchResult(l3_hits[0], match_tier="L3")
+            if len(l3_hits) > 1:
+                return MatchResult(None, ambiguous=l3_hits, match_tier="L3")
+
+        # L4: 唯一包含匹配（仅限显式指令）
+        if allow_substring and norm_query:
+            l4_hits: list[str] = []
+            for cand in dedup_cands:
+                keys = [normalize_key(cand), *(normalize_key(a) for a in _get_auto(cand))]
+                if any(norm_query in k for k in keys if k):
+                    l4_hits.append(cand)
+            if len(l4_hits) == 1:
+                return MatchResult(l4_hits[0], match_tier="L4")
+            if len(l4_hits) > 1:
+                return MatchResult(None, ambiguous=l4_hits, match_tier="L4")
+
+        return MatchResult(None)
+
     def _resolve_in_dir(
         self,
         raw_name: str,
         target_dir: Path,
         suffix: str,
-    ) -> tuple[str, Path | None]:
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+        en_names: Mapping[str, str] | None = None,
+    ) -> tuple[str, Path | None, list[str]]:
         query = (raw_name or "").strip()
         if not query or any(ch in query for ch in ("/", "\\", "..")):
-            return query, None
+            return query, None, []
 
         canonical = self.resolve_name(query)
         base_dir = Path(target_dir).resolve()
         safe_name = safe_filename(canonical)
         if not safe_name:
-            return canonical, None
+            return canonical, None, []
 
         candidate = (base_dir / f"{safe_name}{suffix}").resolve()
         if candidate.parent == base_dir and candidate.is_file() and candidate.stat().st_size > 0:
-            return canonical, candidate
+            return canonical, candidate, []
 
-        if base_dir.is_dir():
-            target_norm = normalize_key(canonical)
-            for p in base_dir.iterdir():
-                if not p.is_file() or p.suffix.lower() != suffix.lower():
-                    continue
-                if normalize_key(p.stem) == target_norm and p.stat().st_size > 0:
-                    matched = p.resolve()
-                    if matched.parent == base_dir:
-                        return p.stem, matched
+        if not base_dir.is_dir():
+            return canonical, None, []
 
-        return canonical, None
+        file_by_stem: dict[str, Path] = {}
+        for p in sorted(base_dir.iterdir()):
+            if not p.is_file() or p.suffix.lower() != suffix.lower():
+                continue
+            if p.stat().st_size <= 0:
+                continue
+            matched = p.resolve()
+            if matched.parent == base_dir:
+                file_by_stem[p.stem] = matched
+
+        if not file_by_stem:
+            return canonical, None, []
+
+        stems = list(file_by_stem.keys())
+        resolved_en = en_names
+        if resolved_en is None:
+            if suffix.lower() == ".json":
+                resolved_en = _load_en_names_from_chars_dir(base_dir, stems)
+            elif suffix.lower() == ".png" and base_dir.name == "cards":
+                resolved_en = _load_en_names_from_chars_dir(base_dir.parent / "chars", stems)
+
+        match_res = self.match_candidates(
+            query,
+            stems,
+            en_names=resolved_en,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
+        if match_res.canonical and match_res.canonical in file_by_stem:
+            return match_res.canonical, file_by_stem[match_res.canonical], []
+        return canonical, None, match_res.ambiguous
+
+    def resolve_card_match(
+        self,
+        raw_name: str,
+        cards_dir: Path | None = None,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> tuple[str, Path | None, list[str]]:
+        """定位已渲染本地 PNG 卡片，返回 (标准名, 文件路径或None, 歧义候选列表)。"""
+        target_dir = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
+        return self._resolve_in_dir(
+            raw_name,
+            target_dir,
+            ".png",
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
 
     def resolve_card_path(
         self,
@@ -110,8 +347,26 @@ class AliasResolver:
         cards_dir: Path | None = None,
     ) -> tuple[str, Path | None]:
         """定位已渲染的本地 PNG 卡片文件路径。"""
-        target_dir = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
-        return self._resolve_in_dir(raw_name, target_dir, ".png")
+        canonical, path, _ = self.resolve_card_match(raw_name, cards_dir=cards_dir)
+        return canonical, path
+
+    def resolve_json_match(
+        self,
+        raw_name: str,
+        data_chars_dir: Path | None = None,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> tuple[str, Path | None, list[str]]:
+        """定位已抓取本地角色 JSON，返回 (标准名, 文件路径或None, 歧义候选列表)。"""
+        target_dir = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
+        return self._resolve_in_dir(
+            raw_name,
+            target_dir,
+            ".json",
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
 
     def resolve_json_path(
         self,
@@ -119,8 +374,8 @@ class AliasResolver:
         data_chars_dir: Path | None = None,
     ) -> tuple[str, Path | None]:
         """定位已抓取的本地角色结构化 JSON 文件路径。"""
-        target_dir = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
-        return self._resolve_in_dir(raw_name, target_dir, ".json")
+        canonical, path, _ = self.resolve_json_match(raw_name, data_chars_dir=data_chars_dir)
+        return canonical, path
 
     @staticmethod
     def list_available_cards(cards_dir: Path | None = None) -> list[str]:
@@ -146,11 +401,19 @@ class MultiGameAliasResolver:
         self._resolvers: dict[str, AliasResolver] = dict(resolvers or {})
 
     @classmethod
-    def from_adapters(cls, adapters: Sequence) -> MultiGameAliasResolver:
+    def from_adapters(
+        cls,
+        adapters: Sequence,
+        *,
+        runtime_paths: RuntimePaths | None = None,
+    ) -> MultiGameAliasResolver:
         """基于已注册游戏适配器构建分游戏作用域的解析器集合。"""
         mapping: dict[str, AliasResolver] = {}
         for adapter in adapters:
-            mapping[adapter.game_id] = adapter.get_resolver()
+            try:
+                mapping[adapter.game_id] = adapter.get_resolver(runtime_paths=runtime_paths)
+            except TypeError:
+                mapping[adapter.game_id] = adapter.get_resolver()
         return cls(mapping)
 
     def get_resolver(self, game_id: str) -> AliasResolver:
@@ -167,15 +430,80 @@ class MultiGameAliasResolver:
     def resolve_name(self, game_id: str, raw_name: str) -> str:
         return self.get_resolver(game_id).resolve_name(raw_name)
 
+    def resolve_card_match(
+        self,
+        game_id: str,
+        raw_name: str,
+        runtime_paths: RuntimePaths | None = None,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> tuple[str, Path | None, list[str]]:
+        paths = runtime_paths or get_runtime_paths()
+        game_paths = paths.for_game(game_id)
+        return self.get_resolver(game_id).resolve_card_match(
+            raw_name,
+            game_paths.cards_dir,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
+
     def resolve_card_path(
         self,
         game_id: str,
         raw_name: str,
         runtime_paths: RuntimePaths | None = None,
     ) -> tuple[str, Path | None]:
+        canonical, path, _ = self.resolve_card_match(game_id, raw_name, runtime_paths)
+        return canonical, path
+
+    def resolve_any_game_detailed(
+        self,
+        raw_name: str,
+        runtime_paths: RuntimePaths | None = None,
+        *,
+        enabled_games: Sequence[str] | None = None,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> tuple[list[tuple[str, str, Path]], dict[str, list[str]]]:
+        """跨游戏搜索匹配卡片：优先返回精确(L1/L2)命中，无精确命中时返回前缀/包含(L3/L4)唯一命中与歧义表。"""
         paths = runtime_paths or get_runtime_paths()
-        game_paths = paths.for_game(game_id)
-        return self.get_resolver(game_id).resolve_card_path(raw_name, game_paths.cards_dir)
+        candidates = list(enabled_games) if enabled_games is not None else list(self._resolvers.keys())
+        exact_hits: list[tuple[str, str, Path]] = []
+        fuzzy_hits: list[tuple[str, str, Path]] = []
+        ambiguous_by_game: dict[str, list[str]] = {}
+
+        for gid in candidates:
+            canonical, exact_path, amb1 = self.resolve_card_match(
+                gid,
+                raw_name,
+                paths,
+                allow_prefix=False,
+                allow_substring=False,
+            )
+            if exact_path is not None:
+                exact_hits.append((gid, canonical, exact_path))
+                continue
+            if amb1:
+                ambiguous_by_game[gid] = amb1
+                continue
+
+            if allow_prefix or allow_substring:
+                f_canon, f_path, f_amb = self.resolve_card_match(
+                    gid,
+                    raw_name,
+                    paths,
+                    allow_prefix=allow_prefix,
+                    allow_substring=allow_substring,
+                )
+                if f_path is not None:
+                    fuzzy_hits.append((gid, f_canon, f_path))
+                elif f_amb:
+                    ambiguous_by_game[gid] = f_amb
+
+        if exact_hits:
+            return exact_hits, {}
+        return fuzzy_hits, ambiguous_by_game
 
     def resolve_any_game(
         self,
@@ -183,13 +511,15 @@ class MultiGameAliasResolver:
         runtime_paths: RuntimePaths | None = None,
         *,
         enabled_games: Sequence[str] | None = None,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
     ) -> list[tuple[str, str, Path]]:
         """在多个游戏作用域内搜索匹配卡片，返回 [(game_id, canonical_name, card_path)]。"""
-        paths = runtime_paths or get_runtime_paths()
-        candidates = list(enabled_games) if enabled_games is not None else list(self._resolvers.keys())
-        hits: list[tuple[str, str, Path]] = []
-        for gid in candidates:
-            canonical, card_path = self.resolve_card_path(gid, raw_name, paths)
-            if card_path is not None:
-                hits.append((gid, canonical, card_path))
+        hits, _ = self.resolve_any_game_detailed(
+            raw_name,
+            runtime_paths,
+            enabled_games=enabled_games,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
         return hits

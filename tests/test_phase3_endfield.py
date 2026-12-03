@@ -24,6 +24,7 @@ from core.games.endfield.sources import (
     build_endfield_dictionaries,
     build_endfield_kb_markdown,
     clean_wikitext_markup,
+    fetch_bwiki_dictionaries,
     load_i18n_terms,
     merge_prydwen_catalog_entries,
     parse_bwiki_gear_index,
@@ -36,7 +37,7 @@ from core.games.endfield.sources import (
     parse_prydwen_endfield_slugs,
     translate_stat_expr,
 )
-from core.paths import TEMPLATES_DIR
+from core.paths import TEMPLATES_DIR, RuntimePaths
 
 
 def _bwiki_revisions_fixture() -> dict:
@@ -566,6 +567,90 @@ class TestPhase3Endfield(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 ef.probe_catalog()
             mock_prydwen.assert_not_called()
+
+    def test_endfield_bwiki_dict_cache_no_english_team_leak_and_smart_matching(self) -> None:
+        terms = load_i18n_terms()
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "cache" / "bwiki_dicts.json"
+            wp_fixture = parse_bwiki_weapons_index(_bwiki_weapons_html_fixture())
+            gear_fixture = parse_bwiki_gear_index(_bwiki_gear_html_fixture())
+
+            with (
+                mock.patch("core.games.endfield.sources.fetch_bwiki_weapons_index", return_value=wp_fixture),
+                mock.patch("core.games.endfield.sources.fetch_bwiki_gear_index", return_value=gear_fixture),
+            ):
+                wps, gear = fetch_bwiki_dictionaries(cache_path=cache_path)
+            self.assertTrue(cache_path.is_file())
+            self.assertEqual(len(wps), 3)
+
+            # 在线失败时从磁盘缓存恢复
+            with (
+                mock.patch("core.games.endfield.sources.fetch_bwiki_weapons_index", side_effect=RuntimeError("567")),
+                mock.patch("core.games.endfield.sources.fetch_bwiki_gear_index", side_effect=RuntimeError("567")),
+            ):
+                wps2, gear2 = fetch_bwiki_dictionaries(cache_path=cache_path)
+            self.assertEqual(len(wps2), 3)
+            self.assertIn("脉冲式", gear2["sets_by_name"])
+
+            # 无缓存且在线失败时 Fail-Fast
+            with (
+                mock.patch("core.games.endfield.sources.fetch_bwiki_weapons_index", side_effect=RuntimeError("567")),
+                mock.patch("core.games.endfield.sources.fetch_bwiki_gear_index", side_effect=RuntimeError("567")),
+            ):
+                with self.assertRaises(RuntimeError):
+                    fetch_bwiki_dictionaries(cache_path=Path(tmp) / "missing.json")
+
+            # Prydwen 英文团队名与 Writeup 不应泄漏到中文终末地卡片
+            prydwen_en_team = {
+                "character": {"name": "Perlica", "rarity": "5", "element": "Electric", "class": "Caster", "weaponType": "Arts Unit"},
+                "weaponRecs": [{"Weapon": "Stanza of Memorials", "Percentage_top": "100%"}],
+                "gearSetRecs": [{"Set": "Pulser Labs", "Perc_team": "98%"}],
+                "teams": [
+                    {
+                        "Name": "Electric Caster Hypercarry",
+                        "Member_1_Name": "perlica",
+                        "Member_2_Name": "antal",
+                        "Writeup": "<p>High uptime electric team rotation.</p>",
+                    }
+                ],
+                "global_characters": [
+                    {"slug": "perlica", "name": "Perlica"},
+                    {"slug": "antal", "name": "Antal"},
+                ],
+                "global_weapons": [],
+                "global_gear_sets": [],
+            }
+            dicts = build_endfield_dictionaries(
+                [{"name": "佩丽卡", "rarity": 5, "element": "电磁", "op_class": "术师"}],
+                wp_fixture,
+                gear_fixture,
+                terms,
+            )
+            card_json, _ = assemble_endfield_character(
+                {"name": "佩丽卡", "rarity": 5, "element": "电磁", "op_class": "术师", "entry_id": "301"},
+                {},
+                prydwen_en_team,
+                dicts,
+                terms,
+                template_hash="h_ef",
+            )
+            team0 = card_json["teams"]["items"][0]
+            self.assertEqual(team0["tag"], "主力配队")
+            self.assertNotIn("High uptime", team0["note"])
+            ef = get_adapter("endfield")
+            self.assertTrue(ef.check_guide_readiness(card_json).ready)
+
+            # 终末地前瞻/前缀智能匹配
+            gp = RuntimePaths.from_data_dir(tmp).for_game("endfield")
+            gp.ensure_dirs()
+            (gp.cards_dir / "莱万汀.png").write_bytes(b"EF-PNG")
+            (gp.chars_dir / "莱万汀.json").write_text(
+                json.dumps({"character": {"name": "莱万汀", "en_name": "LAEVATAIN"}}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            resolver = ef.get_resolver()
+            self.assertEqual(resolver.resolve_card_match("莱万", gp.cards_dir)[0], "莱万汀")
+            self.assertEqual(resolver.resolve_card_match("laevatain", gp.cards_dir)[0], "莱万汀")
 
 
 if __name__ == "__main__":

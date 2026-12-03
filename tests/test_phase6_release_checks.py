@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
+import json
 import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-from core import get_project_version
+from core import discover_adapters, get_project_version
 from core.paths import ROOT_DIR
 
 
@@ -20,8 +21,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         meta_text = meta_path.read_text(encoding="utf-8")
         self.assertIn("name: astrbot_plugin_game_card", meta_text)
         self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", meta_text)
-        self.assertIn("version: v2.1.5", meta_text)
-        self.assertEqual(get_project_version(), "v2.1.5")
+        self.assertIn("version: v2.2.0", meta_text)
+        self.assertEqual(get_project_version(), "v2.2.0")
 
         req_path = ROOT_DIR / "requirements.txt"
         req_text = req_path.read_text(encoding="utf-8").lower()
@@ -156,6 +157,20 @@ for adapter in adapters:
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"子进程失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
+
+    def test_ww_aliases_consistent_and_all_adapters_contract(self) -> None:
+        root_aliases = json.loads((ROOT_DIR / "data" / "aliases.json").read_text(encoding="utf-8"))
+        ww_aliases = json.loads(
+            (ROOT_DIR / "core" / "games" / "wuthering_waves" / "aliases.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(root_aliases, ww_aliases)
+
+        for adapter in discover_adapters(refresh=True):
+            self.assertTrue(callable(getattr(adapter, "evaluate_quality", None)))
+            res = adapter.evaluate_quality({"meta": {"degraded": True}})
+            self.assertIn("degraded_sync", res)
+            resolver = adapter.get_resolver()
+            self.assertTrue(callable(getattr(resolver, "match_candidates", None)))
 
 
 if __name__ == "__main__":

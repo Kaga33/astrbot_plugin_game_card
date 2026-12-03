@@ -1,6 +1,14 @@
 """多游戏角色一图流核心层：路径管理、适配器注册、别名解析、HTML 渲染与同步（零 AstrBot 依赖）。"""
 
-from .aliases import AliasResolver, MultiGameAliasResolver, normalize_key, safe_filename
+from .aliases import (
+    GENERIC_QUERY_STOPWORDS,
+    AliasResolver,
+    MatchResult,
+    MultiGameAliasResolver,
+    extract_auto_aliases,
+    normalize_key,
+    safe_filename,
+)
 from .games.base import BaseGameAdapter
 from .help_card import (
     build_help_context,
@@ -52,6 +60,7 @@ from .paths import (
     resolve_plugin_data_dir,
     resolve_python_env,
 )
+from .quality import detect_english_leak, evaluate_card_quality, has_cjk
 from .registry import discover_adapters, get_adapter, list_game_ids, resolve_game_id
 from .renderer import (
     create_jinja_env,
@@ -94,6 +103,7 @@ __all__ = [
     "ENV_DATA_DIR",
     "ENV_PYTHON",
     "GAME_ICONS_DIR",
+    "GENERIC_QUERY_STOPWORDS",
     "KB_DOCS_DIR",
     "LEGACY_ENV_DATA_DIR",
     "LEGACY_ENV_PYTHON",
@@ -115,6 +125,7 @@ __all__ = [
     "CycleReport",
     "GameCheckReport",
     "GameRuntimePaths",
+    "MatchResult",
     "MultiGameAliasResolver",
     "ParsedSubscriptionTargets",
     "PushStateStore",
@@ -132,15 +143,19 @@ __all__ = [
     "compute_help_cache_key",
     "create_jinja_env",
     "deep_merge_override",
+    "detect_english_leak",
     "discover_adapters",
     "ensure_character_card",
     "ensure_runtime_dirs",
+    "evaluate_card_quality",
     "export_help_html",
+    "extract_auto_aliases",
     "fmt_count",
     "get_adapter",
     "get_project_version",
     "get_runtime_paths",
     "get_template_hash",
+    "has_cjk",
     "list_game_ids",
     "load_game_icon_data_uri",
     "load_logo_data_uri",
