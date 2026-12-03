@@ -21,8 +21,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         meta_text = meta_path.read_text(encoding="utf-8")
         self.assertIn("name: astrbot_plugin_game_card", meta_text)
         self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", meta_text)
-        self.assertIn("version: v2.2.3", meta_text)
-        self.assertEqual(get_project_version(), "v2.2.3")
+        self.assertIn("version: v2.2.4", meta_text)
+        self.assertEqual(get_project_version(), "v2.2.4")
 
         req_path = ROOT_DIR / "requirements.txt"
         req_text = req_path.read_text(encoding="utf-8").lower()

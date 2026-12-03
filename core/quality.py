@@ -22,11 +22,11 @@ _SAFE_TOKEN_RE = re.compile(
 # 明确未翻译的属性/条件词（即便夹在中文中也判定为英文泄漏）
 _UNTRANSLATED_STAT_WORD_RE = re.compile(
     r"\b(?:"
-    r"Attack|Defense|Health|Impact|Crit\s*Rate|Crit\s*DMG|CRIT\s*RATE|CRIT\s*DMG"
-    r"|Anomaly\s*Proficiency|Anomaly\s*Mastery|Energy\s*Regen|PEN\s*Ratio|Sheer\s*Force"
+    r"Attack|Defense|Health|Impact|Crit\s*Rate|Crit\s*DMG|Crit\s*Damage|CRIT\s*RATE|CRIT\s*DMG|CRIT\s*Damage"
+    r"|Anomaly\s*Proficiency|Anomaly\s*Profiency|Anomaly\s*Mastery|Energy\s*Regen|PEN\s*Ratio|Sheer\s*Force"
     r"|Physical\s*DMG|Fire\s*DMG|Ice\s*DMG|Frost\s*DMG|Electric\s*DMG|Ether\s*DMG"
     r"|Wind\s*DMG|Lumen\s*DMG|Auric\s*Ink\s*DMG|Honed\s*Edge\s*DMG|Blazing\s*Source\s*DMG"
-    r"|Until|in\s+statscreen|in\s+combat|before\s+combat|out\s+of\s+combat"
+    r"|Until|in\s+stat\s*screen|in\s+combat|before\s+combat|out\s+of\s+combat"
     r")\b",
     re.I,
 )
@@ -153,14 +153,32 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             and not str(m.get("summary") or "").strip()
             for m in mindscapes
         )
-        if (
-            has_core_guide
-            and not str(meta.get("hoyowiki_id") or "").strip()
-            and not has_mats
-            and all_placeholder_ms
-            and not str((ch.get("role_comment") if isinstance(ch, dict) else "") or "").strip()
-        ):
-            issues.append("missing_hoyowiki_detail")
+        if has_core_guide and not has_mats:
+            if str(meta.get("hoyowiki_id") or "").strip():
+                if "missing_materials" not in seen:
+                    seen.add("missing_materials")
+                    issues.append("missing_materials")
+            elif all_placeholder_ms and not str((ch.get("role_comment") if isinstance(ch, dict) else "") or "").strip():
+                if "missing_hoyowiki_detail" not in seen:
+                    seen.add("missing_hoyowiki_detail")
+                    issues.append("missing_hoyowiki_detail")
+
+        all_mats = [
+            m
+            for m in (
+                (mats.get("ascension_60") if isinstance(mats, dict) else []) or []
+            ) + (
+                (mats.get("skill_upgrade") if isinstance(mats, dict) else []) or []
+            )
+            if isinstance(m, dict)
+        ]
+        has_localized_assets = bool(
+            isinstance(ch, dict) and (ch.get("portrait_local") or ch.get("stand_local"))
+        ) or any(bool(m.get("icon_local")) for m in all_mats)
+        if has_localized_assets and any(not str(m.get("icon_local") or "").strip() for m in all_mats):
+            if "missing_material_icon" not in seen:
+                seen.add("missing_material_icon")
+                issues.append("missing_material_icon")
 
     elif gid == "endfield":
         for w in (char_json.get("weapons") or {}).get("items") or []:
@@ -179,7 +197,13 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             for gp in gear.get("pieces") or []:
                 if not isinstance(gp, dict):
                     continue
-                checks.append(("gear_piece_name", gp.get("name")))
+                gp_name = str(gp.get("name") or "")
+                if "文件:" in gp_name or re.search(r"\.(?:png|jpg|jpeg|webp)\b", gp_name, re.I):
+                    dirty_key = "dirty_wiki_markup:gear_piece_name"
+                    if dirty_key not in seen:
+                        seen.add(dirty_key)
+                        issues.append(dirty_key)
+                checks.append(("gear_piece_name", gp_name))
             for sf in gear.get("stat_focus") or []:
                 checks.append(("gear_stat_focus", sf))
 

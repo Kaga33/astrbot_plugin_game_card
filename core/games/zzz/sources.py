@@ -59,8 +59,12 @@ _PERCENT_STATS = frozenset(
         "CRIT Rate%",
         "Crit DMG",
         "Crit DMG%",
+        "Crit Damage",
+        "Crit Damage%",
         "CRIT DMG",
         "CRIT DMG%",
+        "CRIT Damage",
+        "CRIT Damage%",
         "HP%",
         "DEF%",
         "PEN Ratio",
@@ -472,6 +476,80 @@ def fetch_hoyowiki_dictionaries(
         except Exception as exc:
             print(f"[WARN] Save HoYoWiki dictionary cache failed: {exc}")
 
+    # 自动补齐 HoYoWiki 单语异步漏同步条目（如列表接口仅有一边收录，通过详情接口反查对端标题）
+    reconcile_budget = 24
+    reconciled_any = False
+    for key in ("agents", "w_engines", "drive_discs", "bangboos"):
+        cat_result = out.get(key) or {}
+        en_list = cat_result.get("en") or []
+        zh_list = cat_result.get("zh") or []
+        if not en_list or not zh_list:
+            continue
+        cached_cat = (cached or {}).get(key) if isinstance((cached or {}).get(key), dict) else {}
+        cached_by_lang = {
+            "en": {
+                str(x.get("entry_page_id") or ""): x
+                for x in (cached_cat.get("en") or [])
+                if isinstance(x, dict) and x.get("entry_page_id")
+            },
+            "zh": {
+                str(x.get("entry_page_id") or ""): x
+                for x in (cached_cat.get("zh") or [])
+                if isinstance(x, dict) and x.get("entry_page_id")
+            },
+        }
+        en_ids = {str(x.get("entry_page_id") or "") for x in en_list if x.get("entry_page_id")}
+        zh_ids = {str(x.get("entry_page_id") or "") for x in zh_list if x.get("entry_page_id")}
+        for missing_lang, lang_code, target_ids, target_list in (
+            ("zh", "zh-cn", sorted(en_ids - zh_ids), zh_list),
+            ("en", "en-us", sorted(zh_ids - en_ids), en_list),
+        ):
+            present_ids = {str(x.get("entry_page_id") or "") for x in target_list if x.get("entry_page_id")}
+            for ep_id in target_ids:
+                if ep_id in present_ids:
+                    continue
+                cached_hit = cached_by_lang[missing_lang].get(ep_id)
+                if cached_hit and cached_hit.get("name"):
+                    target_list.append(dict(cached_hit))
+                    present_ids.add(ep_id)
+                    continue
+                if reconcile_budget <= 0:
+                    break
+                reconcile_budget -= 1
+                try:
+                    detail = http_get_json(
+                        f"{HOYOWIKI_DETAIL_URL}?entry_page_id={urllib.parse.quote(ep_id)}",
+                        headers={
+                            "x-rpc-language": lang_code,
+                            "x-rpc-wiki_app": "zzz",
+                            "Referer": "https://wiki.hoyolab.com/",
+                            "Origin": "https://wiki.hoyolab.com",
+                        },
+                        proxy=proxy,
+                        timeout=min(timeout, 10.0),
+                    )
+                    page = (detail.get("data") or {}).get("page") or {}
+                    p_name = str(page.get("name") or "").strip()
+                    if not p_name:
+                        continue
+                    target_list.append(
+                        {
+                            "entry_page_id": ep_id,
+                            "name": p_name,
+                            "icon_url": str(page.get("icon_url") or ""),
+                        }
+                    )
+                    present_ids.add(ep_id)
+                    reconciled_any = True
+                except Exception:
+                    continue
+
+    if cache_path is not None and reconciled_any:
+        try:
+            save_cached_dict(cache_path, out)
+        except Exception as exc:
+            print(f"[WARN] Save HoYoWiki dictionary cache failed: {exc}")
+
     missing_critical = [
         k for k in ("agents", "w_engines", "drive_discs") if not out[k]["en"] or not out[k]["zh"]
     ]
@@ -721,6 +799,21 @@ def infer_material_rarity(name: str, obc_mats_by_norm: dict[str, dict[str, Any]]
     return 3
 
 
+_ZZZ_MAT_TRANS = str.maketrans(
+    "維資料蝕迴殘蛻擬贗離階鋒認證電擊礎強進穢質濁",
+    "维资料蚀回残蜕拟赝离阶锋认证电击础强进秽质浊",
+)
+
+
+def _normalize_zzz_material_name(name: str) -> str:
+    """将 HoYoWiki 技能材料中混入的繁体用词归一为简体，防止重复条目并命中 OBC 图标。"""
+    text = clean_cjk_name(name or "")
+    if not text:
+        return ""
+    text = text.replace("高維資料", "高维数据").replace("高维资料", "高维数据").replace("晶片", "芯片")
+    return text.translate(_ZZZ_MAT_TRANS)
+
+
 def _accumulate_material(
     bucket: dict[str, dict[str, Any]],
     entry: dict[str, Any],
@@ -735,19 +828,30 @@ def _accumulate_material(
         return
 
     resolved = (materials_by_ep_id or {}).get(ep_id) if ep_id else None
-    raw_name = clean_cjk_name(entry.get("nickname") or entry.get("name") or "")
-    name = (resolved or {}).get("name") or raw_name
+    raw_name = _normalize_zzz_material_name(entry.get("nickname") or entry.get("name") or "")
+    resolved_name = _normalize_zzz_material_name((resolved or {}).get("name") or "")
+    name = resolved_name or raw_name
     if not name or has_japanese_kana(name):
         return
 
-    icon_url = (resolved or {}).get("icon_url") or str(entry.get("img") or entry.get("icon") or "")
-    rarity = (resolved or {}).get("rarity") or infer_material_rarity(name, obc_mats_by_norm)
+    obc_hit = (obc_mats_by_norm or {}).get(norm_token(name))
+    canonical_name = _normalize_zzz_material_name((obc_hit or {}).get("name") or name) or name
+    icon_url = (
+        (resolved or {}).get("icon_url")
+        or (obc_hit or {}).get("icon_url")
+        or str(entry.get("img") or entry.get("icon") or "")
+    )
+    rarity = (
+        (resolved or {}).get("rarity")
+        or (obc_hit or {}).get("rarity")
+        or infer_material_rarity(canonical_name, obc_mats_by_norm)
+    )
 
-    if name not in bucket:
-        bucket[name] = {"name": name, "count": 0, "rarity": rarity, "icon_url": icon_url}
-    bucket[name]["count"] += amount
-    if not bucket[name]["icon_url"] and icon_url:
-        bucket[name]["icon_url"] = icon_url
+    if canonical_name not in bucket:
+        bucket[canonical_name] = {"name": canonical_name, "count": 0, "rarity": rarity, "icon_url": icon_url}
+    bucket[canonical_name]["count"] += amount
+    if not bucket[canonical_name]["icon_url"] and icon_url:
+        bucket[canonical_name]["icon_url"] = icon_url
 
 
 def _sort_material_list(bucket: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
@@ -930,17 +1034,27 @@ def fetch_hoyowiki_agent_detail(
     if not entry_page_id:
         return {}
     url = f"{HOYOWIKI_DETAIL_URL}?entry_page_id={urllib.parse.quote(str(entry_page_id))}"
-    payload = http_get_json(
-        url,
-        headers={
-            "x-rpc-language": "zh-cn",
-            "x-rpc-wiki_app": "zzz",
-            "Referer": "https://wiki.hoyolab.com/",
-            "Origin": "https://wiki.hoyolab.com",
-        },
-        proxy=proxy,
-        timeout=timeout,
-    )
+    zh_headers = {
+        "x-rpc-language": "zh-cn",
+        "x-rpc-wiki_app": "zzz",
+        "Referer": "https://wiki.hoyolab.com/",
+        "Origin": "https://wiki.hoyolab.com",
+    }
+    payload: dict[str, Any] = {}
+    for attempt in range(2):
+        try:
+            payload = http_get_json(
+                url,
+                headers=zh_headers,
+                proxy=proxy,
+                timeout=timeout,
+            )
+            break
+        except Exception:
+            if attempt == 0:
+                time.sleep(1.5)
+                continue
+            raise
     parsed = parse_hoyowiki_agent_detail(
         payload,
         materials_by_ep_id=materials_by_ep_id,
@@ -1250,7 +1364,10 @@ def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
     text = re.sub(r"\s*>=\s*", " ≥ ", text)
     text = re.sub(r"\s*>\s*", " > ", text)
     text = re.sub(r"\s*=\s*", " = ", text)
-    text = re.sub(r"\(\s*Until\s+([^)]+)\)", r"(达\1)", text, flags=re.I)
+    text = re.sub(r"\s*\bif\s+using\b[^)]*", "", text, flags=re.I)
+    text = re.sub(r"\(\s*Until\s+([^)]+?)\s*\)", r"(达\1)", text, flags=re.I)
+    text = re.sub(r"\baim\s+for\s+([0-9.+%]+)", r"目标 \1", text, flags=re.I)
+    text = re.sub(r"\bFlat\s+(?=[\u4e00-\u9fff])", "小", text, flags=re.I)
 
     for en_phrase in sorted(phrase_map.keys(), key=len, reverse=True):
         zh_phrase = phrase_map[en_phrase]
@@ -1262,7 +1379,9 @@ def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
         pattern = re.compile(r"(?<![A-Za-z])" + re.escape(en_key) + r"(?![A-Za-z%])", re.I)
         text = pattern.sub(zh_val, text)
 
+    text = re.sub(r"\bFlat\s+(?=[\u4e00-\u9fff])", "小", text, flags=re.I)
     text = re.sub(r"\b(?:and|or)\b", "/", text, flags=re.I)
+    text = re.sub(r"\s+\)", ")", text)
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -1276,6 +1395,7 @@ def _format_engine_substat(stats_obj: dict[str, Any], terms: dict[str, Any]) -> 
         raw_stat in _PERCENT_STATS
         or raw_stat.lower() in {s.lower() for s in _PERCENT_STATS}
         or "DMG" in raw_stat
+        or "damage" in raw_stat.lower()
         or "Rate" in raw_stat
         or "Ratio" in raw_stat
     )

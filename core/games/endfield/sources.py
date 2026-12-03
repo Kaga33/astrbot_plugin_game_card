@@ -41,7 +41,7 @@ DEFAULT_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 I18N_TERMS_PATH = Path(__file__).resolve().parent / "i18n_terms.json"
 
 _LAST_BWIKI_REQUEST_TS = 0.0

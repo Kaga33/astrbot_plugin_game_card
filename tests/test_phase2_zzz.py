@@ -36,7 +36,8 @@ from core.games.zzz.sources import (
     parse_prydwen_rsc,
     translate_stat_expr,
 )
-from core.dict_cache import compute_url_hash, should_preserve_existing_card
+from core.dict_cache import compute_url_hash, load_cached_dict, should_preserve_existing_card
+from core.quality import evaluate_card_quality
 from core.paths import TEMPLATES_DIR, RuntimePaths
 
 
@@ -1123,6 +1124,167 @@ class TestPhase2Zzz(unittest.TestCase):
                 self.assertEqual(fail2, "")
                 self.assertIn("https://example.com/broken.png", failed_urls)
                 self.assertEqual(opener.urls, ["https://example.com/broken.png"])
+
+    def test_v224_asymmetric_hoyowiki_reconcile_material_obc_fallback_and_quality_gates(self) -> None:
+        terms = load_i18n_terms()
+
+        # 1. HoYoWiki 列表单语异步缺失时通过详情接口自动补全并落盘缓存
+        asym_lists = {
+            "agents": {
+                "en": [{"entry_page_id": "101", "name": "Hoshimi Miyabi", "icon_url": "https://ex/miyabi.png"}],
+                "zh": [{"entry_page_id": "101", "name": "星见雅", "icon_url": "https://ex/miyabi.png"}],
+            },
+            "w_engines": {
+                "en": [
+                    {"entry_page_id": "201", "name": "Hailstorm Shrine", "icon_url": ""},
+                    {"entry_page_id": "1209", "name": "Crimson Moon Casket", "icon_url": "https://ex/1209.png"},
+                ],
+                "zh": [{"entry_page_id": "201", "name": "霰落星殿", "icon_url": ""}],
+            },
+            "drive_discs": {
+                "en": [{"entry_page_id": "301", "name": "Branch & Blade Song", "icon_url": ""}],
+                "zh": [
+                    {"entry_page_id": "301", "name": "折枝剑歌", "icon_url": ""},
+                    {"entry_page_id": "1176", "name": "谶羽之誓", "icon_url": "https://ex/1176.png"},
+                ],
+            },
+            "materials": {"en": [], "zh": []},
+            "bangboos": {
+                "en": [{"entry_page_id": "401", "name": "Agent Gulliver", "icon_url": ""}],
+                "zh": [
+                    {"entry_page_id": "401", "name": "格列佛探员", "icon_url": ""},
+                    {"entry_page_id": "985", "name": "芽芽", "icon_url": "https://ex/985.png"},
+                ],
+            },
+        }
+        menu_map = {"8": "agents", "11": "w_engines", "12": "drive_discs", "14": "materials", "15": "bangboos"}
+
+        def _asym_menu(mid, lang, **_kw):
+            return list(asym_lists[menu_map[str(mid)]]["en" if lang == "en-us" else "zh"])
+
+        detail_replies = {
+            ("1209", "zh-cn"): {"data": {"page": {"name": "绯月银棺", "icon_url": "https://ex/1209_zh.png"}}},
+            ("1176", "en-us"): {"data": {"page": {"name": "Feathered Fate", "icon_url": "https://ex/1176_en.png"}}},
+            ("985", "en-us"): {"data": {"page": {"name": "Sprout", "icon_url": "https://ex/985_en.png"}}},
+        }
+
+        def _detail_get(url, headers=None, **_kw):
+            ep = url.split("entry_page_id=")[-1]
+            lang = (headers or {}).get("x-rpc-language", "")
+            return detail_replies[(ep, lang)]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_path = Path(tmp) / "hoyowiki_dicts.json"
+            with (
+                mock.patch("core.games.zzz.sources.fetch_hoyowiki_menu", side_effect=_asym_menu),
+                mock.patch("core.games.zzz.sources.http_get_json", side_effect=_detail_get),
+            ):
+                reconciled = fetch_hoyowiki_dictionaries(cache_path=cache_path)
+
+            cached_saved = load_cached_dict(cache_path)
+            self.assertIsNotNone(cached_saved)
+            self.assertTrue(any(x["entry_page_id"] == "1209" and x["name"] == "绯月银棺" for x in reconciled["w_engines"]["zh"]))
+            self.assertTrue(any(x["entry_page_id"] == "1176" and x["name"] == "Feathered Fate" for x in reconciled["drive_discs"]["en"]))
+            self.assertTrue(any(x["entry_page_id"] == "985" and x["name"] == "Sprout" for x in reconciled["bangboos"]["en"]))
+
+            dicts = build_en_zh_dictionaries(reconciled, parse_obc_catalog(_obc_fixture()), terms)
+            self.assertEqual(dicts["engines_en_norm"]["crimsonmooncasket"]["zh_name"], "绯月银棺")
+            self.assertEqual(dicts["discs_en_norm"]["featheredfate"]["zh_name"], "谶羽之誓")
+            self.assertEqual(dicts["bangboos_en_norm"]["sprout"]["zh_name"], "芽芽")
+
+        # 2. 词条拼写变体、副属性百分比与条件短语零英文泄漏
+        self.assertEqual(_format_engine_substat({"stat": "Crit Damage", "max_special": 48}, terms), "暴击伤害% 48%")
+        for expr in (
+            "Anomaly Profiency",
+            "ATK% (top priority until ability cap)",
+            "Flat ATK (Top Priorities Until Ability Cap)",
+            "CRIT Rate (Until 75% in stat screen)",
+            "CRIT Rate% (aim for 70%+)",
+            "CRIT Rate (Until 50% if using 4P King / 4pc Crimson)",
+        ):
+            translated = translate_stat_expr(expr, terms)
+            self.assertEqual(evaluate_card_quality("zzz", {"drive_discs": {"sub_stats": [translated]}}), [], f"leak in {expr}: {translated}")
+
+        # 3. HoYoWiki 材料繁简归一去重 + 缺失图标自动回退 OBC
+        obc_payload = _obc_fixture()
+        obc_payload["data"]["list"][0]["children"][4]["list"].extend(
+            [
+                {"content_id": "701", "title": "高维数据：拟造核心", "icon": "https://obc.example/core.gif", "ext": "{}"},
+                {"content_id": "702", "title": "高维数据：深蚀回路", "icon": "https://obc.example/circuit.gif", "ext": "{}"},
+                {"content_id": "703", "title": "刻命残蜕", "icon": "https://obc.example/remnant.gif", "ext": "{}"},
+            ]
+        )
+        obc_parsed = parse_obc_catalog(obc_payload)
+        dicts_mats = build_en_zh_dictionaries(_hoyo_lists_fixture(), obc_parsed, terms)
+
+        mixed_detail_payload = {
+            "data": {
+                "page": {
+                    "name": "克拉蕾·弗林特",
+                    "modules": [
+                        {
+                            "name": "代理人技能",
+                            "components": [
+                                {
+                                    "component_id": "agent_talent",
+                                    "data": json.dumps(
+                                        {
+                                            "list": [
+                                                {
+                                                    "title": "核心技",
+                                                    "materials": [
+                                                        '$[{"ep_id":1199,"icon":"","amount":15,"name":"高維資料：擬造核心"}]$',
+                                                        '$[{"ep_id":1199,"icon":"","amount":30,"name":"高维数据：拟造核心"}]$',
+                                                        '$[{"ep_id":1102,"icon":"","amount":10,"name":"高維資料：深蝕迴路"}]$',
+                                                        '$[{"ep_id":1103,"icon":"","amount":4,"name":"刻命殘蛻"}]$',
+                                                    ],
+                                                }
+                                            ]
+                                        }
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
+                }
+            }
+        }
+        parsed_detail = parse_hoyowiki_agent_detail(
+            mixed_detail_payload,
+            materials_by_ep_id=dicts_mats["materials_by_ep_id"],
+            obc_mats_by_norm=dicts_mats["obc_mats_by_norm"],
+        )
+        skill_mats = {m["name"]: m for m in parsed_detail["skill_materials"]}
+        self.assertEqual(set(skill_mats.keys()), {"高维数据：拟造核心", "高维数据：深蚀回路", "刻命残蜕"})
+        self.assertEqual(skill_mats["高维数据：拟造核心"]["count"], 45)
+        self.assertEqual(skill_mats["高维数据：拟造核心"]["icon_url"], "https://obc.example/core.gif")
+        self.assertEqual(skill_mats["高维数据：深蚀回路"]["icon_url"], "https://obc.example/circuit.gif")
+        self.assertEqual(skill_mats["刻命残蜕"]["icon_url"], "https://obc.example/remnant.gif")
+
+        # 4. 质量门控：有 hoyowiki_id 却漏材料 -> missing_materials；已本地化卡片缺材料图 -> missing_material_icon；离线模式不误报
+        missing_mats_card = {
+            "meta": {"game_id": "zzz", "hoyowiki_id": "752"},
+            "w_engines": {"items": [{"name": "青溟鸟舍", "main_stat": "生命值% 30%", "note": "精炼 P1"}]},
+            "materials": {"ascension_60": [], "skill_upgrade": []},
+        }
+        self.assertIn("missing_materials", evaluate_card_quality("zzz", missing_mats_card))
+
+        localized_missing_icon = {
+            "meta": {"game_id": "zzz", "hoyowiki_id": "995"},
+            "character": {"portrait_local": "assets/chars/x/portrait.png"},
+            "materials": {
+                "ascension_60": [{"name": "丁尼", "icon_local": "assets/shared/denny.png"}],
+                "skill_upgrade": [{"name": "浊纹晶质", "icon_local": ""}],
+            },
+        }
+        self.assertIn("missing_material_icon", evaluate_card_quality("zzz", localized_missing_icon))
+
+        offline_unlocalized = {
+            "meta": {"game_id": "zzz", "hoyowiki_id": "995"},
+            "character": {"portrait_local": ""},
+            "materials": {"ascension_60": [{"name": "丁尼", "icon_local": ""}], "skill_upgrade": []},
+        }
+        self.assertNotIn("missing_material_icon", evaluate_card_quality("zzz", offline_unlocalized))
 
 
 if __name__ == "__main__":

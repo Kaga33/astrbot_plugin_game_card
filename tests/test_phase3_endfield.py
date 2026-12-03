@@ -857,6 +857,15 @@ class TestPhase3Endfield(unittest.TestCase):
         self.assertIn("新星套装效果", card_json["gear"]["sets"][1]["three_pc"])
         self.assertEqual(evaluate_card_quality("endfield", card_json), [])
 
+        # 验证 Dessert Moment -> 点心时刻，且残缺 文件:...png 装备名被质量门控拦截
+        wp_hit = _resolve_weapon_zh("Dessert Moment", {"Name": "Dessert Moment", "Rarity": "5", "Type": "Sword"}, dicts, terms)
+        self.assertEqual(wp_hit["name"], "点心时刻")
+        dirty_card = {
+            "meta": {"game_id": "endfield"},
+            "gear": {"pieces": [{"name": "文件:物品点剑重装甲点剑.png 点剑重装甲点剑"}]},
+        }
+        self.assertIn("dirty_wiki_markup:gear_piece_name", evaluate_card_quality("endfield", dirty_card))
+
 
 if __name__ == "__main__":
     unittest.main()

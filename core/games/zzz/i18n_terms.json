@@ -48,6 +48,7 @@
   "stats": {
     "Automatic Adrenaline Accumulation": "闪能自动回复",
     "Anomaly Proficiency": "异常精通",
+    "Anomaly Profiency": "异常精通",
     "Anomaly Mastery": "异常掌控",
     "Physical DMG%": "物理属性伤害%",
     "Physical DMG": "物理属性伤害",
@@ -83,14 +84,22 @@
     "Crit Rate": "暴击率",
     "CRIT DMG%": "暴击伤害%",
     "CRIT DMG": "暴击伤害",
+    "CRIT Damage%": "暴击伤害%",
+    "CRIT Damage": "暴击伤害",
     "Crit DMG%": "暴击伤害%",
     "Crit DMG": "暴击伤害",
+    "Crit Damage%": "暴击伤害%",
+    "Crit Damage": "暴击伤害",
     "PEN Ratio%": "穿透率%",
     "PEN Ratio": "穿透率",
     "Impact%": "冲击力%",
     "Impact": "冲击力",
     "Attack%": "攻击力%",
     "Attack": "攻击力",
+    "Flat Attack": "小攻击力",
+    "Flat ATK": "小攻击力",
+    "Flat HP": "小生命值",
+    "Flat DEF": "小防御力",
     "Health%": "生命值%",
     "Health": "生命值",
     "Defense%": "防御力%",
@@ -104,7 +113,10 @@
     "DEF": "防御力"
   },
   "stat_phrases": {
+    "top priorities until ability cap": "优先达机制上限",
+    "top priority until ability cap": "优先达机制上限",
     "in statscreen": "面板",
+    "in stat screen": "面板",
     "in combat": "局内",
     "before combat": "进战前",
     "out of combat": "局外",
@@ -237,14 +249,22 @@
   "w_engine_overrides": {
     "Dragonfire Mirage": "蜃炎梦火",
     "Iridescent Starsong": "星韵流转",
-    "Candlelit Scheme": "烛光诡计"
+    "Candlelit Scheme": "烛光诡计",
+    "Chief Sidekick": "首席跟班",
+    "Crimson Moon Casket": "绯月银棺",
+    "Incarcerating Grip": "禁罪囚笼"
   },
   "drive_disc_overrides": {
-    "Monument of the Star": "星之碑"
+    "Monument of the Star": "星之碑",
+    "Feathered Fate": "谶羽之誓",
+    "The Sky Ablaze": "拂晓行纪",
+    "Wuthering Salon": "呼啸沙龙"
   },
   "bangboo_overrides": {
     "ultra-jake": "超极杰克",
     "Ultra Jake": "超极杰克",
+    "sprout": "芽芽",
+    "Sprout": "芽芽",
     "mercury": "「墨丘利」",
     "Mercury": "「墨丘利」"
   }
