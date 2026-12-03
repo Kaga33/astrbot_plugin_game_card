@@ -37,6 +37,7 @@ from core.games.endfield.sources import (
     parse_prydwen_endfield_slugs,
     translate_stat_expr,
 )
+from core.quality import evaluate_card_quality
 from core.paths import TEMPLATES_DIR, RuntimePaths
 
 
@@ -709,6 +710,152 @@ class TestPhase3Endfield(unittest.TestCase):
         )
         self.assertEqual(card_json["character"]["name"], "佩丽卡")
         self.assertIn("佩丽卡", kb_md)
+
+    def test_gear_piece_structural_fingerprint_bwiki_cleaning_and_future_set_inference(self) -> None:
+        terms = load_i18n_terms()
+        wp_fixture = parse_bwiki_weapons_index(_bwiki_weapons_html_fixture())
+
+        # 1. 验证 BWIKI 装备图鉴中 "文件:物品...png " 脏前缀与重复套装后缀会被清洗（含解析阶段与词典构建阶段）
+        dirty_html = """
+        <table>
+          <tr data-param1="长息">
+            <td>文件:物品长息蓄电核·壹型长息.png 长息蓄电核·壹型长息</td><td>6星</td><td>配件</td><td>长息</td><td>V70</td>
+            <td>防御力：21</td><td>意志：21</td><td>智识：32</td><td>治疗效率加成：20.70%</td><td>3件套组效果：治疗量提高。</td>
+          </tr>
+          <tr data-param1="潮涌">
+            <td>浊流切割炬</td><td>6星</td><td>配件</td><td>潮涌</td><td>V70</td>
+            <td>防御力：21</td><td>力量：21</td><td>智识：32</td><td>普通攻击伤害加成：27.60%</td><td>3件套组效果：寒冷和电磁伤害提升。</td>
+          </tr>
+          <tr data-param1="潮涌">
+            <td>悬河供氧栓</td><td>6星</td><td>配件</td><td>潮涌</td><td>V70</td>
+            <td>防御力：21</td><td>力量：32</td><td>意志：21</td><td>寒冷和电磁伤害：23%</td><td>-</td><td>3件套组效果：寒冷和电磁伤害提升。</td>
+          </tr>
+          <tr data-param1="武陵">
+            <td>纾难印章</td><td>6星</td><td>配件</td><td>武陵</td><td>V70</td>
+            <td>防御力：21</td><td>智识：43</td><td>终结技充能效率：25.70%</td><td>-</td><td>3件套组效果：武陵区域效果。</td>
+          </tr>
+          <tr data-param1="武陵">
+            <td>纾难印章·壹型</td><td>6星</td><td>配件</td><td>武陵</td><td>V70</td>
+            <td>防御力：21</td><td>意志：43</td><td>治疗效率加成：21.60%</td><td>-</td><td>3件套组效果：武陵区域效果。</td>
+          </tr>
+          <tr data-param1="新星套">
+            <td>新星核心</td><td>6星</td><td>配件</td><td>新星套</td><td>V70</td>
+            <td>防御力：21</td><td>敏捷：32</td><td>力量：21</td><td>战技伤害加成：34.50%</td><td>3件套组效果：新星套装效果：全队伤害提高。</td>
+          </tr>
+        </table>
+        """
+        parsed_gear = parse_bwiki_gear_index(dirty_html)
+        self.assertIn("长息蓄电核·壹型", parsed_gear["pieces_by_name"])
+        self.assertNotIn("文件:物品长息蓄电核·壹型长息.png 长息蓄电核·壹型长息", parsed_gear["pieces_by_name"])
+
+        # 模拟磁盘旧缓存直接残留脏 key：build_endfield_dictionaries 也会兜底清洗
+        stale_cached_gear = {
+            "sets_by_name": dict(parsed_gear["sets_by_name"]),
+            "pieces_by_name": {
+                **parsed_gear["pieces_by_name"],
+                "文件:物品测试护手测试.png 测试护手测试": {
+                    "name": "文件:物品测试护手测试.png 测试护手测试",
+                    "slot": "护手",
+                    "set_name": "测试",
+                    "main_stat": "防御力：42",
+                    "attrs": [],
+                    "icon_url": "",
+                },
+            },
+        }
+        dicts = build_endfield_dictionaries(
+            [{"name": "佩丽卡", "rarity": 5, "element": "电磁", "op_class": "术师"}],
+            wp_fixture,
+            stale_cached_gear,
+            terms,
+        )
+        self.assertIn("测试护手", dicts["gear_pieces_by_name"])
+
+        # 2. 验证：无套装散件（Set="" 的 Redeemer Seal -> 纾难印章）、同名不含套装字样散件（Hanging River 02 Tube -> 悬河供氧栓）
+        #    以及未知未来新套装（Future Nova -> 新星套）通过结构指纹自动反推本地化 + 未知散件零英文泄漏兜底
+        prydwen_fp_payload = {
+            "character": {"name": "Perlica", "rarity": "5", "element": "Electric", "class": "Caster", "weaponType": "Arts Unit"},
+            "weaponRecs": [{"Weapon": "Stanza of Memorials", "Percentage_top": "100%"}],
+            "gearSetRecs": [
+                {
+                    "Set": "Tide Surge",
+                    "Perc_team": "100%",
+                    "Gear": "Hanging River 02 Tube, Redeemer Seal",
+                },
+                {
+                    "Set": "Future Nova",
+                    "Perc_team": "85%",
+                    "Gear": "Nova Core Alpha, Mystery Relic X",
+                },
+            ],
+            "teams": [
+                {
+                    "Name": "主力配队",
+                    "Member_1_Name": "perlica",
+                    "Member_2_Name": "antal",
+                }
+            ],
+            "global_characters": [{"slug": "perlica", "name": "Perlica"}, {"slug": "antal", "name": "Antal"}],
+            "global_weapons": [],
+            "global_gear_sets": [],
+            "global_gear_pieces": [
+                {
+                    "Name": "Hanging River 02 Tube",
+                    "Type": "Kit",
+                    "Set": "Tide Surge",
+                    "Def": 21,
+                    "Stat_1_Type": "Strength",
+                    "Stat_1": "32",
+                    "Stat_2_Type": "Will",
+                    "Stat_2": "21",
+                    "Stat_3_Type": "Cryo DMG",
+                    "Stat_3": "23.00%",
+                    "Stat_4_Type": "Electric DMG",
+                    "Stat_4": "23.00%",
+                    "image": "https://cdn.prydwen.gg/gear_27.webp",
+                },
+                {
+                    "Name": "Redeemer Seal",
+                    "Type": "Kit",
+                    "Set": "",
+                    "Def": 21,
+                    "Stat_1_Type": "Intellect",
+                    "Stat_1": "43",
+                    "Stat_2_Type": "",
+                    "Stat_2": "",
+                    "Stat_3_Type": "Ultimate Gain Efficiency",
+                    "Stat_3": "25.70%",
+                    "image": "https://cdn.prydwen.gg/gear_57.webp",
+                },
+                {
+                    "Name": "Nova Core Alpha",
+                    "Type": "Kit",
+                    "Set": "Future Nova",
+                    "Def": 21,
+                    "Stat_1_Type": "Agility",
+                    "Stat_1": "32",
+                    "Stat_2_Type": "Strength",
+                    "Stat_2": "21",
+                    "Stat_3_Type": "Battle Skill DMG",
+                    "Stat_3": "34.50%",
+                    "image": "https://cdn.prydwen.gg/gear_999.webp",
+                },
+            ],
+        }
+        card_json, _ = assemble_endfield_character(
+            {"name": "佩丽卡", "rarity": 5, "element": "电磁", "op_class": "术师", "entry_id": "301"},
+            {},
+            prydwen_fp_payload,
+            dicts,
+            terms,
+            template_hash="h_fp",
+        )
+        piece_names = [gp["name"] for gp in card_json["gear"]["pieces"]]
+        self.assertEqual(piece_names, ["悬河供氧栓", "纾难印章", "新星核心", "推荐散件"])
+        set_names = [gs["name"] for gs in card_json["gear"]["sets"]]
+        self.assertEqual(set_names, ["潮涌", "新星套"])
+        self.assertIn("新星套装效果", card_json["gear"]["sets"][1]["three_pc"])
+        self.assertEqual(evaluate_card_quality("endfield", card_json), [])
 
 
 if __name__ == "__main__":

@@ -430,6 +430,21 @@ def fetch_bwiki_weapons_index(*, proxy: str | None = None, timeout: float = 20.0
     return parse_bwiki_weapons_index(html)
 
 
+def _clean_bwiki_gear_piece_name(raw_name: str, set_name: str = "") -> str:
+    """清理 BWIKI《装备图鉴》中残缺图片导致的文件名残留与重复套装后缀。"""
+    text = re.sub(
+        r"^文件:[^\r\n]+?\.(?:png|jpg|jpeg|webp)\s*",
+        "",
+        str(raw_name or "").strip(),
+        flags=re.I,
+    ).strip()
+    name = clean_cjk_name(text)
+    cleaned_set = clean_cjk_name(set_name)
+    if cleaned_set and name.startswith(cleaned_set) and name.endswith(cleaned_set) and len(name) > len(cleaned_set) * 2:
+        name = name[: -len(cleaned_set)].strip()
+    return name
+
+
 def parse_bwiki_gear_index(html: str) -> dict[str, Any]:
     """解析 BWIKI《装备图鉴》prop=text HTML，提取套装中文效果与全部散件装备信息。"""
     sets_by_name: dict[str, dict[str, Any]] = {}
@@ -443,10 +458,10 @@ def parse_bwiki_gear_index(html: str) -> dict[str, Any]:
         ]
         if len(tds) < 10:
             continue
-        piece_name = clean_cjk_name(tds[0])
         rar_str = tds[1]
         slot = tds[2]
         set_name = clean_cjk_name(tds[3])
+        piece_name = _clean_bwiki_gear_piece_name(tds[0], set_name)
         main_stat = tds[5]
         attrs = [x for x in (tds[6], tds[7], tds[8]) if x and x != "-"]
         set_eff = re.sub(r"^3件套组效果[:：]\s*", "", tds[9]).strip()
@@ -918,12 +933,24 @@ def build_endfield_dictionaries(
     for k, zh in (terms.get("gear_sets") or {}).items():
         set_en_to_zh[norm_token(k)] = clean_cjk_name(zh)
 
+    raw_pieces = (bwiki_gear or {}).get("pieces_by_name") or {}
+    clean_pieces_by_name: dict[str, dict[str, Any]] = {}
+    for gp in raw_pieces.values():
+        if not isinstance(gp, dict):
+            continue
+        cleaned_name = _clean_bwiki_gear_piece_name(gp.get("name", ""), gp.get("set_name", ""))
+        if not cleaned_name:
+            continue
+        gp_copy = dict(gp)
+        gp_copy["name"] = cleaned_name
+        clean_pieces_by_name[cleaned_name] = gp_copy
+
     return {
         "op_by_name": op_by_name,
         "wp_by_name": wp_by_name,
         "wp_by_fp": wp_by_fp,
         "gear_sets_by_name": (bwiki_gear or {}).get("sets_by_name") or {},
-        "gear_pieces_by_name": (bwiki_gear or {}).get("pieces_by_name") or {},
+        "gear_pieces_by_name": clean_pieces_by_name,
         "char_en_to_zh": char_en_to_zh,
         "wp_en_to_zh": wp_en_to_zh,
         "set_en_to_zh": set_en_to_zh,
@@ -1125,41 +1152,240 @@ def _parse_pct_float(val: Any) -> float:
     return float(m.group(1)) if m else 0.0
 
 
-def _localize_gear_piece_name(raw_piece: str, dicts: dict[str, Any], terms: dict[str, Any]) -> dict[str, Any]:
-    """将 Prydwen 推荐散件英文名翻译/匹配为中文装备名与图标。"""
+_PRIMARY_GEAR_STATS = {"力量", "敏捷", "智识", "意志"}
+
+_GEAR_VARIANT_SUFFIX = {"1": "壹型", "2": "贰型", "3": "叁型"}
+
+
+def _parse_stat_num(val: Any) -> float | None:
+    m = re.search(r"(\d+(?:\.\d+)?)", str(val or ""))
+    return round(float(m.group(1)), 2) if m else None
+
+
+def _canonical_gear_stat_key(raw_label: str, terms: dict[str, Any]) -> str:
+    """将 Prydwen 与 BWIKI 装备词条标签归一化为一致的结构指纹键。"""
+    s = translate_stat_expr(str(raw_label or "").strip(), terms)
+    if not s:
+        return ""
+    for primary in _PRIMARY_GEAR_STATS:
+        if s == primary:
+            return primary
+    if "主能力" in s or "主属性" in s:
+        return "主能力"
+    if "副能力" in s or "副属性" in s:
+        return "副能力"
+    if "终结技" in s and "充能" in s:
+        return "终结技充能"
+    if "终结技" in s and "伤害" in s:
+        return "终结技伤害"
+    if "普通攻击" in s or "普攻" in s:
+        return "普攻伤害"
+    if "战技" in s:
+        return "战技伤害"
+    if "连携技" in s:
+        return "连携技伤害"
+    if "全技能" in s or "所有技能" in s:
+        return "全技能伤害"
+    if "失衡" in s:
+        return "失衡效率" if "效率" in s else "失衡伤害"
+    if "寒冷" in s or "电磁" in s:
+        return "冰电伤害"
+    if "灼热" in s or "自然" in s:
+        return "火自然伤害"
+    if "物理" in s:
+        return "物理伤害"
+    if "源石技艺" in s:
+        return "源石技艺"
+    if "法术" in s and "伤害" in s:
+        return "法术伤害"
+    if "治疗" in s:
+        return "治疗效率"
+    if "减免" in s:
+        return "全伤害减免"
+    if "暴击" in s:
+        return "暴击率"
+    if "攻击" in s:
+        return "攻击力"
+    if "生命" in s:
+        return "生命值"
+    return s
+
+
+def _extract_bwiki_piece_fp(gp: dict[str, Any], terms: dict[str, Any]) -> tuple[int | None, dict[str, float]]:
+    b_def = _parse_stat_num(gp.get("main_stat"))
+    def_int = int(round(b_def)) if b_def is not None else None
+    stats: dict[str, float] = {}
+    for attr in gp.get("attrs") or []:
+        parts = re.split(r"[：:]", str(attr or ""), maxsplit=1)
+        if len(parts) != 2:
+            continue
+        k = _canonical_gear_stat_key(parts[0], terms)
+        v = _parse_stat_num(parts[1])
+        if k and v is not None:
+            stats[k] = v
+    return def_int, stats
+
+
+def _extract_prydwen_piece_fp(pg: dict[str, Any], terms: dict[str, Any]) -> tuple[int | None, dict[str, float]]:
+    p_def = _parse_stat_num(pg.get("Def"))
+    def_int = int(round(p_def)) if p_def is not None else None
+    stats: dict[str, float] = {}
+    for idx in range(1, 5):
+        k = _canonical_gear_stat_key(pg.get(f"Stat_{idx}_Type") or "", terms)
+        v = _parse_stat_num(pg.get(f"Stat_{idx}"))
+        if k and v is not None:
+            stats[k] = v
+    return def_int, stats
+
+
+def _lookup_prydwen_gear_piece(
+    piece_str: str,
+    global_pieces_by_name: dict[str, dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    if not global_pieces_by_name:
+        return None
+    for cand in (
+        norm_token(piece_str),
+        norm_token(re.sub(r"\b0(?=\d)", "o", piece_str.lower()).replace("armour", "armor")),
+    ):
+        if cand and cand in global_pieces_by_name:
+            return global_pieces_by_name[cand]
+    return None
+
+
+def _match_bwiki_gear_piece_by_fingerprint(
+    piece_str: str,
+    pg: dict[str, Any],
+    g_pieces: dict[str, dict[str, Any]],
+    set_en_to_zh: dict[str, str],
+    terms: dict[str, Any],
+) -> dict[str, Any] | None:
+    if not isinstance(pg, dict) or not g_pieces:
+        return None
+    slot_map: dict[str, str] = terms.get("gear_slot_types") or {}
+    slot_zh = slot_map.get(str(pg.get("Type") or "").strip(), "")
+    set_zh = set_en_to_zh.get(norm_token(str(pg.get("Set") or "")), "")
+    p_def, p_stats = _extract_prydwen_piece_fp(pg, terms)
+    if not p_stats:
+        return None
+
+    m_var = re.search(r"\bT([123])$", piece_str.strip(), flags=re.I)
+    p_var = _GEAR_VARIANT_SUFFIX.get(m_var.group(1), "") if m_var else ""
+
+    best_gp: dict[str, Any] | None = None
+    best_score = -10**9
+
+    for gp in g_pieces.values():
+        if not isinstance(gp, dict):
+            continue
+        if slot_zh and gp.get("slot") and gp.get("slot") != slot_zh:
+            continue
+        b_def, b_stats = _extract_bwiki_piece_fp(gp, terms)
+        if p_def is not None and b_def is not None and p_def != b_def:
+            continue
+
+        score = 0
+        for k, v in p_stats.items():
+            if k in _PRIMARY_GEAR_STATS:
+                if k in b_stats and abs(b_stats[k] - v) < 0.5:
+                    score += 12
+                else:
+                    score -= 12
+            else:
+                if k in b_stats and abs(b_stats[k] - v) < 0.15:
+                    score += 15
+                elif k in b_stats:
+                    score += 6
+                elif any(bk not in _PRIMARY_GEAR_STATS and abs(bv - v) < 0.15 for bk, bv in b_stats.items()):
+                    score += 5
+
+        for bk in b_stats:
+            if bk in _PRIMARY_GEAR_STATS and bk not in p_stats:
+                score -= 6
+
+        if set_zh:
+            score += 15 if gp.get("set_name") == set_zh else -20
+
+        gp_name = str(gp.get("name") or "")
+        has_b_var = any(tag in gp_name for tag in _GEAR_VARIANT_SUFFIX.values())
+        if p_var:
+            score += 4 if p_var in gp_name else (-4 if has_b_var else 0)
+        else:
+            score += -4 if has_b_var else 2
+
+        if score > best_score:
+            best_score = score
+            best_gp = gp
+
+    if best_gp is None or best_score < 20:
+        return None
+    out = dict(best_gp)
+    if not out.get("icon_url") and pg.get("image"):
+        out["icon_url"] = str(pg.get("image") or "")
+    return out
+
+
+def _localize_gear_piece_name(
+    raw_piece: str,
+    dicts: dict[str, Any],
+    terms: dict[str, Any],
+    *,
+    global_pieces_by_name: dict[str, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """将 Prydwen 推荐散件英文名经结构指纹匹配、词典与安全中文兜底本地化。"""
     piece_str = str(raw_piece or "").strip()
     g_pieces = dicts.get("gear_pieces_by_name") or {}
     set_en_to_zh: dict[str, str] = dicts.get("set_en_to_zh") or {}
     slot_map: dict[str, str] = terms.get("gear_slot_types") or {}
 
-    # 匹配所属套装中文名
-    matched_set = ""
-    for en_set, zh_set in sorted(set_en_to_zh.items(), key=lambda x: len(x[0]), reverse=True):
-        if en_set and en_set in norm_token(piece_str):
-            matched_set = zh_set
-            break
+    pg = _lookup_prydwen_gear_piece(piece_str, global_pieces_by_name)
+    if pg is not None:
+        fp_hit = _match_bwiki_gear_piece_by_fingerprint(piece_str, pg, g_pieces, set_en_to_zh, terms)
+        if fp_hit is not None:
+            return fp_hit
 
-    # 检测部位关键词
-    slot_zh = ""
+    # 匹配所属套装中文名（优先 Prydwen Set 字段，再扫描散件名称）
+    matched_set = ""
+    if pg and pg.get("Set"):
+        matched_set = set_en_to_zh.get(norm_token(str(pg["Set"])), "")
+    if not matched_set:
+        norm_piece = norm_token(piece_str)
+        for en_set, zh_set in sorted(set_en_to_zh.items(), key=lambda x: len(x[0]), reverse=True):
+            if en_set and en_set in norm_piece:
+                matched_set = zh_set
+                break
+
+    # 检测部位（优先 Prydwen Type 字段，再扫描关键词）
+    slot_zh = slot_map.get(str((pg or {}).get("Type") or "").strip(), "")
     low = piece_str.lower()
-    if any(k in low for k in ("armor", "heavy", "light", "suit", "coat", "plate", "cuirass", "vest")):
-        slot_zh = "护甲"
-    elif any(k in low for k in ("glove", "gauntlet", "fist", "hand", "sleeve", "bracer")):
-        slot_zh = "护手"
-    elif any(k in low for k in ("calibrator", "chip", "kit", "lamp", "radar", "badge", "ring", "slab", "charm", "sensor")):
-        slot_zh = "配件"
+    if not slot_zh:
+        if any(k in low for k in ("armor", "armour", "heavy", "light", "suit", "coat", "plate", "plating", "cuirass", "vest", "overalls", "poncho")):
+            slot_zh = "护甲"
+        elif any(k in low for k in ("glove", "gauntlet", "fist", "hand", "sleeve", "bracer", "ppe")):
+            slot_zh = "护手"
+        elif any(k in low for k in ("calibrator", "chip", "kit", "lamp", "radar", "badge", "ring", "slab", "charm", "sensor", "seal", "tag", "tube", "torch", "knife", "mask", "comm", "figurine", "armband", "core", "stabilizer", "flint")):
+            slot_zh = "配件"
+        else:
+            for en_s, zh_s in slot_map.items():
+                if en_s.lower() in low:
+                    slot_zh = zh_s
+                    break
 
     if matched_set:
         for gp in g_pieces.values():
             if gp.get("set_name") == matched_set and (not slot_zh or gp.get("slot") == slot_zh):
-                return gp
+                out = dict(gp)
+                if not out.get("icon_url") and pg and pg.get("image"):
+                    out["icon_url"] = str(pg.get("image") or "")
+                return out
 
-    display = f"{matched_set}{slot_zh or '组件'}" if matched_set else piece_str
-    for en_s, zh_s in slot_map.items():
-        if en_s.lower() in low and not matched_set:
-            display = f"{zh_s}散件"
-            break
-    return {"name": display, "slot": slot_zh or "装备", "set_name": matched_set, "icon_url": ""}
+    display = f"{matched_set}{slot_zh or '组件'}" if matched_set else (f"{slot_zh}散件" if slot_zh else "推荐散件")
+    return {
+        "name": display,
+        "slot": slot_zh or "装备",
+        "set_name": matched_set,
+        "icon_url": str((pg or {}).get("image") or ""),
+    }
 
 
 def assemble_endfield_character(
@@ -1516,6 +1742,15 @@ def assemble_endfield_character(
     # 装备套装与散件推荐
     gear_sets_by_name: dict[str, dict[str, Any]] = dicts.get("gear_sets_by_name") or {}
     set_en_to_zh: dict[str, str] = dicts.get("set_en_to_zh") or {}
+    global_pieces_by_name: dict[str, dict[str, Any]] = {}
+    for p in prydwen_data.get("global_gear_pieces") or []:
+        if not isinstance(p, dict) or not p.get("Name"):
+            continue
+        p_name_raw = str(p["Name"])
+        global_pieces_by_name[norm_token(p_name_raw)] = p
+        norm_alt = norm_token(re.sub(r"\b0(?=\d)", "o", p_name_raw.lower()).replace("armour", "armor"))
+        if norm_alt:
+            global_pieces_by_name.setdefault(norm_alt, p)
 
     gear_sets: list[dict[str, Any]] = []
     gear_pieces: list[dict[str, Any]] = []
@@ -1528,6 +1763,34 @@ def assemble_endfield_character(
         en_set = str(gr.get("Set") or "").strip()
         is_none_set = not en_set or en_set.lower() in ("none", "no set", "rainbow", "n/a", "-")
         zh_set = "" if is_none_set else set_en_to_zh.get(norm_token(en_set), en_set)
+
+        # 先通过结构指纹本地化本推荐组的具体装备散件，并反向补全未知套装中文名
+        raw_gear_list = str(gr.get("Gear") or "")
+        gear_tokens = [x.strip() for x in raw_gear_list.split(",") if x.strip()]
+        piece_infos = [
+            _localize_gear_piece_name(
+                p_tok,
+                dicts,
+                terms,
+                global_pieces_by_name=global_pieces_by_name,
+            )
+            for p_tok in gear_tokens
+        ]
+        if not is_none_set and not has_cjk(zh_set):
+            en_set_norm = norm_token(en_set)
+            same_set_counts: dict[str, int] = {}
+            any_set_counts: dict[str, int] = {}
+            for p_tok, p_info in zip(gear_tokens, piece_infos):
+                cand_set = str(p_info.get("set_name") or "").strip()
+                if not cand_set or not has_cjk(cand_set):
+                    continue
+                any_set_counts[cand_set] = any_set_counts.get(cand_set, 0) + 1
+                pg_meta = _lookup_prydwen_gear_piece(p_tok, global_pieces_by_name)
+                if pg_meta and norm_token(str(pg_meta.get("Set") or "")) == en_set_norm:
+                    same_set_counts[cand_set] = same_set_counts.get(cand_set, 0) + 1
+            chosen_counts = same_set_counts or any_set_counts
+            if chosen_counts:
+                zh_set = max(chosen_counts.items(), key=lambda kv: kv[1])[0]
 
         if not is_none_set and norm_token(en_set) not in seen_sets and len(gear_sets) < 2:
             seen_sets.add(norm_token(en_set))
@@ -1556,10 +1819,7 @@ def assemble_endfield_character(
             )
             gear_sets.append(gs_item)
 
-        # 解析推荐具体 3 件装备散件（如 Gear 字段）
-        raw_gear_list = str(gr.get("Gear") or "")
-        for p_tok in [x.strip() for x in raw_gear_list.split(",") if x.strip()]:
-            p_info = _localize_gear_piece_name(p_tok, dicts, terms)
+        for p_info in piece_infos:
             p_name = p_info["name"]
             if not p_name or p_name in seen_pieces or len(gear_pieces) >= 4:
                 continue
