@@ -20,6 +20,7 @@ from .help_card import (
     load_game_icon_data_uri,
     load_logo_data_uri,
     render_help_card_png,
+    render_help_html_file_to_png,
 )
 from .models import CatalogEntry, ReadinessResult, apply_char_overrides, deep_merge_override
 from .paths import (
@@ -165,6 +166,8 @@ __all__ = [
     "normalize_key",
     "parse_subscription_targets",
     "render_card_png",
+    "render_help_card_png",
+    "render_help_html_file_to_png",
     "render_local_cards",
     "render_single_json",
     "resolve_env_value",

@@ -3,8 +3,47 @@
 {% block title %}多游戏角色一图流 - 帮助中心 ({{ version }}){% endblock %}
 
 {% block extra_styles %}
+  :root {
+    --font-sans: 'Noto Sans SC', 'Noto Sans CJK SC', 'MiSans', 'Microsoft YaHei UI', 'PingFang SC', 'Source Han Sans SC', 'WenQuanYi Micro Hei', sans-serif;
+    --font-mono: 'JetBrains Mono', 'Cascadia Mono', 'Consolas', 'DejaVu Sans Mono', 'Noto Sans SC', 'Noto Sans CJK SC', 'Microsoft YaHei UI', monospace;
+  }
+
+  html,
+  body {
+    width: 900px;
+    height: auto;
+    min-height: 0;
+    overflow: visible;
+  }
+
+  #card-root {
+    padding-bottom: 18px;
+  }
+
+  .section {
+    margin: 12px 22px 0;
+    padding: 13px 18px 14px;
+  }
+
+  .sec-head {
+    margin-bottom: 10px;
+    padding-bottom: 7px;
+  }
+
+  .sec-bar {
+    flex-shrink: 0;
+  }
+
+  .sec-title {
+    line-height: 1.15;
+  }
+
+  .sec-code {
+    line-height: 1;
+  }
+
   .help-hero {
-    padding: 24px 26px 20px;
+    padding: 19px 26px 17px;
     background: linear-gradient(135deg, rgba(var(--accent-rgb), 0.14) 0%, rgba(15, 20, 32, 0.96) 55%, rgba(10, 13, 20, 0.98) 100%);
     border-bottom: 2px solid rgba(var(--accent-rgb), 0.55);
     display: flex;
@@ -48,6 +87,7 @@
     gap: 8px;
     font-family: var(--font-mono);
     font-size: 11px;
+    line-height: 1;
     letter-spacing: 1.6px;
     color: var(--accent-2);
     text-transform: uppercase;
@@ -56,6 +96,7 @@
   .kicker-dot {
     width: 7px;
     height: 7px;
+    flex-shrink: 0;
     background: var(--accent);
     transform: rotate(45deg);
     box-shadow: 0 0 8px var(--accent);
@@ -72,15 +113,22 @@
   .help-title {
     font-size: 30px;
     font-weight: 800;
+    line-height: 1.15;
     letter-spacing: 1px;
     color: #ffffff;
   }
 
   .ver-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    padding: 0 9px;
+    line-height: 1;
     font-family: var(--font-mono);
     font-size: 12px;
     font-weight: 700;
-    padding: 2px 9px;
+    font-variant-numeric: tabular-nums;
     border-radius: 3px;
     background: rgba(var(--accent-rgb), 0.18);
     border: 1px solid rgba(var(--accent-rgb), 0.55);
@@ -90,6 +138,7 @@
   .help-subtitle {
     margin-top: 6px;
     font-size: 13px;
+    line-height: 1.3;
     color: var(--text-sub);
   }
 
@@ -111,15 +160,25 @@
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    min-height: 22px;
     font-size: 12px;
+    line-height: 1;
     color: var(--text-sub);
   }
 
   .status-badge {
-    font-family: var(--font-mono);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    min-width: 74px;
+    padding: 0 8px;
+    line-height: 1;
+    font-family: var(--font-sans);
     font-size: 11px;
     font-weight: 700;
-    padding: 1px 7px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
     border-radius: 3px;
     background: rgba(74, 222, 128, 0.14);
     border: 1px solid rgba(74, 222, 128, 0.45);
@@ -156,15 +215,27 @@
     gap: 10px;
   }
 
-  .game-icon {
-    width: 46px;
-    height: 46px;
-    border-radius: 8px;
-    background: rgba(var(--g-rgb), 0.12);
-    border: 1px solid rgba(var(--g-rgb), 0.48);
-    padding: 3px;
-    object-fit: contain;
+  .game-icon-wrap {
+    width: 48px;
+    height: 48px;
+    border-radius: 10px;
+    padding: 2px;
+    background: rgba(var(--g-rgb), 0.14);
+    border: 1.5px solid rgba(var(--g-rgb), 0.55);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.35);
     flex-shrink: 0;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .game-icon {
+    width: 100%;
+    height: 100%;
+    border-radius: 7px;
+    object-fit: cover;
+    display: block;
   }
 
   .game-name-wrap {
@@ -175,6 +246,7 @@
   .game-name {
     font-size: 15px;
     font-weight: 800;
+    line-height: 1.25;
     color: #ffffff;
     white-space: nowrap;
     overflow: hidden;
@@ -184,8 +256,9 @@
   .game-id {
     font-family: var(--font-mono);
     font-size: 10.5px;
+    line-height: 1.2;
     color: rgb(var(--g-rgb));
-    margin-top: 1px;
+    margin-top: 2px;
   }
 
   .game-meta-row {
@@ -196,20 +269,37 @@
   }
 
   .cache-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    height: 22px;
+    padding: 0 8px;
+    line-height: 1;
     font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
     color: var(--text-sub);
     background: rgba(9, 11, 16, 0.6);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 3px;
-    padding: 2px 7px;
   }
 
-  .cache-pill strong { color: #fff; }
+  .cache-pill strong {
+    color: #fff;
+    font-weight: 700;
+  }
 
   .sub-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 22px;
+    padding: 0 8px;
+    line-height: 1;
     font-size: 10.5px;
     font-weight: 700;
-    padding: 2px 8px;
+    white-space: nowrap;
     border-radius: 3px;
     background: rgba(148, 163, 184, 0.12);
     border: 1px solid rgba(148, 163, 184, 0.3);
@@ -231,13 +321,20 @@
   .alias-row {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: 5px;
   }
 
   .alias-chip {
-    font-family: var(--font-mono);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 21px;
+    padding: 0 7px;
+    line-height: 1;
+    font-family: var(--font-sans);
     font-size: 10.5px;
-    padding: 2px 6px;
+    white-space: nowrap;
     border-radius: 3px;
     background: rgba(var(--g-rgb), 0.10);
     border: 1px solid rgba(var(--g-rgb), 0.32);
@@ -246,11 +343,15 @@
 
   .game-example {
     margin-top: auto;
+    display: flex;
+    align-items: center;
+    min-height: 26px;
+    padding: 4px 9px;
     font-size: 11px;
+    line-height: 1.25;
     color: var(--text-sub);
     background: rgba(9, 11, 16, 0.55);
     border-left: 2px solid rgba(var(--g-rgb), 0.6);
-    padding: 4px 8px;
     border-radius: 0 3px 3px 0;
   }
 
@@ -268,13 +369,14 @@
     padding: 11px 12px;
     display: flex;
     flex-direction: column;
-    gap: 9px;
+    gap: 8px;
   }
 
   .cmd-col-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 8px;
     padding-bottom: 7px;
     border-bottom: 1px solid var(--border-subtle);
   }
@@ -282,13 +384,21 @@
   .cmd-col-title {
     font-size: 13.5px;
     font-weight: 700;
+    line-height: 1.2;
     color: var(--accent-2);
   }
 
   .perm-tag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    height: 20px;
+    padding: 0 7px;
+    line-height: 1;
     font-size: 10px;
     font-weight: 700;
-    padding: 1px 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
     border-radius: 3px;
     background: rgba(255, 255, 255, 0.06);
     border: 1px solid rgba(255, 255, 255, 0.14);
@@ -311,13 +421,14 @@
     background: rgba(9, 11, 16, 0.52);
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 4px;
-    padding: 7px 9px;
+    padding: 6px 9px;
   }
 
   .cmd-usage {
     font-family: var(--font-mono);
     font-size: 11.5px;
     font-weight: 700;
+    line-height: 1.3;
     color: #ffffff;
     word-break: break-all;
   }
@@ -325,7 +436,7 @@
   .cmd-desc {
     margin-top: 3px;
     font-size: 11px;
-    line-height: 1.42;
+    line-height: 1.4;
     color: var(--text-sub);
   }
 
@@ -342,12 +453,27 @@
     border-radius: 4px;
     padding: 9px 11px;
     font-size: 11.5px;
-    line-height: 1.48;
+    line-height: 1.45;
     color: var(--text-sub);
   }
 
   .tip-box strong {
     color: var(--accent-2);
+  }
+
+  .tip-box code {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    padding: 1px 4px;
+    border-radius: 3px;
+    background: rgba(255, 255, 255, 0.08);
+    color: #e2e8f0;
+  }
+
+  .footer {
+    margin: 12px 22px 0;
+    padding: 9px 14px;
+    line-height: 1.2;
   }
 {% endblock %}
 
@@ -405,7 +531,9 @@
       {% for g in games %}
       <div class="game-card" style="--g-rgb: {{ g.theme_rgb }};">
         <div class="game-head">
-          <img class="game-icon" src="{{ g.icon_uri }}" alt="{{ g.display_name }}" />
+          <div class="game-icon-wrap">
+            <img class="game-icon" src="{{ g.icon_uri }}" alt="{{ g.display_name }}" />
+          </div>
           <div class="game-name-wrap">
             <div class="game-name">{{ g.display_name }}</div>
             <div class="game-id">{{ g.game_id }}</div>
@@ -413,7 +541,7 @@
         </div>
 
         <div class="game-meta-row">
-          <span class="cache-pill">本地卡片 <strong>{{ g.cards_count }}</strong> 张</span>
+          <span class="cache-pill"><span>本地卡片</span><strong>{{ g.cards_count }}</strong><span>张</span></span>
           {% if not g.enabled %}
           <span class="sub-pill disabled">全局未启用</span>
           {% elif g.subscribed %}

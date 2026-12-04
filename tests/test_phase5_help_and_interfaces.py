@@ -76,9 +76,25 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             png_icon = load_game_icon_data_uri("zzz", "绝区零", icon_filename="zzz.png", game_icons_dir=icons_dir)
             self.assertTrue(png_icon.startswith("data:image/png;base64,"))
 
+            # 验证内置三款游戏官方图标文件均存在且返回 PNG Data URI
+            for gid, gname in (
+                ("wuthering_waves", "鸣潮"),
+                ("zzz", "绝区零"),
+                ("endfield", "明日方舟：终末地"),
+            ):
+                icon_file = ROOT_DIR / "assets" / "game_icons" / f"{gid}.png"
+                self.assertTrue(icon_file.is_file() and icon_file.stat().st_size > 0, f"缺少游戏图标: {icon_file}")
+                builtin_uri = load_game_icon_data_uri(gid, gname, icon_filename=f"{gid}.png")
+                self.assertTrue(builtin_uri.startswith("data:image/png;base64,"))
+
             ctx1 = build_help_context(runtime_paths=paths, session_subscriptions=["zzz"])
             ctx2 = build_help_context(runtime_paths=paths, session_subscriptions=["zzz", "endfield"])
             self.assertNotEqual(compute_help_cache_key(ctx1), compute_help_cache_key(ctx2))
+
+            # 图标内容变更时应使缓存键失效
+            ctx1_changed_icon = build_help_context(runtime_paths=paths, session_subscriptions=["zzz"])
+            ctx1_changed_icon["games"][0]["icon_uri"] = "data:image/png;base64,AAAA"
+            self.assertNotEqual(compute_help_cache_key(ctx1), compute_help_cache_key(ctx1_changed_icon))
 
             html_str, cache_key = build_help_html(
                 runtime_paths=paths,
@@ -138,7 +154,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.2.4")
+            self.assertEqual(health["version"], "v2.2.5")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 
@@ -298,7 +314,9 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                 self.assertEqual(res_prefixed_natural[0][0], "image")
                 self.assertTrue(res_prefixed_natural[0][1].endswith("莱万汀.png"))
 
-                # 4. /card help 三层降级链：text -> cache/Playwright -> html_render -> plain text
+                # 4. /card help 四层降级链：text -> cache/Playwright -> 独立子进程 -> html_render -> plain text
+                self.assertTrue(main_mod._HELP_RENDER_OPTIONS.get("full_page"))
+                self.assertGreaterEqual(int(main_mod._HELP_RENDER_OPTIONS.get("viewport_height", 0)), 1200)
                 ev_help_text = _FakeEvent(umo="group:1", message_str="/card help text")
                 res_ht = _collect_async_gen(plugin.card_help(ev_help_text, "text"))
                 self.assertEqual(res_ht[0][0], "plain")

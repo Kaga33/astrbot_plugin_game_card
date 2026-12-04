@@ -131,7 +131,14 @@ _HELP_RENDER_OPTIONS: dict[str, Any] = {
     "type": "png",
     "full_page": True,
     "viewport_width": 900,
+    "viewport_height": 1400,
     "device_scale_factor_level": "ultra",
+}
+_HELP_RENDER_MID_OPTIONS: dict[str, Any] = {
+    "type": "png",
+    "full_page": True,
+    "viewport_width": 900,
+    "viewport_height": 1400,
 }
 _HELP_RENDER_COMPAT_OPTIONS: dict[str, Any] = {
     "type": "png",
@@ -957,8 +964,56 @@ class GameCardPlugin(Star):
             f"未找到角色「{query}」的本地一图流卡片，可尝试附带游戏前缀（如：/card zzz 星见雅）。"
         )
 
+    async def _render_help_via_subprocess(self, html_str: str, target_png: Path) -> Path | None:
+        """当独立配置的 Playwright Python 与宿主进程不同时，通过子进程渲染 Help 卡片。"""
+        py_exe = await asyncio.to_thread(_select_sync_python, self.sync_python_path)
+        if not py_exe or os.path.normcase(os.path.abspath(py_exe)) == os.path.normcase(os.path.abspath(sys.executable)):
+            return None
+
+        self.paths.output_dir.mkdir(parents=True, exist_ok=True)
+        self.paths.help_cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_html = self.paths.output_dir / f"_help_subproc_{os.getpid()}_{id(html_str)}.html"
+        tmp_html.write_text(html_str, encoding="utf-8")
+
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        env[ENV_DATA_DIR] = str(self.paths.data_dir)
+        cmd = [
+            py_exe,
+            "cli.py",
+            "--render-help-html-file",
+            str(tmp_html),
+            "--output",
+            str(target_png),
+        ]
+
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=PLUGIN_DIR,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60)
+            if proc.returncode == 0 and target_png.is_file() and target_png.stat().st_size > 0:
+                return target_png
+            err_msg = stderr_b.decode("utf-8", errors="replace").strip()
+            logger.warning(f"[game_card] 独立 Playwright 子进程渲染 Help 失败 (code={proc.returncode}): {err_msg}")
+        except asyncio.TimeoutError:
+            if proc and proc.returncode is None:
+                proc.terminate()
+            logger.warning("[game_card] 独立 Playwright 子进程渲染 Help 超时")
+        except Exception as exc:
+            logger.warning(f"[game_card] 独立 Playwright 子进程渲染 Help 异常: {exc}")
+        finally:
+            tmp_html.unlink(missing_ok=True)
+        return None
+
     async def _reply_help(self, event: AstrMessageEvent, mode: str = "") -> Any:
-        """三层渲染降级输出 Help 卡片：缓存/Playwright PNG -> AstrBot html_render -> 纯文本。"""
+        """四层渲染降级输出 Help 卡片：缓存/Playwright PNG -> 独立 Playwright 子进程 -> AstrBot html_render -> 纯文本。"""
         resolved_mode = str(mode or "").strip().lower()
         session_subs = self.sub_store.get_session_games(event.unified_msg_origin)
         help_kwargs = {
@@ -982,13 +1037,21 @@ class GameCardPlugin(Star):
                 yield event.image_result(str(png_path))
                 return
         except Exception as exc:
-            logger.warning(f"[game_card] 内置 Playwright 渲染 Help 卡片失败，尝试宿主降级: {exc}")
+            logger.warning(f"[game_card] 内置 Playwright 渲染 Help 卡片失败，尝试后续降级: {exc}")
+
+        html_str, cache_key = build_help_html(**help_kwargs)
+
+        # 第 1.5 层：若配置了独立的 Playwright Python 运行时，使用子进程渲染并落入 help_cache
+        cache_png = self.paths.help_cache_dir / f"help_{cache_key}.png"
+        sub_png = await self._render_help_via_subprocess(html_str, cache_png)
+        if sub_png is not None:
+            yield event.image_result(str(sub_png))
+            return
 
         # 第 2 层：尝试 AstrBot 宿主 html_render
         renderer = getattr(self, "html_render", None)
         if callable(renderer):
-            html_str, _ = build_help_html(**help_kwargs)
-            for opts in (_HELP_RENDER_OPTIONS, _HELP_RENDER_COMPAT_OPTIONS):
+            for opts in (_HELP_RENDER_OPTIONS, _HELP_RENDER_MID_OPTIONS, _HELP_RENDER_COMPAT_OPTIONS):
                 try:
                     img_url = await renderer(html_str, {}, options=dict(opts))
                     if img_url:

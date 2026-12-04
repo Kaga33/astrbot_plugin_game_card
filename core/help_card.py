@@ -13,7 +13,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import sync_playwright
+from PIL import Image
 
 from .aliases import AliasResolver
 from .games.base import BaseGameAdapter
@@ -110,7 +110,7 @@ def _build_initial_badge_svg(game_id: str, display_name: str, theme_rgb: str) ->
         f'<rect x="2" y="2" width="60" height="60" rx="12" fill="url(#g)" '
         f'stroke="rgba({rgb}, 0.72)" stroke-width="2"/>'
         f'<circle cx="32" cy="32" r="22" fill="rgba({rgb}, 0.12)"/>'
-        f'<text x="32" y="40" text-anchor="middle" '
+        f'<text x="32" y="32" text-anchor="middle" dominant-baseline="central" '
         'font-family="Noto Sans SC, Microsoft YaHei UI, sans-serif" '
         f'font-size="27" font-weight="800" fill="rgb({rgb})">{safe_char}</text>'
         "</svg>"
@@ -280,14 +280,22 @@ def compute_help_cache_key(
     *,
     templates_dir: Path = TEMPLATES_DIR,
 ) -> str:
-    """基于版本号、游戏缓存数、订阅状态、配置与模板哈希计算 Help 卡片缓存键。"""
+    """基于版本号、游戏缓存数、图标摘要、订阅状态、配置与模板哈希计算 Help 卡片缓存键。"""
     game_stats = sorted(
-        (g["game_id"], g["cards_count"], g["enabled"], g["subscribed"])
+        (
+            g["game_id"],
+            g["cards_count"],
+            g["enabled"],
+            g["subscribed"],
+            hashlib.sha256(str(g.get("icon_uri", "")).encode("utf-8")).hexdigest()[:12],
+        )
         for g in context.get("games") or []
     )
+    logo_hash = hashlib.sha256(str(context.get("logo_uri", "")).encode("utf-8")).hexdigest()[:12]
     payload = {
         "plugin_name": context.get("plugin_name", PLUGIN_NAME),
         "version": context.get("version", ""),
+        "logo_hash": logo_hash,
         "game_stats": game_stats,
         "enable_auto_sync": context.get("enable_auto_sync", True),
         "sync_interval_minutes": context.get("sync_interval_minutes", 240),
@@ -384,6 +392,60 @@ def _prune_help_cache(cache_dir: Path, keep_latest: int = 20) -> None:
         stale.unlink(missing_ok=True)
 
 
+def render_help_html_file_to_png(
+    html_path: Path | str,
+    output_png: Path | str,
+) -> tuple[int, int]:
+    """使用 Playwright Chromium 将已生成的 Help HTML 文件渲染为 2x 高清 PNG 并动态扩展视口防截断。"""
+    from playwright.sync_api import sync_playwright
+
+    src_html = Path(html_path).resolve()
+    target_png = Path(output_png)
+    if not src_html.is_file():
+        raise FileNotFoundError(f"Help HTML 文件不存在: {src_html}")
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(
+                viewport={"width": 900, "height": 1200},
+                device_scale_factor=2,
+            )
+            page.goto(src_html.as_uri(), wait_until="networkidle")
+            page.evaluate("() => document.fonts.ready")
+            page.evaluate(
+                """() => Promise.all(
+                    Array.from(document.images).map(img => {
+                        if (img.complete) {
+                            return typeof img.decode === 'function' ? img.decode().catch(() => {}) : Promise.resolve();
+                        }
+                        return new Promise(resolve => {
+                            img.addEventListener('load', () => resolve(), { once: true });
+                            img.addEventListener('error', () => resolve(), { once: true });
+                        });
+                    })
+                )"""
+            )
+            measured_height = page.evaluate(
+                """() => {
+                    const root = document.getElementById('card-root');
+                    const rectH = root ? root.getBoundingClientRect().height : 0;
+                    const scrollH = root ? root.scrollHeight : 0;
+                    const docH = document.documentElement ? document.documentElement.scrollHeight : 0;
+                    return Math.ceil(Math.max(rectH, scrollH, docH, 1200));
+                }"""
+            )
+            page.set_viewport_size({"width": 900, "height": max(1200, int(measured_height) + 40)})
+            page.wait_for_timeout(120)
+            target_png.parent.mkdir(parents=True, exist_ok=True)
+            page.locator("#card-root").screenshot(path=str(target_png))
+        finally:
+            browser.close()
+
+    with Image.open(target_png) as im:
+        return im.size
+
+
 def render_help_card_png(
     *,
     runtime_paths: RuntimePaths | None = None,
@@ -419,20 +481,7 @@ def render_help_card_png(
     tmp_html.write_text(html_str, encoding="utf-8")
 
     try:
-        with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True)
-            try:
-                page = browser.new_page(
-                    viewport={"width": 900, "height": 1200},
-                    device_scale_factor=2,
-                )
-                page.goto(tmp_html.resolve().as_uri(), wait_until="networkidle")
-                page.evaluate("() => document.fonts.ready")
-                page.wait_for_timeout(200)
-                target_png.parent.mkdir(parents=True, exist_ok=True)
-                page.locator("#card-root").screenshot(path=str(target_png))
-            finally:
-                browser.close()
+        render_help_html_file_to_png(tmp_html, target_png)
     finally:
         tmp_html.unlink(missing_ok=True)
 

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from core import (
     DEFAULT_GAME_ID,
@@ -25,6 +26,7 @@ from core import (
     get_adapter,
     get_runtime_paths,
     render_help_card_png,
+    render_help_html_file_to_png,
 )
 
 
@@ -125,6 +127,16 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="使用 Playwright 渲染 2x 高清 Help 帮助卡片 PNG 至 help_cache 目录",
     )
+    parser.add_argument(
+        "--render-help-html-file",
+        default=None,
+        help="将指定 Help HTML 文件通过 Playwright 渲染为 PNG（需配合 --output 使用）",
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help="指定输出文件路径（配合 --render-help-html-file 使用）",
+    )
     return parser
 
 
@@ -138,6 +150,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Help HTML 已导出：{out_html.resolve()}")
         if not args.render_help_png and not args.probe and not args.sync and not args.list and not args.name:
             return 0
+
+    if args.render_help_html_file:
+        if not args.output:
+            print("[ERROR] --render-help-html-file 需要配合 --output 指定输出 PNG 路径", file=sys.stderr)
+            return 1
+        pw, ph = render_help_html_file_to_png(args.render_help_html_file, args.output)
+        print(f"Help PNG 已生成：{Path(args.output).resolve()} ({pw}x{ph})")
+        return 0
 
     if args.render_help_png:
         out_png, from_cache = render_help_card_png(runtime_paths=paths, force=args.force)
