@@ -195,7 +195,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.sync:
-        adapter.sync_all(
+        stats = adapter.sync_all(
             chars=args.char or ([args.name] if args.name else None),
             limit=args.limit,
             force=args.force,
@@ -206,7 +206,7 @@ def main(argv: list[str] | None = None) -> int:
             data_dir=paths.data_dir,
             proxy=args.proxy,
         )
-        return 0
+        return 1 if (isinstance(stats, dict) and int(stats.get("failed") or 0) > 0) else 0
 
     if not args.name:
         parser.print_help()

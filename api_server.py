@@ -13,8 +13,12 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
+import os
 import threading
+import time
+from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -29,9 +33,27 @@ from core import (
     get_adapter,
     get_project_version,
     get_runtime_paths,
+    normalize_key,
 )
 
 _RENDER_LOCK = threading.Lock()
+_SYNC_COOLDOWN_LOCK = threading.Lock()
+_LAST_ONLINE_SYNC_AT: dict[tuple[str, str], float] = {}
+
+
+def _extract_request_token(
+    qs: dict[str, list[str]],
+    headers: Mapping[str, str] | None,
+) -> str:
+    if headers:
+        lowered = {str(k).lower(): str(v).strip() for k, v in headers.items()}
+        auth = lowered.get("authorization", "")
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        x_tok = lowered.get("x-api-token", "")
+        if x_tok:
+            return x_tok
+    return str((qs.get("token") or [""])[0]).strip()
 
 
 def _json_bytes(payload: dict[str, Any]) -> bytes:
@@ -44,6 +66,9 @@ def dispatch_api_request(
     runtime_paths: RuntimePaths | None = None,
     allow_online_sync: bool = False,
     proxy: str | None = None,
+    api_token: str | None = None,
+    headers: Mapping[str, str] | None = None,
+    sync_cooldown_seconds: float = 0.0,
 ) -> tuple[HTTPStatus, str, bytes, dict[str, str]]:
     """纯函数路由分发：返回 (status, content_type, body_bytes, extra_headers)。"""
     parsed = urlparse(raw_path)
@@ -51,6 +76,17 @@ def dispatch_api_request(
     qs = parse_qs(parsed.query)
     paths = runtime_paths or get_runtime_paths()
     adapters = discover_adapters()
+
+    expected_token = str(api_token or "").strip()
+    if expected_token and path != "/health":
+        supplied_token = _extract_request_token(qs, headers)
+        if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+            return (
+                HTTPStatus.UNAUTHORIZED,
+                "application/json; charset=utf-8",
+                _json_bytes({"error": "未授权：缺少或无效的 API Token"}),
+                {"WWW-Authenticate": "Bearer"},
+            )
 
     if path == "/games":
         games_payload = []
@@ -136,6 +172,37 @@ def dispatch_api_request(
         force_render = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
         force_sync = (qs.get("sync") or ["0"])[0].lower() in ("1", "true", "yes")
 
+        if allow_online_sync and sync_cooldown_seconds > 0:
+            gp = paths.for_game(adapter.game_id)
+            resolver = adapter.get_resolver(runtime_paths=paths)
+            _, local_card, _ = resolver.resolve_card_match(
+                raw_name,
+                cards_dir=gp.cards_dir,
+                allow_prefix=True,
+                allow_substring=True,
+            )
+            _, local_json, _ = resolver.resolve_json_match(
+                raw_name,
+                data_chars_dir=gp.chars_dir,
+                allow_prefix=True,
+                allow_substring=True,
+            )
+            if force_sync or (local_card is None and local_json is None):
+                cd_key = (adapter.game_id, normalize_key(raw_name) or raw_name)
+                now = time.monotonic()
+                with _SYNC_COOLDOWN_LOCK:
+                    last_ts = _LAST_ONLINE_SYNC_AT.get(cd_key, 0.0)
+                    remaining = float(sync_cooldown_seconds) - (now - last_ts)
+                    if last_ts > 0.0 and remaining > 0.0:
+                        retry_after = str(max(1, int(remaining) + 1))
+                        return (
+                            HTTPStatus.TOO_MANY_REQUESTS,
+                            "application/json; charset=utf-8",
+                            _json_bytes({"error": f"在线同步触发过于频繁，请在 {retry_after} 秒后再试"}),
+                            {"Retry-After": retry_after},
+                        )
+                    _LAST_ONLINE_SYNC_AT[cd_key] = now
+
         try:
             with _RENDER_LOCK:
                 kwargs: dict[str, Any] = {
@@ -194,6 +261,9 @@ class CardHttpHandler(BaseHTTPRequestHandler):
     allow_online_sync: bool = False
     runtime_paths: RuntimePaths | None = None
     proxy: str | None = None
+    api_token: str = ""
+    sync_cooldown_seconds: float = 0.0
+    cors_origin: str = "*"
 
     def log_message(self, format: str, *args) -> None:
         print(f"[HTTP] {self.address_string()} - {format % args}")
@@ -204,11 +274,15 @@ class CardHttpHandler(BaseHTTPRequestHandler):
             runtime_paths=self.runtime_paths,
             allow_online_sync=self.allow_online_sync,
             proxy=self.proxy,
+            api_token=self.api_token or None,
+            headers=dict(self.headers.items()),
+            sync_cooldown_seconds=self.sync_cooldown_seconds,
         )
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
+        if self.cors_origin:
+            self.send_header("Access-Control-Allow-Origin", self.cors_origin)
         for k, v in extra_headers.items():
             self.send_header(k, v)
         self.end_headers()
@@ -230,6 +304,22 @@ def build_parser() -> argparse.ArgumentParser:
         help="可选 HTTP/HTTPS 代理地址（如 http://127.0.0.1:7890）",
     )
     parser.add_argument(
+        "--token",
+        default=None,
+        help="可选 API 访问鉴权 Token（默认读取环境变量 GAME_CARD_API_TOKEN；/health 免鉴权）",
+    )
+    parser.add_argument(
+        "--sync-cooldown",
+        type=float,
+        default=30.0,
+        help="开启 --allow-online-sync 时同角色在线同步冷却秒数（默认 30，0 表示不限制）",
+    )
+    parser.add_argument(
+        "--cors-origin",
+        default="*",
+        help="Access-Control-Allow-Origin 响应头（默认 *）",
+    )
+    parser.add_argument(
         "--data-dir",
         default=None,
         help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_game_card）",
@@ -239,9 +329,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    effective_token = str(
+        args.token if args.token is not None else os.environ.get("GAME_CARD_API_TOKEN", "")
+    ).strip()
     CardHttpHandler.allow_online_sync = bool(args.allow_online_sync)
     CardHttpHandler.runtime_paths = get_runtime_paths(args.data_dir)
     CardHttpHandler.proxy = args.proxy
+    CardHttpHandler.api_token = effective_token
+    CardHttpHandler.sync_cooldown_seconds = max(0.0, float(args.sync_cooldown)) if args.allow_online_sync else 0.0
+    CardHttpHandler.cors_origin = str(args.cors_origin or "").strip()
+
+    if args.allow_online_sync and args.host not in ("127.0.0.1", "localhost", "::1") and not effective_token:
+        print(
+            "[WARN] 服务正在非本地地址上开放 --allow-online-sync 且未配置 --token，"
+            "建议设置 --token 或环境变量 GAME_CARD_API_TOKEN 防止未授权触发 Playwright 爬取！"
+        )
     server = ThreadingHTTPServer((args.host, args.port), CardHttpHandler)
     print(f"[API] {PLUGIN_NAME} ({get_project_version()}) 多游戏一图流 HTTP 服务已启动: http://{args.host}:{args.port}")
     print(f"[API] 示例请求: http://{args.host}:{args.port}/card?game=zzz&name=星见雅")

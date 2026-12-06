@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,6 +36,9 @@ TEMPLATE_PATH = TEMPLATES_DIR / "card.html"
 _MIGRATION_MARKER = ".migrated_v2"
 _PLUGIN_RENAME_MARKER = ".migrated_from_ww_card"
 _LEGACY_SUBDIRS = ("chars", "cards", "kb_docs", "assets")
+_MIGRATION_LOCK = threading.RLock()
+_MIGRATED_RENAME_DONE: set[tuple[Path, Path | None]] = set()
+_MIGRATED_WW_DONE: set[Path] = set()
 
 
 def resolve_env_value(
@@ -126,37 +130,47 @@ def migrate_legacy_plugin_data_dir(
     else:
         legacy = None
 
-    if legacy is None or legacy == base or not legacy.is_dir():
+    if legacy is None or legacy == base:
         return False
 
-    marker = base / _PLUGIN_RENAME_MARKER
-    if marker.exists():
+    cache_key = (base, legacy)
+    if cache_key in _MIGRATED_RENAME_DONE:
         return False
 
-    if not any(legacy.iterdir()):
-        return False
+    with _MIGRATION_LOCK:
+        if cache_key in _MIGRATED_RENAME_DONE:
+            return False
 
-    # 先确保旧目录内可能存在的 v1 鸣潮扁平结构归一化至 games/wuthering_waves/
-    migrate_legacy_ww_layout(legacy)
+        marker = base / _PLUGIN_RENAME_MARKER
+        if marker.exists():
+            _MIGRATED_RENAME_DONE.add(cache_key)
+            return False
 
-    base.mkdir(parents=True, exist_ok=True)
-    moved, skipped = _merge_move_tree_stats(legacy, base)
+        if not legacy.is_dir() or not any(legacy.iterdir()):
+            return False
 
-    marker.write_text(
-        json.dumps(
-            {
-                "migrated_at": datetime.now(timezone.utc).isoformat(),
-                "legacy_plugin": LEGACY_PLUGIN_NAME,
-                "target_plugin": PLUGIN_NAME,
-                "legacy_dir": str(legacy),
-                "moved_files": moved,
-                "skipped_files": skipped,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+        # 先确保旧目录内可能存在的 v1 鸣潮扁平结构归一化至 games/wuthering_waves/
+        migrate_legacy_ww_layout(legacy)
+
+        base.mkdir(parents=True, exist_ok=True)
+        moved, skipped = _merge_move_tree_stats(legacy, base)
+
+        marker.write_text(
+            json.dumps(
+                {
+                    "migrated_at": datetime.now(timezone.utc).isoformat(),
+                    "legacy_plugin": LEGACY_PLUGIN_NAME,
+                    "target_plugin": PLUGIN_NAME,
+                    "legacy_dir": str(legacy),
+                    "moved_files": moved,
+                    "skipped_files": skipped,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        _MIGRATED_RENAME_DONE.add(cache_key)
     if logger is not None:
         msg = (
             f"[{PLUGIN_NAME}] 已将旧插件数据目录 {legacy} 无损迁移至 {base}"
@@ -173,38 +187,46 @@ def migrate_legacy_plugin_data_dir(
 def migrate_legacy_ww_layout(data_dir: Path | str) -> bool:
     """将旧版根目录下的鸣潮持久化数据无损迁移至 games/wuthering_waves/（幂等）。"""
     base = Path(data_dir).expanduser().resolve()
+    if base in _MIGRATED_WW_DONE:
+        return False
     if not base.is_dir():
         return False
-    marker = base / _MIGRATION_MARKER
-    if marker.exists():
-        return False
 
-    has_legacy = any((base / name).is_dir() for name in _LEGACY_SUBDIRS)
-    if not has_legacy:
-        return False
+    with _MIGRATION_LOCK:
+        if base in _MIGRATED_WW_DONE:
+            return False
+        marker = base / _MIGRATION_MARKER
+        if marker.exists():
+            _MIGRATED_WW_DONE.add(base)
+            return False
 
-    ww_root = base / "games" / DEFAULT_GAME_ID
-    ww_root.mkdir(parents=True, exist_ok=True)
+        has_legacy = any((base / name).is_dir() for name in _LEGACY_SUBDIRS)
+        if not has_legacy:
+            return False
 
-    summary: dict[str, int] = {}
-    for name in _LEGACY_SUBDIRS:
-        legacy_dir = base / name
-        if legacy_dir.is_dir():
-            summary[name] = _merge_move_tree(legacy_dir, ww_root / name)
+        ww_root = base / "games" / DEFAULT_GAME_ID
+        ww_root.mkdir(parents=True, exist_ok=True)
 
-    marker.write_text(
-        json.dumps(
-            {
-                "migrated_at": datetime.now(timezone.utc).isoformat(),
-                "target_game": DEFAULT_GAME_ID,
-                "moved_files": summary,
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
-    return True
+        summary: dict[str, int] = {}
+        for name in _LEGACY_SUBDIRS:
+            legacy_dir = base / name
+            if legacy_dir.is_dir():
+                summary[name] = _merge_move_tree(legacy_dir, ww_root / name)
+
+        marker.write_text(
+            json.dumps(
+                {
+                    "migrated_at": datetime.now(timezone.utc).isoformat(),
+                    "target_game": DEFAULT_GAME_ID,
+                    "moved_files": summary,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+        _MIGRATED_WW_DONE.add(base)
+        return True
 
 
 @dataclass(frozen=True)

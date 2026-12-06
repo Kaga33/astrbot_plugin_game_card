@@ -4,18 +4,18 @@
 
 ## 1. 核心约束
 
-1. **核心层严格解耦与分游戏持久化**：`core/`、`cli.py`、`api_server.py` 与 `sync_wiki.py` **严禁导入 `astrbot`**；全库严禁导入 Python 内置 `logging` 模块（AstrBot 插件市场上架规范），仅允许在 `main.py` 从 `astrbot.api` 导入 `logger`，`core/` 如需输出日志须由入口层注入；`core/` 内部模块互相导入（含动态 `pkgutil`/`importlib` 扫描）**严禁使用 `import core...` / `from core...` 绝对导入，必须统一使用相对导入**（AstrBot 以 `data.plugins.<plugin>.main` 包方式加载时插件目录不在 `sys.path` 上，绝对导入 `core` 会导致 `No module named 'core'` 加载失败，且双命名空间会破坏 `issubclass` 判定）；全部路径经 `core.paths` 动态解析，严禁写死本机绝对路径。新增游戏须置于 `core/games/<game_id>/` 并继承 `BaseGameAdapter`，入口层自然语言正则与默认启用游戏列表须由 `discover_adapters()` 动态派生（严禁写死游戏列表），角色匹配统一走 `core.aliases` 多级引擎（L1 别名 -> L2 分段/英文名 -> L3 唯一前缀 -> L4 显式包含，歧义只提示不乱猜）。运行时数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存于 `data/plugin_data/astrbot_plugin_game_card`（启动时自动兼容无损迁移旧目录 `astrbot_plugin_ww_card`），不得写入源码目录；`overrides/` 优先级最高且不被爬虫覆盖。
+1. **核心层严格解耦与分游戏持久化**：`core/`、`cli.py`、`api_server.py` 与 `sync_wiki.py` **严禁导入 `astrbot`**；全库严禁导入 Python 内置 `logging` 模块（AstrBot 插件市场上架规范），仅允许在 `main.py` 从 `astrbot.api` 导入 `logger`，`core/` 如需输出日志须由入口层注入；`core/` 内部模块互相导入（含动态 `pkgutil`/`importlib` 扫描）**严禁使用 `import core...` / `from core...` 绝对导入，必须统一使用相对导入**（AstrBot 以 `data.plugins.<plugin>.main` 包方式加载时插件目录不在 `sys.path` 上，绝对导入 `core` 会导致 `No module named 'core'` 加载失败，且双命名空间会破坏 `issubclass` 判定）；`core/` 内 `playwright` 与 `PIL` 须在函数内**延迟导入**（严禁模块顶层导入）；库函数严禁 `raise SystemExit`（退出码仅由 CLI 入口控制）；全部路径经 `core.paths` 动态解析，严禁写死本机绝对路径。新增游戏须置于 `core/games/<game_id>/` 并继承 `BaseGameAdapter`，入口层自然语言正则与默认启用游戏列表须由 `discover_adapters()` 动态派生（严禁写死游戏列表），角色匹配统一走 `core.aliases` 多级引擎（L1 别名 -> L2 分段/英文名 -> L3 唯一前缀 -> L4 显式包含，歧义只提示不乱猜）。运行时数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存于 `data/plugin_data/astrbot_plugin_game_card`（启动时自动兼容无损迁移旧目录 `astrbot_plugin_ww_card`，同进程迁移锁须用 `threading.RLock()` 防嵌套自死锁；状态文件损坏须先备份 `.corrupt-<ts>` 再重置），不得写入源码目录；`overrides/` 优先级最高且不被爬虫覆盖。
 2. **鸣潮卡片视觉原则**（具体色值与尺寸以 `templates/card_ww.html` 为准）：
    - 顶部徽章区仅保留 **星级 + 属性 + 武器类型** 三项，不添加 `damage_type` 标签。
    - **属性标签**沿用属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格。
    - **共鸣链与技能图标**保持深底圆圈与亮显反色，确保深色背景下清晰可辨。
 3. **免登录零 Token 数据源避坑红线**：
    - **阶段一与按需同步门控**：阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；入口层按需单角色同步（`enable_on_demand_sync`）须先过噪音词过滤与阶段一目录缓存命中门控，未命中官方目录严禁拉起 Playwright 子进程；
-   - **巡检基线与防刷屏熔断**：各适配器 `probe_catalog` 返回空目录须显式抛异常禁止覆盖或完成基线；`PushStateStore` 禁止空目录置 `baseline_seeded=true`、支持按归一化角色名平滑迁移 `entry_id`（兼容 `pageid`/`prydwen:` 切换），并对单轮超阈值的异常增量与残余积压自动折叠为 `seeded` 防止群聊刷屏；
-   - **BWIKI** 连续请求须间隔 **≥1.5s** 并对 `HTTP 567`/`429` 退避，单干员页合并 `prop=wikitext|text` 一次拉取；
+   - **巡检基线与防刷屏熔断**：各适配器 `probe_catalog` 返回空目录须显式抛异常禁止覆盖或完成基线；`PushStateStore` 禁止空目录置 `baseline_seeded=true`、支持按归一化角色名平滑迁移 `entry_id`（兼容 `pageid`/`prydwen:` 切换），并对单轮超阈值的异常增量与残余积压自动折叠为 `seeded` 防止群聊刷屏；老角色静默更新每轮设上限且与推送候选批隔离执行，结合退出码与产物更新校验后再推进状态；所有子进程须设超时并在 `terminate()` 时 `terminate/kill/wait` 清理，`_sync_lock` 仅锁阶段二同步（严禁锁阶段一探测或消息推送）。
+   - **BWIKI** 须经共享线程安全 `core.bwiki.wait_bwiki_slot`（间隔 **≥1.5s**）与 `is_bwiki_retryable_error`（优先判定 `HTTPError.code` 567/429/503）退避请求，单干员页合并 `prop=wikitext|text` 一次拉取；
    - **Prydwen & 终末地滞后回退**：Prydwen 须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；新角色 `analytics` 为空时绝区零须回退解析 `teams` 编辑推荐配队；终末地 BWIKI 目录滞后时须合并 Prydwen 目录并消费 `fullImageUrl`（占位星级置 `0` 以免覆盖 Prydwen 真实星级）；
    - **HoYoWiki 新角色双语回退**：`zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤假名；新角色 `zh-cn` 列表/详情为空占位时须从 `en-us` 补查 `entry_page_id` 并仅提取立绘、图标与中文化材料，严禁英文文案泄漏到中文卡片。
-   - **词典持久缓存、资产指纹与质量门控**：外部词典须经 `core.dict_cache` 持久化并支持分项回退，在线与缓存全缺失须 Fail-Fast 中止；图片资产须经 `.url_manifest.json` 校验 URL 指纹变更自动覆盖刷新；全部卡片须过 `core.quality.evaluate_card_quality`（禁英文泄漏与残缺占位）及 `should_preserve_existing_card` 防降级覆盖保护。
+   - **词典持久缓存、资产指纹与质量门控**：外部词典须经 `core.dict_cache` 持久化并支持分项回退，在线与缓存全缺失须 Fail-Fast 中止；图片资产须经 `.url_manifest.json` 校验 URL 指纹变更自动覆盖刷新；全部卡片须过 `core.quality.evaluate_card_quality`（禁英文泄漏与残缺占位）及 `should_preserve_existing_card` 防降级覆盖保护，落盘须经 `render_and_commit_character` 先渲染临时 PNG 再依次原子替换 `PNG -> MD -> JSON`。
 4. **样式调整先离线预览**：修改模板或渲染逻辑时优先用本地 JSON 离线重渲染 1~2 个样本角色验证，**严禁无故全量重爬**。
 5. **控制单次读取量**：**严禁一次性批量读取 `chars/` 下的全部角色 JSON**；排查数据最多抽查 1~2 个样本或用单行统计脚本。
 6. **发布前检查**：每次 `git push` 前须递增 `metadata.yaml` 版本号，并确认全库无写死本机路径、Cookie、Token、API Key 泄露。

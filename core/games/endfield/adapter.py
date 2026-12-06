@@ -8,8 +8,6 @@ import time
 from pathlib import Path
 from typing import Any, ClassVar
 
-from playwright.sync_api import sync_playwright
-
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import load_url_manifest, save_url_manifest, should_preserve_existing_card
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
@@ -18,7 +16,7 @@ from ...quality import evaluate_card_quality
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
-    render_card_png,
+    render_and_commit_character,
     render_local_cards,
     render_single_json,
 )
@@ -163,8 +161,6 @@ class EndfieldAdapter(BaseGameAdapter):
                 f"\n[DONE] total={stats['total']}, updated={stats['updated']}, "
                 f"skipped={stats['skipped']}, failed={stats['failed']}"
             )
-            if stats["failed"] > 0:
-                raise SystemExit(1)
             return stats
 
         terms = load_i18n_terms()
@@ -229,6 +225,8 @@ class EndfieldAdapter(BaseGameAdapter):
         manifest_path = game_paths.assets_dir / ".url_manifest.json"
         url_manifest = load_url_manifest(manifest_path)
         failed_urls: set[str] = set()
+
+        from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
             browser = p.chromium.launch(**launch_kwargs)
@@ -321,12 +319,13 @@ class EndfieldAdapter(BaseGameAdapter):
                                 f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
                             )
 
-                        json_path.write_text(json.dumps(char_json, ensure_ascii=False, indent=2), encoding="utf-8")
-                        md_path.write_text(kb_md, encoding="utf-8")
-                        pw, ph = render_card_png(
+                        pw, ph = render_and_commit_character(
                             render_page,
                             jinja_env,
                             char_json,
+                            kb_md,
+                            json_path,
+                            md_path,
                             png_path,
                             runtime_paths=game_paths,
                             template_name=self.template_name,
@@ -351,8 +350,6 @@ class EndfieldAdapter(BaseGameAdapter):
             f"\n[DONE] total={stats['total']}, updated={stats['updated']}, "
             f"skipped={stats['skipped']}, failed={stats['failed']}"
         )
-        if stats["failed"] > 0:
-            raise SystemExit(1)
         return stats
 
     def ensure_character_card(

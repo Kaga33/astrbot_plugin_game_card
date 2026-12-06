@@ -39,9 +39,27 @@ def normalize_key(text: str) -> str:
     return re.sub(r"[\s·•\-_.「」『』【】\[\]()（）]+", "", str(text or "")).lower()
 
 
+_WIN_RESERVED_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        *(f"COM{i}" for i in range(1, 10)),
+        *(f"LPT{i}" for i in range(1, 10)),
+    }
+)
+
+
 def safe_filename(name: str) -> str:
-    """将角色名清洗为安全的文件名（不含路径分隔符或非法字符）。"""
-    return re.sub(r'[\\/:*?"<>|]+', "_", str(name or "")).strip()
+    """将角色名清洗为安全的文件名（不含路径分隔符、Windows 保留名或非法字符）。"""
+    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", str(name or "")).strip().rstrip(". ")
+    if not cleaned:
+        return ""
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in _WIN_RESERVED_NAMES:
+        return f"_{cleaned}"
+    return cleaned
 
 
 def extract_auto_aliases(canonical_name: str, en_name: str = "") -> list[str]:

@@ -169,8 +169,9 @@ python cli.py --render-help-png
 
 ```bash
 python api_server.py --host 127.0.0.1 --port 8765
-# 如需在本地无缓存时自动联网抓取并渲染，可附加 --allow-online-sync（以及可选 --proxy）
-python api_server.py --host 0.0.0.0 --port 8765 --allow-online-sync
+# 如需在本地无缓存时自动联网抓取并渲染，可附加 --allow-online-sync（以及可选 --proxy）；
+# 若绑定 0.0.0.0 对外监听，强烈建议配置 --token（或环境变量 GAME_CARD_API_TOKEN）鉴权
+python api_server.py --host 0.0.0.0 --port 8765 --allow-online-sync --token <YOUR_TOKEN>
 ```
 
 接口列表：

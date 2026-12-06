@@ -15,7 +15,9 @@ from .games.base import BaseGameAdapter
 from .models import CatalogEntry
 from .paths import RuntimePaths, get_runtime_paths
 from .registry import discover_adapters
-from .subscriptions import DEFAULT_MAX_NEW_PER_CYCLE, PushStateStore
+from .subscriptions import DEFAULT_MAX_NEW_PER_CYCLE, CatalogDiff, PushStateStore
+
+DEFAULT_MAX_SILENT_UPDATES_PER_CYCLE = 5
 
 
 def _now_iso(now: datetime | None = None) -> str:
@@ -65,6 +67,21 @@ class CycleReport:
     finished_at: str
     game_reports: list[GameCheckReport] = field(default_factory=list)
     ready_items: list[ReadyPushItem] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class GameProbePlan:
+    """单款游戏阶段一探测后生成的阶段二同步计划。"""
+
+    adapter: BaseGameAdapter
+    entries: list[CatalogEntry]
+    diff: CatalogDiff
+    push_targets: list[CatalogEntry]
+    silent_targets: list[CatalogEntry]
+    dt_now: datetime
+    push_readiness_required: bool = True
+    max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE
+    proxy: str | None = None
 
 
 def build_push_caption(
@@ -204,7 +221,17 @@ class UpdateScheduler:
                 items.append(item)
         return items
 
-    def run_game_cycle(
+    def get_target_adapters(
+        self,
+        enabled_games: Sequence[str] | None = None,
+    ) -> list[BaseGameAdapter]:
+        """返回本轮待巡检的目标游戏适配器列表。"""
+        enabled_set = set(enabled_games) if enabled_games is not None else None
+        return [
+            a for a in self.adapters if enabled_set is None or a.game_id in enabled_set
+        ]
+
+    def probe_game(
         self,
         adapter: BaseGameAdapter,
         *,
@@ -213,9 +240,10 @@ class UpdateScheduler:
         watch_ttl_days: int = 14,
         sync_existing_updates: bool = True,
         max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
+        max_silent_updates_per_cycle: int = DEFAULT_MAX_SILENT_UPDATES_PER_CYCLE,
         now: datetime | None = None,
-    ) -> GameCheckReport:
-        """执行单款游戏的阶段一探测与按需阶段二同步。"""
+    ) -> GameProbePlan | GameCheckReport:
+        """执行单款游戏的阶段一纯 HTTP 探测；无需同步时直接返回 GameCheckReport，否则返回阶段二同步计划。"""
         dt_now = now or datetime.now(timezone.utc).astimezone()
         ts = _now_iso(dt_now)
 
@@ -247,21 +275,24 @@ class UpdateScheduler:
             )
 
         push_candidates = list(diff.new_entries) + list(diff.watching_entries)
-        silent_updates = list(diff.updated_entries) if sync_existing_updates else []
+        raw_silent_updates = list(diff.updated_entries) if sync_existing_updates else []
 
-        target_entries: list[tuple[CatalogEntry, bool]] = []
+        push_targets: list[CatalogEntry] = []
+        silent_targets: list[CatalogEntry] = []
         seen_names: set[str] = set()
         for e in push_candidates:
             if e.name and e.name not in seen_names:
                 seen_names.add(e.name)
-                target_entries.append((e, True))
-        for e in silent_updates:
+                push_targets.append(e)
+        for e in raw_silent_updates:
             if e.name and e.name not in seen_names:
                 seen_names.add(e.name)
-                target_entries.append((e, False))
+                silent_targets.append(e)
+        if max_silent_updates_per_cycle > 0 and len(silent_targets) > max_silent_updates_per_cycle:
+            silent_targets = silent_targets[:max_silent_updates_per_cycle]
 
         # 无增量与观察对象时零 Playwright 退出（同时补捞重启残留的 ready 项）
-        if not target_entries:
+        if not push_targets and not silent_targets:
             extra_suppressed = self.push_state.sanitize_ready_backlog(
                 adapter.game_id,
                 max_ready=max_new_per_cycle,
@@ -275,73 +306,167 @@ class UpdateScheduler:
                 anomaly_reseeded_count=diff.anomaly_reseeded_count + extra_suppressed,
             )
 
-        # 阶段二：仅针对增量角色按需执行同步与渲染
-        target_names = [e.name for e, _ in target_entries]
-        try:
-            self.sync_executor(
-                adapter,
-                target_names,
-                data_dir=self.paths.data_dir,
-                proxy=proxy,
-                force=True,
-            )
-        except SystemExit as exc:
-            # 某些适配器单角色失败时会 raise SystemExit(1)，仍需对已产出的角色校验状态
-            if exc.code not in (None, 0):
-                pass
+        return GameProbePlan(
+            adapter=adapter,
+            entries=list(entries),
+            diff=diff,
+            push_targets=push_targets,
+            silent_targets=silent_targets,
+            dt_now=dt_now,
+            push_readiness_required=push_readiness_required,
+            max_new_per_cycle=max_new_per_cycle,
+            proxy=proxy,
+        )
 
+    def execute_game_sync(self, plan: GameProbePlan) -> GameCheckReport:
+        """执行阶段二同步：推送候选批与静默更新批隔离执行，并结合退出码与产物变更校验真实更新。"""
+        adapter = plan.adapter
         game_paths = self.paths.for_game(adapter.game_id)
         synced_count = 0
         still_watching: list[str] = []
         failed_names: list[str] = []
 
-        for entry, is_push_candidate in target_entries:
-            sname = safe_filename(entry.name)
-            json_path = game_paths.chars_dir / f"{sname}.json"
-            card_path = game_paths.cards_dir / f"{sname}.png"
-            if not json_path.is_file() or not card_path.is_file() or card_path.stat().st_size == 0:
-                failed_names.append(entry.name)
-                continue
+        batches: list[tuple[list[CatalogEntry], bool]] = []
+        if plan.push_targets:
+            batches.append((plan.push_targets, True))
+        if plan.silent_targets:
+            batches.append((plan.silent_targets, False))
 
+        for batch_entries, is_push_candidate in batches:
+            pre_snapshot: dict[str, tuple[bool, int, bool, int, str]] = {}
+            for entry in batch_entries:
+                sname = safe_filename(entry.name)
+                json_path = game_paths.chars_dir / f"{sname}.json"
+                card_path = game_paths.cards_dir / f"{sname}.png"
+                had_json = json_path.is_file()
+                pre_json_mtime_ns = json_path.stat().st_mtime_ns if had_json else 0
+                had_png = card_path.is_file() and card_path.stat().st_size > 0
+                pre_png_mtime_ns = card_path.stat().st_mtime_ns if had_png else 0
+                pre_cat_upd = ""
+                if had_json:
+                    try:
+                        pre_obj = json.loads(json_path.read_text(encoding="utf-8"))
+                        pre_cat_upd = str((pre_obj.get("meta") or {}).get("catalog_update_at") or "")
+                    except Exception:
+                        pre_cat_upd = ""
+                pre_snapshot[entry.name] = (
+                    had_json,
+                    pre_json_mtime_ns,
+                    had_png,
+                    pre_png_mtime_ns,
+                    pre_cat_upd,
+                )
+
+            batch_names = [e.name for e in batch_entries]
+            batch_ok = True
             try:
-                char_json = json.loads(json_path.read_text(encoding="utf-8"))
+                exec_res = self.sync_executor(
+                    adapter,
+                    batch_names,
+                    data_dir=self.paths.data_dir,
+                    proxy=plan.proxy,
+                    force=True,
+                )
             except Exception:
-                failed_names.append(entry.name)
-                continue
+                exec_res = None
+                batch_ok = False
 
-            synced_count += 1
-            readiness = adapter.check_guide_readiness(char_json)
-            new_status = self.push_state.record_sync_outcome(
-                adapter.game_id,
-                entry,
-                ready=readiness.ready,
-                missing_fields=readiness.missing_fields,
-                push_readiness_required=push_readiness_required,
-                is_new_or_watching=is_push_candidate,
-                now=dt_now,
-            )
-            if is_push_candidate and new_status == "watching":
-                still_watching.append(entry.name)
+            if batch_ok and isinstance(exec_res, dict):
+                if exec_res.get("timed_out"):
+                    batch_ok = False
+                elif "returncode" in exec_res:
+                    batch_ok = exec_res.get("returncode") == 0
+                elif "failed" in exec_res:
+                    batch_ok = int(exec_res.get("failed") or 0) == 0
+
+            for entry in batch_entries:
+                sname = safe_filename(entry.name)
+                json_path = game_paths.chars_dir / f"{sname}.json"
+                card_path = game_paths.cards_dir / f"{sname}.png"
+                if not json_path.is_file() or not card_path.is_file() or card_path.stat().st_size == 0:
+                    failed_names.append(entry.name)
+                    continue
+
+                try:
+                    char_json = json.loads(json_path.read_text(encoding="utf-8"))
+                except Exception:
+                    failed_names.append(entry.name)
+                    continue
+
+                if not batch_ok:
+                    had_json, pre_json_mtime_ns, had_png, pre_png_mtime_ns, pre_cat_upd = pre_snapshot[entry.name]
+                    json_updated = (not had_json) or (json_path.stat().st_mtime_ns > pre_json_mtime_ns)
+                    png_updated = (not had_png) or (card_path.stat().st_mtime_ns > pre_png_mtime_ns)
+                    new_cat_upd = str((char_json.get("meta") or {}).get("catalog_update_at") or "")
+                    meta_advanced = bool(
+                        entry.update_at
+                        and new_cat_upd == str(entry.update_at)
+                        and pre_cat_upd != str(entry.update_at)
+                    )
+                    if not ((json_updated and png_updated) or (meta_advanced and png_updated)):
+                        failed_names.append(entry.name)
+                        continue
+
+                synced_count += 1
+                readiness = adapter.check_guide_readiness(char_json)
+                new_status = self.push_state.record_sync_outcome(
+                    adapter.game_id,
+                    entry,
+                    ready=readiness.ready,
+                    missing_fields=readiness.missing_fields,
+                    push_readiness_required=plan.push_readiness_required,
+                    is_new_or_watching=is_push_candidate,
+                    now=plan.dt_now,
+                )
+                if is_push_candidate and new_status == "watching":
+                    still_watching.append(entry.name)
 
         extra_suppressed = self.push_state.sanitize_ready_backlog(
             adapter.game_id,
-            max_ready=max_new_per_cycle,
-            now=dt_now,
+            max_ready=plan.max_new_per_cycle,
+            now=plan.dt_now,
         )
         ready_items = self._collect_pending_ready(adapter)
         return GameCheckReport(
             game_id=adapter.game_id,
             display_name=adapter.display_name,
-            catalog_count=len(entries),
-            new_count=len(diff.new_entries),
-            watching_count=len(diff.watching_entries),
-            updated_count=len(diff.updated_entries),
+            catalog_count=len(plan.entries),
+            new_count=len(plan.diff.new_entries),
+            watching_count=len(plan.diff.watching_entries),
+            updated_count=len(plan.diff.updated_entries),
             synced_count=synced_count,
             ready_items=ready_items,
             still_watching=still_watching,
             failed_names=failed_names,
-            anomaly_reseeded_count=diff.anomaly_reseeded_count + extra_suppressed,
+            anomaly_reseeded_count=plan.diff.anomaly_reseeded_count + extra_suppressed,
         )
+
+    def run_game_cycle(
+        self,
+        adapter: BaseGameAdapter,
+        *,
+        proxy: str | None = None,
+        push_readiness_required: bool = True,
+        watch_ttl_days: int = 14,
+        sync_existing_updates: bool = True,
+        max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
+        max_silent_updates_per_cycle: int = DEFAULT_MAX_SILENT_UPDATES_PER_CYCLE,
+        now: datetime | None = None,
+    ) -> GameCheckReport:
+        """执行单款游戏的阶段一探测与按需阶段二同步。"""
+        probed = self.probe_game(
+            adapter,
+            proxy=proxy,
+            push_readiness_required=push_readiness_required,
+            watch_ttl_days=watch_ttl_days,
+            sync_existing_updates=sync_existing_updates,
+            max_new_per_cycle=max_new_per_cycle,
+            max_silent_updates_per_cycle=max_silent_updates_per_cycle,
+            now=now,
+        )
+        if isinstance(probed, GameCheckReport):
+            return probed
+        return self.execute_game_sync(probed)
 
     def run_cycle(
         self,
@@ -352,14 +477,12 @@ class UpdateScheduler:
         watch_ttl_days: int = 14,
         sync_existing_updates: bool = True,
         max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
+        max_silent_updates_per_cycle: int = DEFAULT_MAX_SILENT_UPDATES_PER_CYCLE,
         now: datetime | None = None,
     ) -> CycleReport:
         """依次巡检所有已启用游戏；单款游戏失败自动隔离，不阻断后续游戏。"""
         dt_start = now or datetime.now(timezone.utc).astimezone()
-        enabled_set = set(enabled_games) if enabled_games is not None else None
-        targets = [
-            a for a in self.adapters if enabled_set is None or a.game_id in enabled_set
-        ]
+        targets = self.get_target_adapters(enabled_games)
 
         reports: list[GameCheckReport] = []
         all_ready: list[ReadyPushItem] = []
@@ -373,6 +496,7 @@ class UpdateScheduler:
                     watch_ttl_days=watch_ttl_days,
                     sync_existing_updates=sync_existing_updates,
                     max_new_per_cycle=max_new_per_cycle,
+                    max_silent_updates_per_cycle=max_silent_updates_per_cycle,
                     now=now,
                 )
             except Exception as exc:

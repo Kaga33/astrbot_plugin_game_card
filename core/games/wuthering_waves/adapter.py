@@ -9,8 +9,6 @@ import urllib.request
 from pathlib import Path
 from typing import Any, ClassVar
 
-from playwright.sync_api import sync_playwright
-
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import should_preserve_existing_card
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
@@ -25,7 +23,7 @@ from ...renderer import (
     create_jinja_env,
     get_template_hash,
     load_weapon_type_icon_uri,
-    render_card_png,
+    render_and_commit_character,
     render_local_cards,
     render_single_json,
 )
@@ -77,6 +75,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
         *,
         proxy: str | None = None,
         timeout: float = 15.0,
+        max_pages: int = 50,
     ) -> list[CatalogEntry]:
         """阶段一：纯 HTTP 请求库街区目录接口，无需启动浏览器。"""
         opener = (
@@ -115,12 +114,14 @@ class WutheringWavesAdapter(BaseGameAdapter):
             if not records:
                 break
 
+            added_this_page = 0
             for rec in records:
                 eid = str(rec.get("entryId") or "").strip()
                 name = str(rec.get("name") or "").strip()
                 if not eid or not name or eid in seen_ids:
                     continue
                 seen_ids.add(eid)
+                added_this_page += 1
                 rc = rec.get("content") or {}
                 entries.append(
                     CatalogEntry(
@@ -135,7 +136,12 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 )
 
             total = safe_int(results.get("total"), len(records))
-            if len(entries) >= total or len(records) < limit:
+            if (
+                added_this_page == 0
+                or len(entries) >= total
+                or len(records) < limit
+                or page_num >= max(1, int(max_pages))
+            ):
                 break
             page_num += 1
 
@@ -201,8 +207,6 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 f"\n[DONE] total={stats['total']}, updated={stats['updated']}, "
                 f"skipped={stats['skipped']}, failed={stats['failed']}"
             )
-            if stats["failed"] > 0:
-                raise SystemExit(1)
             return stats
 
         jinja_env = create_jinja_env(TEMPLATES_DIR)
@@ -211,6 +215,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
         launch_kwargs: dict[str, Any] = {"headless": True}
         if proxy:
             launch_kwargs["proxy"] = {"server": proxy}
+
+        from playwright.sync_api import sync_playwright
 
         with sync_playwright() as p:
             browser = p.chromium.launch(**launch_kwargs)
@@ -355,12 +361,13 @@ class WutheringWavesAdapter(BaseGameAdapter):
                                 f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
                             )
 
-                        json_path.write_text(json.dumps(char_json, ensure_ascii=False, indent=2), encoding="utf-8")
-                        md_path.write_text(kb_md, encoding="utf-8")
-                        pw, ph = render_card_png(
+                        pw, ph = render_and_commit_character(
                             render_page,
                             jinja_env,
                             char_json,
+                            kb_md,
+                            json_path,
+                            md_path,
                             png_path,
                             runtime_paths=game_paths,
                             template_name=self.template_name,
@@ -378,17 +385,12 @@ class WutheringWavesAdapter(BaseGameAdapter):
                         print(f"  [SLEEP] {delay:.2f}s")
                         time.sleep(delay)
             finally:
-                tmp_html = game_paths.output_dir / "_render_tmp.html"
-                if tmp_html.exists():
-                    tmp_html.unlink()
                 browser.close()
 
         print(
             f"\n[DONE] total={stats['total']}, updated={stats['updated']}, "
             f"skipped={stats['skipped']}, failed={stats['failed']}"
         )
-        if stats["failed"] > 0:
-            raise SystemExit(1)
         return stats
 
     def ensure_character_card(

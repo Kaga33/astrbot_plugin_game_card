@@ -8,8 +8,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -32,6 +34,9 @@ try:
         LEGACY_ENV_PYTHON,
         PLUGIN_NAME,
         AliasResolver,
+        CycleReport,
+        GameCheckReport,
+        GameProbePlan,
         MultiGameAliasResolver,
         PushStateStore,
         ReadyPushItem,
@@ -59,6 +64,9 @@ except ImportError:
         LEGACY_ENV_PYTHON,
         PLUGIN_NAME,
         AliasResolver,
+        CycleReport,
+        GameCheckReport,
+        GameProbePlan,
         MultiGameAliasResolver,
         PushStateStore,
         ReadyPushItem,
@@ -348,15 +356,30 @@ class GameCardPlugin(Star):
 
         self.multi_resolver = MultiGameAliasResolver.from_adapters(self.adapters, runtime_paths=self.paths)
         self.resolver = self.multi_resolver.get_resolver(DEFAULT_GAME_ID)
-        self.sub_store = SubscriptionStore(self.paths.subscriptions_path)
-        self.push_state = PushStateStore(self.paths.push_state_path)
+
+        def _log_corrupt_state(src: Path, backup: Path | None, reason: str) -> None:
+            logger.error(
+                f"[game_card] 状态文件损坏已备份并重置: {src} -> {backup or '备份失败'} ({reason})"
+            )
+
+        self.sub_store = SubscriptionStore(self.paths.subscriptions_path, on_corrupt=_log_corrupt_state)
+        self.push_state = PushStateStore(self.paths.push_state_path, on_corrupt=_log_corrupt_state)
         self._multi_query_pattern = _build_multi_query_pattern(self.adapters)
 
         self._sync_lock = asyncio.Lock()
         self._sync_task: asyncio.Task[Any] | None = None
         self._patrol_task: asyncio.Task[Any] | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
+        self._active_async_procs: set[asyncio.subprocess.Process] = set()
+        self._active_sync_procs: set[subprocess.Popen[Any]] = set()
+        self._active_sync_procs_lock = threading.Lock()
+        self._manual_sync_game_timeout: float = 1800.0
+        self._on_demand_sync_timeout: float = 180.0
+        self._patrol_sync_timeout: float = 600.0
+        self._help_subproc_timeout: float = 60.0
+        self._on_demand_lock_wait: float = 3.0
         self._catalog_name_cache: dict[str, tuple[float, list[str], dict[str, str]]] = {}
+        self._catalog_probe_inflight: dict[str, asyncio.Task[list[Any]]] = {}
         self._in_flight_chars: set[tuple[str, str]] = set()
 
         logger.info(
@@ -463,10 +486,33 @@ class GameCardPlugin(Star):
                     return None, []
 
         try:
-            entries = await asyncio.to_thread(
-                adapter.probe_catalog,
-                proxy=self.http_proxy or None,
-            )
+            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+
+        try:
+            if running_loop is not None:
+                existing_task = self._catalog_probe_inflight.get(game_id)
+                if existing_task is not None and not existing_task.done():
+                    entries = await asyncio.shield(existing_task)
+                else:
+                    probe_task = asyncio.create_task(
+                        asyncio.to_thread(
+                            adapter.probe_catalog,
+                            proxy=self.http_proxy or None,
+                        )
+                    )
+                    self._catalog_probe_inflight[game_id] = probe_task
+                    try:
+                        entries = await probe_task
+                    finally:
+                        if self._catalog_probe_inflight.get(game_id) is probe_task:
+                            self._catalog_probe_inflight.pop(game_id, None)
+            else:
+                entries = await asyncio.to_thread(
+                    adapter.probe_catalog,
+                    proxy=self.http_proxy or None,
+                )
         except Exception as exc:
             logger.warning(f"[game_card] 阶段一目录探测 {game_id} 失败: {exc}")
             if cached is not None:
@@ -549,6 +595,79 @@ class GameCardPlugin(Star):
             logger.warning(f"[game_card] 本地 JSON 离线补绘失败 ({game_id}/{raw_or_canonical}): {exc}")
         return json_name, None, []
 
+    def _is_sync_lock_busy(self) -> bool:
+        return bool(self._sync_lock.locked()) if hasattr(self._sync_lock, "locked") else False
+
+    async def _acquire_sync_lock_with_timeout(self, timeout: float) -> bool:
+        if hasattr(self._sync_lock, "acquire"):
+            try:
+                await asyncio.wait_for(self._sync_lock.acquire(), timeout=timeout)
+                return True
+            except asyncio.TimeoutError:
+                return False
+        await self._sync_lock.__aenter__()
+        return True
+
+    async def _release_sync_lock(self) -> None:
+        if hasattr(self._sync_lock, "release"):
+            self._sync_lock.release()
+        else:
+            await self._sync_lock.__aexit__(None, None, None)
+
+    async def _terminate_async_proc(
+        self,
+        proc: asyncio.subprocess.Process | None,
+        *,
+        grace: float = 3.0,
+    ) -> None:
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except (ProcessLookupError, OSError):
+            return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=grace)
+            return
+        except asyncio.TimeoutError:
+            pass
+        except Exception:
+            return
+        if proc.returncode is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                return
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=5.0)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _terminate_sync_proc(proc: subprocess.Popen[Any] | None, *, grace: float = 3.0) -> None:
+        if proc is None or proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except OSError:
+            return
+        try:
+            proc.wait(timeout=grace)
+            return
+        except subprocess.TimeoutExpired:
+            pass
+        except Exception:
+            return
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                return
+            try:
+                proc.wait(timeout=5.0)
+            except Exception:
+                pass
+
     async def _sync_single_char_subprocess(self, game_id: str, char_name: str) -> tuple[bool, str]:
         """在外部 Playwright Python 子进程中同步并渲染指定单个角色。"""
         self.paths.ensure_dirs()
@@ -562,24 +681,37 @@ class GameCardPlugin(Star):
         env["PYTHONIOENCODING"] = "utf-8"
         env[ENV_DATA_DIR] = str(self.paths.data_dir)
 
-        async with self._sync_lock:
-            proc: asyncio.subprocess.Process | None = None
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    *cmd,
-                    cwd=PLUGIN_DIR,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                    env=env,
-                )
-                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=180)
-            except asyncio.TimeoutError:
-                if proc and proc.returncode is None:
-                    proc.terminate()
-                return False, "同步超时"
-            except Exception as exc:
-                logger.warning(f"[game_card] 按需同步子进程异常 ({game_id}/{char_name}): {exc}")
-                return False, str(exc)
+        acquired = await self._acquire_sync_lock_with_timeout(self._on_demand_lock_wait)
+        if not acquired:
+            return False, "后台正在执行同步任务，请稍后再试"
+
+        proc: asyncio.subprocess.Process | None = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=PLUGIN_DIR,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            self._active_async_procs.add(proc)
+            stdout_b, stderr_b = await asyncio.wait_for(
+                proc.communicate(), timeout=self._on_demand_sync_timeout
+            )
+        except asyncio.TimeoutError:
+            await self._terminate_async_proc(proc)
+            return False, "同步超时"
+        except asyncio.CancelledError:
+            await self._terminate_async_proc(proc)
+            raise
+        except Exception as exc:
+            await self._terminate_async_proc(proc)
+            logger.warning(f"[game_card] 按需同步子进程异常 ({game_id}/{char_name}): {exc}")
+            return False, str(exc)
+        finally:
+            if proc is not None:
+                self._active_async_procs.discard(proc)
+            await self._release_sync_lock()
 
         stdout_text = stdout_b.decode("utf-8", errors="replace")
         stderr_text = stderr_b.decode("utf-8", errors="replace")
@@ -659,6 +791,13 @@ class GameCardPlugin(Star):
                     )
                     return
 
+                if self._is_sync_lock_busy():
+                    event.stop_event()
+                    yield event.plain_result(
+                        f"后台正在执行同步/巡检任务，请稍后再查询《{gname}》角色「{matched_name}」。"
+                    )
+                    return
+
                 self._in_flight_chars.add(key)
                 event.stop_event()
                 yield event.plain_result(
@@ -721,38 +860,78 @@ class GameCardPlugin(Star):
         env["PYTHONIOENCODING"] = "utf-8"
         env[ENV_DATA_DIR] = str(data_dir)
 
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             cmd,
             cwd=PLUGIN_DIR,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=600,
         )
+        with self._active_sync_procs_lock:
+            self._active_sync_procs.add(proc)
+        try:
+            stdout_text, stderr_text = proc.communicate(timeout=self._patrol_sync_timeout)
+        except subprocess.TimeoutExpired:
+            self._terminate_sync_proc(proc)
+            logger.warning(
+                f"[game_card] 阶段二同步 {adapter.game_id} 超时（超过 {int(self._patrol_sync_timeout)} 秒），已终止子进程"
+            )
+            return {
+                "returncode": -1,
+                "timed_out": True,
+                "error": f"同步超时({int(self._patrol_sync_timeout)}s)",
+            }
+        finally:
+            with self._active_sync_procs_lock:
+                self._active_sync_procs.discard(proc)
+
         if proc.returncode != 0:
-            err_msg = (proc.stderr or proc.stdout or "").strip()[-300:]
+            err_msg = (stderr_text or stdout_text or "").strip()[-300:]
             logger.warning(f"[game_card] 阶段二同步 {adapter.game_id} 返回 {proc.returncode}: {err_msg}")
-        return {"returncode": proc.returncode}
+        return {"returncode": proc.returncode, "timed_out": False}
 
     async def _push_ready_items(self, ready_items: Sequence[ReadyPushItem]) -> int:
         """向订阅了对应游戏的会话节流推送新就绪的一图流卡片。"""
         sent_count = 0
         for item in ready_items:
             subscribers = self.sub_store.list_subscribers(item.game_id)
-            if self.enable_push and subscribers:
-                chain = _build_push_message_chain(item.summary_text, item.card_path)
-                for umo in subscribers:
-                    try:
-                        await self.context.send_message(umo, chain)
-                        sent_count += 1
-                    except Exception as exc:
-                        logger.warning(f"[game_card] 推送 {item.char_name} 到 {umo} 失败: {exc}")
-                    await asyncio.sleep(1.5)
+            if not self.enable_push or not subscribers:
+                # 无订阅者或全局关闭推送时直接标为已推送，避免后续新建订阅时补推历史老角色
+                self.push_state.mark_pushed(item.game_id, item.entry_id)
+                continue
 
-            # 无论当前有无订阅者均记录为已推送，避免后续新建订阅时向新群补推历史老角色
-            self.push_state.mark_pushed(item.game_id, item.entry_id)
+            chain = _build_push_message_chain(item.summary_text, item.card_path)
+            item_sent = 0
+            for umo in subscribers:
+                try:
+                    await self.context.send_message(umo, chain)
+                    sent_count += 1
+                    item_sent += 1
+                except Exception as exc:
+                    logger.warning(f"[game_card] 推送 {item.char_name} 到 {umo} 失败: {exc}")
+                await asyncio.sleep(1.5)
+
+            if item_sent > 0:
+                self.push_state.mark_pushed(item.game_id, item.entry_id)
+            else:
+                fail_cnt, gave_up = self.push_state.record_push_failure(
+                    item.game_id,
+                    item.entry_id,
+                    max_retries=3,
+                )
+                if gave_up:
+                    logger.warning(
+                        f"[game_card] {item.char_name} 向全部 {len(subscribers)} 个订阅会话推送均失败"
+                        f"（累计 {fail_cnt} 次），已停止重试并标为已推送"
+                    )
+                else:
+                    logger.warning(
+                        f"[game_card] {item.char_name} 向全部 {len(subscribers)} 个订阅会话推送均失败"
+                        f"（第 {fail_cnt}/3 次），将保留在就绪队列等待下轮重试"
+                    )
         return sent_count
 
     async def run_patrol_once(
@@ -760,38 +939,84 @@ class GameCardPlugin(Star):
         *,
         scheduler: UpdateScheduler | None = None,
     ) -> dict[str, Any]:
-        """执行一轮全游戏两阶段巡检，并在就绪时自动触发推送。"""
-        async with self._sync_lock:
-            sched = scheduler or UpdateScheduler(
-                runtime_paths=self.paths,
-                push_state=self.push_state,
-                adapters=self.adapters,
-                sync_executor=self._subprocess_sync_executor,
+        """执行一轮全游戏两阶段巡检（仅阶段二同步持锁），并在就绪时自动触发推送。"""
+        sched = scheduler or UpdateScheduler(
+            runtime_paths=self.paths,
+            push_state=self.push_state,
+            adapters=self.adapters,
+            sync_executor=self._subprocess_sync_executor,
+        )
+        if hasattr(sched, "probe_game") and hasattr(sched, "execute_game_sync"):
+            started_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            game_reports: list[GameCheckReport] = []
+            all_ready: list[ReadyPushItem] = []
+            targets = (
+                sched.get_target_adapters(self.enabled_games)
+                if hasattr(sched, "get_target_adapters")
+                else [a for a in sched.adapters if a.game_id in set(self.enabled_games)]
             )
-            report = await asyncio.to_thread(
-                sched.run_cycle,
-                enabled_games=self.enabled_games,
-                proxy=self.http_proxy or None,
-                push_readiness_required=self.push_readiness_required,
-            )
-            for rep in report.game_reports:
-                if getattr(rep, "anomaly_reseeded_count", 0) > 0:
-                    logger.warning(
-                        f"[game_card] 触发防刷屏熔断({rep.game_id}): "
-                        f"{rep.anomaly_reseeded_count} 名异常增量/积压角色已静默合入基线，跳过推送"
+            for adapter in targets:
+                try:
+                    plan_or_rep = await asyncio.to_thread(
+                        sched.probe_game,
+                        adapter,
+                        proxy=self.http_proxy or None,
+                        push_readiness_required=self.push_readiness_required,
                     )
-                if getattr(rep, "error", ""):
-                    logger.warning(f"[game_card] 自动巡检 {rep.game_id} 异常跳过: {rep.error}")
-            self._load_aliases()
-            pushed = 0
-            if report.ready_items:
-                pushed = await self._push_ready_items(report.ready_items)
-            return {
-                "games": len(report.game_reports),
-                "ready": len(report.ready_items),
-                "pushed": pushed,
-                "report": report,
-            }
+                except Exception as exc:
+                    plan_or_rep = GameCheckReport(
+                        game_id=adapter.game_id,
+                        display_name=adapter.display_name,
+                        error=str(exc),
+                    )
+                if isinstance(plan_or_rep, GameProbePlan):
+                    async with self._sync_lock:
+                        try:
+                            rep = await asyncio.to_thread(sched.execute_game_sync, plan_or_rep)
+                        except Exception as exc:
+                            rep = GameCheckReport(
+                                game_id=adapter.game_id,
+                                display_name=adapter.display_name,
+                                error=str(exc),
+                            )
+                else:
+                    rep = plan_or_rep
+                game_reports.append(rep)
+                all_ready.extend(rep.ready_items)
+            finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+            report = CycleReport(
+                started_at=started_at,
+                finished_at=finished_at,
+                game_reports=game_reports,
+                ready_items=all_ready,
+            )
+        else:
+            async with self._sync_lock:
+                report = await asyncio.to_thread(
+                    sched.run_cycle,
+                    enabled_games=self.enabled_games,
+                    proxy=self.http_proxy or None,
+                    push_readiness_required=self.push_readiness_required,
+                )
+
+        for rep in report.game_reports:
+            if getattr(rep, "anomaly_reseeded_count", 0) > 0:
+                logger.warning(
+                    f"[game_card] 触发防刷屏熔断({rep.game_id}): "
+                    f"{rep.anomaly_reseeded_count} 名异常增量/积压角色已静默合入基线，跳过推送"
+                )
+            if getattr(rep, "error", ""):
+                logger.warning(f"[game_card] 自动巡检 {rep.game_id} 异常跳过: {rep.error}")
+        self._load_aliases()
+        pushed = 0
+        if report.ready_items:
+            pushed = await self._push_ready_items(report.ready_items)
+        return {
+            "games": len(report.game_reports),
+            "ready": len(report.ready_items),
+            "pushed": pushed,
+            "report": report,
+        }
 
     async def _patrol_loop(self) -> None:
         try:
@@ -904,6 +1129,7 @@ class GameCardPlugin(Star):
             return
         if len(hits) > 1:
             choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname, _ in hits)
+            event.stop_event()
             yield event.plain_result(
                 f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
             )
@@ -913,6 +1139,7 @@ class GameCardPlugin(Star):
                 f"{names_map.get(gid, gid)}({'、'.join(cands)})"
                 for gid, cands in amb_by_game.items()
             ]
+            event.stop_event()
             yield event.plain_result(
                 f"「{query}」匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
             )
@@ -946,6 +1173,7 @@ class GameCardPlugin(Star):
                 return
             if len(catalog_hits) > 1:
                 choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname in catalog_hits)
+                event.stop_event()
                 yield event.plain_result(
                     f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
                 )
@@ -955,11 +1183,13 @@ class GameCardPlugin(Star):
                     f"{names_map.get(gid, gid)}({'、'.join(cands)})"
                     for gid, cands in catalog_amb.items()
                 ]
+                event.stop_event()
                 yield event.plain_result(
                     f"「{query}」在目录中匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
                 )
                 return
 
+        event.stop_event()
         yield event.plain_result(
             f"未找到角色「{query}」的本地一图流卡片，可尝试附带游戏前缀（如：/card zzz 星见雅）。"
         )
@@ -997,18 +1227,26 @@ class GameCardPlugin(Star):
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
             )
-            _, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=60)
+            self._active_async_procs.add(proc)
+            _, stderr_b = await asyncio.wait_for(
+                proc.communicate(), timeout=self._help_subproc_timeout
+            )
             if proc.returncode == 0 and target_png.is_file() and target_png.stat().st_size > 0:
                 return target_png
             err_msg = stderr_b.decode("utf-8", errors="replace").strip()
             logger.warning(f"[game_card] 独立 Playwright 子进程渲染 Help 失败 (code={proc.returncode}): {err_msg}")
         except asyncio.TimeoutError:
-            if proc and proc.returncode is None:
-                proc.terminate()
+            await self._terminate_async_proc(proc)
             logger.warning("[game_card] 独立 Playwright 子进程渲染 Help 超时")
+        except asyncio.CancelledError:
+            await self._terminate_async_proc(proc)
+            raise
         except Exception as exc:
+            await self._terminate_async_proc(proc)
             logger.warning(f"[game_card] 独立 Playwright 子进程渲染 Help 异常: {exc}")
         finally:
+            if proc is not None:
+                self._active_async_procs.discard(proc)
             tmp_html.unlink(missing_ok=True)
         return None
 
@@ -1344,61 +1582,82 @@ class GameCardPlugin(Star):
         summary_lines: list[str] = []
         names_map = self._adapter_display_map()
 
-        async with self._sync_lock:
-            try:
-                for gid in game_ids:
-                    gname = names_map.get(gid, gid)
-                    cmd = [py_exe, "cli.py", "--game", gid, "--sync"]
-                    if force:
-                        cmd.append("--force")
-                    if fix_missing:
-                        cmd.append("--fix-missing")
-                    if self.http_proxy:
-                        cmd.extend(["--proxy", self.http_proxy])
+        try:
+            for gid in game_ids:
+                gname = names_map.get(gid, gid)
+                cmd = [py_exe, "cli.py", "--game", gid, "--sync"]
+                if force:
+                    cmd.append("--force")
+                if fix_missing:
+                    cmd.append("--fix-missing")
+                if self.http_proxy:
+                    cmd.extend(["--proxy", self.http_proxy])
 
-                    proc = await asyncio.create_subprocess_exec(
-                        *cmd,
-                        cwd=PLUGIN_DIR,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                        env=env,
-                    )
-                    self._sync_proc = proc
-                    stdout_b, stderr_b = await proc.communicate()
-                    stdout_text = stdout_b.decode("utf-8", errors="replace")
-                    stderr_text = stderr_b.decode("utf-8", errors="replace")
-                    done_match = re.search(
-                        r"\[DONE\]\s*total=(\d+),\s*updated=(\d+),\s*skipped=(\d+),\s*failed=(\d+)",
-                        stdout_text,
-                    )
-                    if proc.returncode == 0 and done_match:
-                        total, upd_cnt, skip_cnt, fail_cnt = done_match.groups()
-                        summary_lines.append(
-                            f"- {gname}：共 {total}｜新增/更新 {upd_cnt}｜跳过 {skip_cnt}｜失败 {fail_cnt}"
+                async with self._sync_lock:
+                    proc: asyncio.subprocess.Process | None = None
+                    try:
+                        proc = await asyncio.create_subprocess_exec(
+                            *cmd,
+                            cwd=PLUGIN_DIR,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE,
+                            env=env,
                         )
-                    elif proc.returncode == 0:
-                        summary_lines.append(f"- {gname}：同步完成")
-                    elif done_match:
-                        total, upd_cnt, skip_cnt, fail_cnt = done_match.groups()
-                        err_detail = self._extract_sync_error_summary(stdout_text, stderr_text)
-                        detail_str = f"（{err_detail}）" if err_detail else ""
-                        summary_lines.append(
-                            f"- {gname}：共 {total}｜新增/更新 {upd_cnt}｜跳过 {skip_cnt}｜失败 {fail_cnt}{detail_str}"
+                        self._sync_proc = proc
+                        self._active_async_procs.add(proc)
+                        stdout_b, stderr_b = await asyncio.wait_for(
+                            proc.communicate(), timeout=self._manual_sync_game_timeout
                         )
-                    else:
-                        err_detail = self._extract_sync_error_summary(stdout_text, stderr_text)
-                        summary_lines.append(f"- {gname}：失败（退出码 {proc.returncode}）{err_detail}")
-                self._load_aliases()
-                report = "一图流同步完成：\n" + "\n".join(summary_lines)
-            except asyncio.CancelledError:
-                if self._sync_proc and self._sync_proc.returncode is None:
-                    self._sync_proc.terminate()
-                raise
-            except Exception as e:
-                logger.exception(f"[game_card] 后台同步异常: {e}")
-                report = f"一图流后台同步异常：{e}"
-            finally:
-                self._sync_proc = None
+                    except asyncio.TimeoutError:
+                        await self._terminate_async_proc(proc)
+                        logger.warning(
+                            f"[game_card] 手动同步 {gid} 超时（超过 {int(self._manual_sync_game_timeout)} 秒），已终止子进程"
+                        )
+                        summary_lines.append(
+                            f"- {gname}：同步超时（超过 {int(self._manual_sync_game_timeout)} 秒），已终止子进程"
+                        )
+                        continue
+                    except asyncio.CancelledError:
+                        await self._terminate_async_proc(proc)
+                        raise
+                    finally:
+                        if proc is not None:
+                            self._active_async_procs.discard(proc)
+                        if self._sync_proc is proc:
+                            self._sync_proc = None
+
+                stdout_text = stdout_b.decode("utf-8", errors="replace")
+                stderr_text = stderr_b.decode("utf-8", errors="replace")
+                done_match = re.search(
+                    r"\[DONE\]\s*total=(\d+),\s*updated=(\d+),\s*skipped=(\d+),\s*failed=(\d+)",
+                    stdout_text,
+                )
+                if proc.returncode == 0 and done_match:
+                    total, upd_cnt, skip_cnt, fail_cnt = done_match.groups()
+                    summary_lines.append(
+                        f"- {gname}：共 {total}｜新增/更新 {upd_cnt}｜跳过 {skip_cnt}｜失败 {fail_cnt}"
+                    )
+                elif proc.returncode == 0:
+                    summary_lines.append(f"- {gname}：同步完成")
+                elif done_match:
+                    total, upd_cnt, skip_cnt, fail_cnt = done_match.groups()
+                    err_detail = self._extract_sync_error_summary(stdout_text, stderr_text)
+                    detail_str = f"（{err_detail}）" if err_detail else ""
+                    summary_lines.append(
+                        f"- {gname}：共 {total}｜新增/更新 {upd_cnt}｜跳过 {skip_cnt}｜失败 {fail_cnt}{detail_str}"
+                    )
+                else:
+                    err_detail = self._extract_sync_error_summary(stdout_text, stderr_text)
+                    summary_lines.append(f"- {gname}：失败（退出码 {proc.returncode}）{err_detail}")
+            self._load_aliases()
+            report = "一图流同步完成：\n" + "\n".join(summary_lines)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.exception(f"[game_card] 后台同步异常: {e}")
+            report = f"一图流后台同步异常：{e}"
+        finally:
+            self._sync_proc = None
 
         try:
             await self.context.send_message(umo, MessageChain().message(report))
@@ -1406,17 +1665,32 @@ class GameCardPlugin(Star):
             logger.error(f"[game_card] 发送同步结果消息失败: {e}")
 
     async def terminate(self) -> None:
-        if self._sync_proc and self._sync_proc.returncode is None:
-            try:
-                self._sync_proc.terminate()
-            except Exception:
-                pass
         for task in (self._patrol_task, self._sync_task):
             if task and not task.done():
                 task.cancel()
+
+        async_procs = list(self._active_async_procs)
+        if self._sync_proc is not None and self._sync_proc not in async_procs:
+            async_procs.append(self._sync_proc)
+        for proc in async_procs:
+            await self._terminate_async_proc(proc)
+            self._active_async_procs.discard(proc)
+        self._sync_proc = None
+
+        with self._active_sync_procs_lock:
+            sync_procs = list(self._active_sync_procs)
+        for sproc in sync_procs:
+            await asyncio.to_thread(self._terminate_sync_proc, sproc)
+            with self._active_sync_procs_lock:
+                self._active_sync_procs.discard(sproc)
+
+        for task in (self._patrol_task, self._sync_task):
+            if task and not task.done():
                 try:
                     await task
                 except asyncio.CancelledError:
+                    pass
+                except Exception:
                     pass
         self._patrol_task = None
         self._sync_task = None

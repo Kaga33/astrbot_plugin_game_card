@@ -15,8 +15,7 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
+from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
     load_cached_dict,
@@ -43,8 +42,6 @@ DEFAULT_UA = (
 
 SCHEMA_VERSION = 3
 I18N_TERMS_PATH = Path(__file__).resolve().parent / "i18n_terms.json"
-
-_LAST_BWIKI_REQUEST_TS = 0.0
 
 _MASTERY_TARGETS_BY_RANK = ("专精三", "Lv.9 / 专精", "Lv.8", "Lv.7")
 _RARITY_COLOR_MAP = {
@@ -157,18 +154,13 @@ def bwiki_get_json(
     timeout: float = 20.0,
     min_interval: float = 1.6,
 ) -> dict[str, Any]:
-    """带全局节流与 HTTP 567/429 指数退避的 BWIKI MediaWiki API 请求封装。"""
-    global _LAST_BWIKI_REQUEST_TS
-
+    """带全局线程安全节流与 HTTP 567/429 指数退避的 BWIKI MediaWiki API 请求封装。"""
     query = urllib.parse.urlencode({**params, "format": "json"})
     url = f"{BWIKI_API_URL}?{query}"
 
     last_exc: Exception | None = None
     for attempt in range(4):
-        elapsed = time.monotonic() - _LAST_BWIKI_REQUEST_TS
-        if elapsed < min_interval:
-            time.sleep(min_interval - elapsed)
-        _LAST_BWIKI_REQUEST_TS = time.monotonic()
+        wait_bwiki_slot(min_interval)
 
         try:
             raw = http_get_text(
@@ -181,8 +173,7 @@ def bwiki_get_json(
             return data if isinstance(data, dict) else {}
         except Exception as exc:
             last_exc = exc
-            msg = str(exc)
-            if "567" in msg or "429" in msg or "503" in msg:
+            if is_bwiki_retryable_error(exc):
                 time.sleep(3.0 * (2**attempt))
                 continue
             raise
@@ -1071,6 +1062,8 @@ def _download_image_png(
             with opener.open(req, timeout=timeout) as resp:
                 raw = resp.read()
             tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
+            from PIL import Image
+
             with Image.open(io.BytesIO(raw)) as im:
                 if im.mode not in ("RGB", "RGBA"):
                     im = im.convert("RGBA")

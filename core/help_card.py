@@ -13,8 +13,6 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
 from .aliases import AliasResolver
 from .games.base import BaseGameAdapter
 from .paths import (
@@ -441,6 +439,8 @@ def render_help_html_file_to_png(
             page.locator("#card-root").screenshot(path=str(target_png))
         finally:
             browser.close()
+
+    from PIL import Image
 
     with Image.open(target_png) as im:
         return im.size

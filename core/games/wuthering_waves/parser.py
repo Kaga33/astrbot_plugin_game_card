@@ -11,8 +11,6 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
 from ...dict_cache import (
     load_url_manifest,
     save_url_manifest,
@@ -226,6 +224,8 @@ def download_image(
                 return "", None
 
     try:
+        from PIL import Image
+
         with Image.open(target_path) as img:
             img.verify()
         with Image.open(target_path) as img:

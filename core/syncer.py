@@ -78,7 +78,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_arg_parser().parse_args(argv)
-    sync_wiki(
+    stats = sync_wiki(
         chars=args.char,
         limit=args.limit,
         force=args.force,
@@ -88,6 +88,8 @@ def main(argv: list[str] | None = None) -> None:
         max_delay=args.max_delay,
         data_dir=args.data_dir,
     )
+    if isinstance(stats, dict) and int(stats.get("failed") or 0) > 0:
+        raise SystemExit(1)
 
 
 __all__ = [

@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Sequence
+import shutil
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -36,6 +37,23 @@ def _parse_iso(ts: str) -> datetime | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         return dt
+    except Exception:
+        return None
+
+
+def _backup_corrupt_file(path: Path) -> Path | None:
+    """将损坏的状态文件备份为 <name>.corrupt-<ts>，避免静默清空后被覆盖丢失。"""
+    if not path.is_file():
+        return None
+    ts_tag = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    candidate = path.with_name(f"{path.name}.corrupt-{ts_tag}")
+    idx = 1
+    while candidate.exists():
+        candidate = path.with_name(f"{path.name}.corrupt-{ts_tag}-{idx}")
+        idx += 1
+    try:
+        shutil.copy2(path, candidate)
+        return candidate
     except Exception:
         return None
 
@@ -179,13 +197,21 @@ class SubscriptionStore:
 
     VERSION = 1
 
-    def __init__(self, path: Path | str | None = None):
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        on_corrupt: Callable[[Path, Path | None, str], None] | None = None,
+    ):
         self.path = Path(path) if path is not None else get_runtime_paths().subscriptions_path
+        self._on_corrupt = on_corrupt
+        self.last_corrupt_backup: Path | None = None
         self._data: dict[str, Any] = {"version": self.VERSION, "sessions": {}}
         self.reload()
 
     def reload(self) -> dict[str, Any]:
         if self.path.is_file() and self.path.stat().st_size > 0:
+            corrupt_reason = ""
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
@@ -194,8 +220,16 @@ class SubscriptionStore:
                         "sessions": dict(loaded["sessions"]),
                     }
                     return self._data
-            except Exception:
-                pass
+                corrupt_reason = "JSON 结构缺少 sessions 字典"
+            except Exception as exc:
+                corrupt_reason = str(exc)
+            backup = _backup_corrupt_file(self.path)
+            self.last_corrupt_backup = backup
+            if self._on_corrupt is not None:
+                try:
+                    self._on_corrupt(self.path, backup, corrupt_reason)
+                except Exception:
+                    pass
         self._data = {"version": self.VERSION, "sessions": {}}
         return self._data
 
@@ -347,13 +381,21 @@ class PushStateStore:
 
     VERSION = 1
 
-    def __init__(self, path: Path | str | None = None):
+    def __init__(
+        self,
+        path: Path | str | None = None,
+        *,
+        on_corrupt: Callable[[Path, Path | None, str], None] | None = None,
+    ):
         self.path = Path(path) if path is not None else get_runtime_paths().push_state_path
+        self._on_corrupt = on_corrupt
+        self.last_corrupt_backup: Path | None = None
         self._data: dict[str, Any] = {"version": self.VERSION, "games": {}}
         self.reload()
 
     def reload(self) -> dict[str, Any]:
         if self.path.is_file() and self.path.stat().st_size > 0:
+            corrupt_reason = ""
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 if isinstance(loaded, dict) and isinstance(loaded.get("games"), dict):
@@ -362,8 +404,16 @@ class PushStateStore:
                         "games": dict(loaded["games"]),
                     }
                     return self._data
-            except Exception:
-                pass
+                corrupt_reason = "JSON 结构缺少 games 字典"
+            except Exception as exc:
+                corrupt_reason = str(exc)
+            backup = _backup_corrupt_file(self.path)
+            self.last_corrupt_backup = backup
+            if self._on_corrupt is not None:
+                try:
+                    self._on_corrupt(self.path, backup, corrupt_reason)
+                except Exception:
+                    pass
         self._data = {"version": self.VERSION, "games": {}}
         return self._data
 
@@ -714,8 +764,33 @@ class PushStateStore:
         rec["status"] = "pushed"
         rec["pushed_at"] = ts
         rec["last_checked_at"] = ts
+        rec["push_fail_count"] = 0
         self.save()
         return True
+
+    def record_push_failure(
+        self,
+        game_id: str,
+        entry_id: str,
+        *,
+        max_retries: int = 3,
+        now: datetime | None = None,
+    ) -> tuple[int, bool]:
+        """记录全订阅发送失败次数；未达上限保留 ready 待下次重试，达到上限则止损标为 pushed。"""
+        ts = _now_iso(now)
+        node = self._game_node(game_id)
+        rec = (node.get("entries") or {}).get(str(entry_id).strip())
+        if not isinstance(rec, dict):
+            return 0, True
+        fail_count = int(rec.get("push_fail_count") or 0) + 1
+        rec["push_fail_count"] = fail_count
+        rec["last_checked_at"] = ts
+        gave_up = fail_count >= max(1, int(max_retries))
+        if gave_up:
+            rec["status"] = "pushed"
+            rec["pushed_at"] = ts
+        self.save()
+        return fail_count, gave_up
 
     def get_pending_ready_items(self, game_id: str) -> list[dict[str, Any]]:
         """返回处于 ready 但尚未完成 mark_pushed 的角色记录。"""

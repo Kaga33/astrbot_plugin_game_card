@@ -12,8 +12,6 @@ from pathlib import Path
 from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, select_autoescape
-from PIL import Image
-from playwright.sync_api import sync_playwright
 
 from .aliases import AliasResolver, safe_filename
 from .paths import (
@@ -70,9 +68,10 @@ def rewrite_paths_for_render(
     *,
     fallback_base_dirs: Sequence[Path] | None = None,
 ) -> Any:
-    """将 JSON 中的本地相对资源路径转换为 file:// URI，供无头浏览器离线加载。"""
+    """将 JSON 中的本地相对资源路径转换为 file:// URI，供无头浏览器离线加载（限制在允许目录内）。"""
     resolved_base = get_runtime_paths().assets_dir.parent if base_dir is None else Path(base_dir)
     fallbacks = [Path(d) for d in (fallback_base_dirs or ())]
+    allowed_roots = [resolved_base.resolve(), *(d.resolve() for d in fallbacks)]
 
     if isinstance(obj, dict):
         out: dict[str, Any] = {}
@@ -80,14 +79,25 @@ def rewrite_paths_for_render(
             if k.endswith("_local") and isinstance(v, str) and v:
                 p = Path(v)
                 if p.is_absolute():
-                    out[k] = p.resolve().as_uri() if p.exists() else ""
+                    try:
+                        rp = p.resolve()
+                        if rp.exists() and any(rp.is_relative_to(root) for root in allowed_roots):
+                            out[k] = rp.as_uri()
+                        else:
+                            out[k] = ""
+                    except OSError:
+                        out[k] = ""
                 else:
                     matched = ""
                     for candidate_base in (resolved_base, *fallbacks):
-                        cand = candidate_base / p
-                        if cand.exists():
-                            matched = cand.resolve().as_uri()
-                            break
+                        try:
+                            root_resolved = candidate_base.resolve()
+                            cand = (candidate_base / p).resolve()
+                            if cand.is_relative_to(root_resolved) and cand.exists():
+                                matched = cand.as_uri()
+                                break
+                        except OSError:
+                            continue
                     out[k] = matched
             else:
                 out[k] = rewrite_paths_for_render(
@@ -198,8 +208,64 @@ def render_card_png(
     finally:
         tmp_html.unlink(missing_ok=True)
 
+    from PIL import Image
+
     with Image.open(png_out) as im:
         return im.size
+
+
+def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
+    """原子写入文本文件：先写同目录临时文件再 os.replace，避免半写入或残缺状态。"""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp.write_text(content, encoding=encoding)
+        os.replace(tmp, target)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def render_and_commit_character(
+    render_page,
+    jinja_env: Environment,
+    char_json: dict[str, Any],
+    kb_md: str,
+    json_path: Path,
+    md_path: Path,
+    png_path: Path,
+    *,
+    runtime_paths: RuntimePaths | GameRuntimePaths | None = None,
+    template_name: str | None = None,
+    game_id: str = DEFAULT_GAME_ID,
+    adapter: Any = None,
+) -> tuple[int, int]:
+    """先渲染 PNG 到临时文件，成功后再依次原子替换 PNG、KB Markdown 与 JSON。"""
+    png_target = Path(png_path)
+    png_target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_png = png_target.with_name(
+        f".{png_target.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png"
+    )
+    try:
+        pw, ph = render_card_png(
+            render_page,
+            jinja_env,
+            char_json,
+            tmp_png,
+            runtime_paths=runtime_paths,
+            template_name=template_name,
+            game_id=game_id,
+            adapter=adapter,
+        )
+        os.replace(tmp_png, png_target)
+    except Exception:
+        tmp_png.unlink(missing_ok=True)
+        raise
+
+    atomic_write_text(md_path, kb_md)
+    atomic_write_text(json_path, json.dumps(char_json, ensure_ascii=False, indent=2))
+    return pw, ph
 
 
 def _resolve_adapter_and_template(
@@ -249,29 +315,40 @@ def render_single_json(
     jinja_env = create_jinja_env()
     template_hash = get_template_hash(tpl_path)
 
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        try:
-            render_page = browser.new_page(
-                viewport={"width": 900, "height": 1200},
-                device_scale_factor=2,
-            )
-            size = render_card_png(
-                render_page,
-                jinja_env,
-                char_json,
-                target_png,
-                runtime_paths=game_paths,
-                template_name=resolved_tpl,
-                game_id=effective_gid,
-                adapter=adapter,
-            )
-        finally:
-            browser.close()
+    from playwright.sync_api import sync_playwright
+
+    target_png.parent.mkdir(parents=True, exist_ok=True)
+    tmp_png = target_png.with_name(
+        f".{target_png.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png"
+    )
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                render_page = browser.new_page(
+                    viewport={"width": 900, "height": 1200},
+                    device_scale_factor=2,
+                )
+                size = render_card_png(
+                    render_page,
+                    jinja_env,
+                    char_json,
+                    tmp_png,
+                    runtime_paths=game_paths,
+                    template_name=resolved_tpl,
+                    game_id=effective_gid,
+                    adapter=adapter,
+                )
+            finally:
+                browser.close()
+        os.replace(tmp_png, target_png)
+    except Exception:
+        tmp_png.unlink(missing_ok=True)
+        raise
 
     if update_template_hash:
         char_json.setdefault("meta", {})["template_hash"] = template_hash
-        jp.write_text(json.dumps(char_json, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(jp, json.dumps(char_json, ensure_ascii=False, indent=2))
 
     return target_png, size
 
@@ -306,6 +383,8 @@ def render_local_cards(
     if not json_files:
         return stats
 
+    from playwright.sync_api import sync_playwright
+
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         try:
@@ -314,27 +393,35 @@ def render_local_cards(
                 device_scale_factor=2,
             )
             for idx, jp in enumerate(json_files, start=1):
+                tmp_png: Path | None = None
                 try:
                     char_json = json.loads(jp.read_text(encoding="utf-8"))
                     png_path = game_paths.cards_dir / f"{jp.stem}.png"
+                    tmp_png = png_path.with_name(
+                        f".{png_path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png"
+                    )
                     pw, ph = render_card_png(
                         render_page,
                         jinja_env,
                         char_json,
-                        png_path,
+                        tmp_png,
                         runtime_paths=game_paths,
                         template_name=resolved_tpl,
                         game_id=game_id,
                         adapter=adapter,
                     )
+                    os.replace(tmp_png, png_path)
+                    tmp_png = None
                     char_json.setdefault("meta", {})["template_hash"] = template_hash
-                    jp.write_text(
+                    atomic_write_text(
+                        jp,
                         json.dumps(char_json, ensure_ascii=False, indent=2),
-                        encoding="utf-8",
                     )
                     print(f"[{idx}/{len(json_files)}] [RENDER] {jp.stem} -> {png_path.name} ({pw}x{ph})")
                     stats["updated"] += 1
                 except Exception as e:
+                    if tmp_png is not None:
+                        tmp_png.unlink(missing_ok=True)
                     print(f"[{idx}/{len(json_files)}] [ERROR] {jp.stem}: {e}")
                     stats["failed"] += 1
         finally:

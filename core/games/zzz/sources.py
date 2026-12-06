@@ -14,8 +14,7 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
+from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
     load_cached_dict,
@@ -1157,23 +1156,16 @@ def _extract_template_kv(wikitext: str) -> dict[str, str]:
     return out
 
 
-_LAST_BWIKI_REQUEST_TS = 0.0
-
-
 def fetch_bwiki_agent_fallback(
     char_name: str,
     *,
     proxy: str | None = None,
     timeout: float = 12.0,
 ) -> dict[str, Any]:
-    """BWIKI 绝区零 MediaWiki 备用采集（含节流、重定向追踪与 567 频控退避）。"""
-    global _LAST_BWIKI_REQUEST_TS
+    """BWIKI 绝区零 MediaWiki 备用采集（含线程安全节流、重定向追踪与 567/429 频控退避）。"""
     page_title = char_name
     for attempt in range(2):
-        elapsed = time.monotonic() - _LAST_BWIKI_REQUEST_TS
-        if elapsed < 1.5:
-            time.sleep(1.5 - elapsed)
-        _LAST_BWIKI_REQUEST_TS = time.monotonic()
+        wait_bwiki_slot(1.5)
         url = (
             f"{BWIKI_API_URL}?action=parse&page={urllib.parse.quote(page_title)}"
             "&prop=wikitext&format=json"
@@ -1186,7 +1178,7 @@ def fetch_bwiki_agent_fallback(
                 timeout=timeout,
             )
         except Exception as exc:
-            if ("567" in str(exc) or "429" in str(exc)) and attempt == 0:
+            if is_bwiki_retryable_error(exc) and attempt == 0:
                 time.sleep(2.0)
                 continue
             return {}
@@ -1502,6 +1494,8 @@ def _download_image_png(
         with opener.open(req, timeout=timeout) as resp:
             raw = resp.read()
         tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
+        from PIL import Image
+
         with Image.open(io.BytesIO(raw)) as im:
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGBA")
