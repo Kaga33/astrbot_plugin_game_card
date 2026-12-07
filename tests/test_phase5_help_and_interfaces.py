@@ -156,7 +156,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.4.1")
+            self.assertEqual(health["version"], "v2.4.2")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 
@@ -522,6 +522,21 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                 err_sum = plugin._extract_sync_error_summary(fake_stdout, "")
                 self.assertIn("[ERROR] 蕾米埃尔·丹", err_sum)
                 self.assertNotIn("SKIP", err_sum)
+
+                fake_4_errs = "\n".join(
+                    [
+                        "  -> [ERROR] 角色A: err1",
+                        "  -> [ERROR] 角色B: err2",
+                        "  -> [ERROR] 角色C: err3",
+                        "  -> [ERROR] 角色D: err4",
+                        "[DONE] total=4, updated=0, skipped=0, failed=4",
+                    ]
+                )
+                err_sum_4 = plugin._extract_sync_error_summary(fake_4_errs, "")
+                self.assertIn("共 4 项失败", err_sum_4)
+                self.assertIn("角色A", err_sum_4)
+                self.assertIn("角色C", err_sum_4)
+                self.assertNotIn("角色D", err_sum_4)
             finally:
                 sys.modules.pop("game_card_main_p5_ondemand", None)
                 _restore_modules(saved_mods)

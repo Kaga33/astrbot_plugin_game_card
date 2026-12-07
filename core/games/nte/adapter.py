@@ -309,15 +309,18 @@ class NteAdapter(BaseGameAdapter):
                                 print(f"  -> [WARN] GameKee detail failed for {name}: {e}")
 
                         prydwen_data: dict[str, Any] = {}
+                        prydwen_err = ""
                         p_slug = resolve_prydwen_slug(name, ch, prydwen_chars, terms)
                         if p_slug:
                             try:
                                 prydwen_data = fetch_prydwen_nte_character(p_slug, proxy=proxy)
                             except Exception as e:
+                                prydwen_err = str(e)
                                 print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
 
                         if not bwiki_detail and not prydwen_data:
-                            raise RuntimeError(f"BWIKI 与 Prydwen 均未能获取 {name} 详情数据")
+                            err_hint = f"（Prydwen: {prydwen_err}）" if prydwen_err else ""
+                            raise RuntimeError(f"BWIKI 与 Prydwen 均未能获取 {name} 详情数据{err_hint}")
 
                         char_json, kb_md = assemble_nte_character(
                             ch,

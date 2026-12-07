@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 
 from unittest import mock
@@ -29,6 +31,7 @@ from core.games.zzz.sources import (
     build_zzz_kb_markdown,
     fetch_hoyowiki_agent_detail,
     fetch_hoyowiki_dictionaries,
+    fetch_prydwen_character,
     load_i18n_terms,
     parse_hoyowiki_agent_detail,
     parse_obc_catalog,
@@ -1285,6 +1288,237 @@ class TestPhase2Zzz(unittest.TestCase):
             "materials": {"ascension_60": [{"name": "丁尼", "icon_local": ""}], "skill_upgrade": []},
         }
         self.assertNotIn("missing_material_icon", evaluate_card_quality("zzz", offline_unlocalized))
+
+    def test_hoyowiki_retry_upstream_pending_materials_and_prydwen_retry(self) -> None:
+        terms = load_i18n_terms()
+        obc = parse_obc_catalog(_obc_fixture())
+        dicts = build_en_zh_dictionaries(_hoyo_lists_fixture(), obc, terms)
+
+        # 1. HoYoWiki 详情重试：URLError -> 非零 retcode -> 空 page -> 最终成功
+        ok_zh_payload = _hoyo_detail_fixture()
+        with (
+            mock.patch(
+                "core.games.zzz.sources.http_get_json",
+                side_effect=[
+                    urllib.error.URLError("reset"),
+                    {"retcode": -1, "message": "rate limit", "data": {}},
+                    {"retcode": 0, "data": {"page": {}}},
+                    ok_zh_payload,
+                ],
+            ),
+            mock.patch("core.games.zzz.sources.time.sleep") as mock_sleep,
+        ):
+            detail = fetch_hoyowiki_agent_detail(
+                "101",
+                materials_by_ep_id=dicts["materials_by_ep_id"],
+                obc_mats_by_norm=dicts["obc_mats_by_norm"],
+                terms=terms,
+            )
+            self.assertEqual(detail["name"], "星见雅")
+            self.assertEqual(mock_sleep.call_count, 3)
+
+        # HTTP 500 瞬态错误同样重试
+        with (
+            mock.patch(
+                "core.games.zzz.sources.http_get_json",
+                side_effect=[
+                    urllib.error.HTTPError("https://ex", 500, "ISE", {}, io.BytesIO(b"")),
+                    ok_zh_payload,
+                ],
+            ),
+            mock.patch("core.games.zzz.sources.time.sleep") as mock_sleep_500,
+        ):
+            detail_500 = fetch_hoyowiki_agent_detail(
+                "101",
+                materials_by_ep_id=dicts["materials_by_ep_id"],
+                obc_mats_by_norm=dicts["obc_mats_by_norm"],
+                terms=terms,
+            )
+            self.assertEqual(detail_500["name"], "星见雅")
+            self.assertEqual(mock_sleep_500.call_count, 1)
+
+        # 2. 双语均有真实详情页但均未录入材料（如 知更鸟）：标记 materials_pending_upstream=True，放行质量门控但保留 --fix-missing 标记
+        pending_zh = {
+            "retcode": 0,
+            "data": {
+                "page": {
+                    "name": "知更鸟",
+                    "header_img_url": "https://example.com/robin.png",
+                    "modules": [
+                        {
+                            "name": "意象影画",
+                            "components": [
+                                {
+                                    "component_id": "summaryList",
+                                    "data": json.dumps(
+                                        {"list": [{"name": f"影画{i}", "desc": "效果"} for i in range(1, 7)]},
+                                        ensure_ascii=False,
+                                    ),
+                                }
+                            ],
+                        },
+                        {
+                            "name": "代理人技能",
+                            "components": [
+                                {
+                                    "component_id": "agent_talent",
+                                    "data": json.dumps(
+                                        {"list": [{"title": "普通攻击", "icon_url": "https://ex/sk.png", "materials": None}]},
+                                        ensure_ascii=False,
+                                    ),
+                                }
+                            ],
+                        },
+                        {
+                            "name": "职级晋升",
+                            "components": [
+                                {"component_id": "ascension", "data": json.dumps({"list": []})},
+                            ],
+                        },
+                    ],
+                }
+            },
+        }
+        pending_en = {
+            "retcode": 0,
+            "data": {
+                "page": {
+                    "name": "Robin",
+                    "header_img_url": "https://example.com/robin.png",
+                    "modules": [
+                        {
+                            "name": "Breakthrough",
+                            "components": [
+                                {"component_id": "ascension", "data": json.dumps({"list": []})},
+                            ],
+                        }
+                    ],
+                }
+            },
+        }
+        with (
+            mock.patch("core.games.zzz.sources.http_get_json", side_effect=[pending_zh, pending_en]),
+            mock.patch("core.games.zzz.sources.time.sleep"),
+        ):
+            pending_detail = fetch_hoyowiki_agent_detail(
+                "1229",
+                materials_by_ep_id=dicts["materials_by_ep_id"],
+                obc_mats_by_norm=dicts["obc_mats_by_norm"],
+                terms=terms,
+            )
+        self.assertTrue(pending_detail.get("materials_pending_upstream"))
+
+        prydwen_robin = {
+            "character": {"name": "Robin", "rarity": "S", "element": "Ether", "style": "Defense"},
+            "engineBuilds": [{"Engine": "Hailstorm Shrine", "Dupes": 1, "Percentage_top": "100.00%"}],
+            "diskBuilds": [{"Set": "Branch & Blade Song", "Percentage": "100.00%", "Set_small_1": "Woodpecker Electro"}],
+            "statBuilds": [{"Disk_4": "CRIT Rate%", "Disk_5": "Ether DMG%", "Disk_6": "ATK%"}],
+            "teams": [{"Member_1": "robin", "Member_2": "miyabi", "Member_3": "soukaku"}],
+            "analytics": {},
+            "global_characters": [],
+            "global_engines": [],
+            "global_drive_sets": [],
+        }
+        robin_obc = {
+            "content_id": "2293",
+            "name": "知更鸟",
+            "rarity_grade": "S",
+            "rarity": 5,
+            "element": "以太",
+            "specialty": "防护",
+            "faction": "未明界域",
+            "icon_url": "",
+        }
+        dicts_with_robin = dict(dicts)
+        dicts_with_robin["agents_zh_to_ep"] = {**dicts["agents_zh_to_ep"], "知更鸟": "1229"}
+        with mock.patch("core.games.zzz.sources.AssetLocalizer.flush"):
+            robin_json, _ = assemble_zzz_character(
+                robin_obc,
+                pending_detail,
+                prydwen_robin,
+                {},
+                dicts_with_robin,
+                terms,
+                template_hash="h_robin",
+            )
+        self.assertTrue(robin_json["meta"].get("hoyowiki_materials_pending"))
+        self.assertEqual(evaluate_card_quality("zzz", robin_json), [])
+        self.assertTrue(get_adapter("zzz").check_guide_readiness(robin_json).ready)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "知更鸟.json"
+            p.write_text(json.dumps(robin_json, ensure_ascii=False), encoding="utf-8")
+            self.assertTrue(is_zzz_char_missing_data(p, "h_robin"))
+
+        old_no_mats = {
+            "meta": {"game_id": "zzz", "hoyowiki_id": "1229"},
+            "w_engines": {"items": [{"name": "霰落星殿"}]},
+            "materials": {"ascension_60": [], "skill_upgrade": []},
+        }
+        self.assertFalse(should_preserve_existing_card(old_no_mats, robin_json, game_id="zzz"))
+
+        old_with_mats = {
+            "meta": {"game_id": "zzz", "hoyowiki_id": "1229"},
+            "w_engines": {"items": [{"name": "霰落星殿"}]},
+            "materials": {"ascension_60": [{"name": "丁尼", "count": 800000}], "skill_upgrade": []},
+        }
+        self.assertTrue(should_preserve_existing_card(old_with_mats, robin_json, game_id="zzz"))
+
+        # 若 en-us 抓取失败，则不应误判为上游未录入材料，仍须触发 missing_materials
+        with (
+            mock.patch(
+                "core.games.zzz.sources.http_get_json",
+                side_effect=[
+                    pending_zh,
+                    urllib.error.URLError("en failed"),
+                    urllib.error.URLError("en failed"),
+                    urllib.error.URLError("en failed"),
+                ],
+            ),
+            mock.patch("core.games.zzz.sources.time.sleep"),
+        ):
+            unconfirmed_detail = fetch_hoyowiki_agent_detail(
+                "1229",
+                materials_by_ep_id=dicts["materials_by_ep_id"],
+                obc_mats_by_norm=dicts["obc_mats_by_norm"],
+                terms=terms,
+            )
+        self.assertFalse(unconfirmed_detail.get("materials_pending_upstream"))
+        with mock.patch("core.games.zzz.sources.AssetLocalizer.flush"):
+            unconfirmed_json, _ = assemble_zzz_character(
+                robin_obc,
+                unconfirmed_detail,
+                prydwen_robin,
+                {},
+                dicts_with_robin,
+                terms,
+                template_hash="h_robin",
+            )
+        self.assertIn("missing_materials", evaluate_card_quality("zzz", unconfirmed_json))
+
+        # 3. Prydwen 抓取瞬态错误 / 空 HTML 重试，404 快速失败
+        ok_prydwen_html = _prydwen_html_fixture()
+        with (
+            mock.patch(
+                "core.games.zzz.sources.http_get_text",
+                side_effect=[urllib.error.URLError("net"), "<html>empty</html>", ok_prydwen_html],
+            ),
+            mock.patch("core.games.zzz.sources.time.sleep") as mock_pry_sleep,
+        ):
+            parsed_pry = fetch_prydwen_character("miyabi")
+            self.assertEqual(parsed_pry["character"]["slug"], "miyabi")
+            self.assertEqual(mock_pry_sleep.call_count, 2)
+
+        with (
+            mock.patch(
+                "core.games.zzz.sources.http_get_text",
+                side_effect=urllib.error.HTTPError("https://ex", 404, "Not Found", {}, io.BytesIO(b"")),
+            ),
+            mock.patch("core.games.zzz.sources.time.sleep") as mock_404_sleep,
+        ):
+            with self.assertRaises(urllib.error.HTTPError):
+                fetch_prydwen_character("missing")
+            self.assertEqual(mock_404_sleep.call_count, 0)
 
 
 if __name__ == "__main__":

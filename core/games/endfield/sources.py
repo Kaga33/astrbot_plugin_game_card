@@ -18,6 +18,7 @@ from typing import Any
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
+    is_retryable_http_error,
     load_cached_dict,
     load_url_manifest,
     resolve_rsc_value,
@@ -850,13 +851,29 @@ def fetch_prydwen_endfield_character(
     timeout: float = 20.0,
 ) -> dict[str, Any]:
     url = PRYDWEN_CHAR_URL.format(slug=slug)
-    html = http_get_text(
-        url,
-        headers={"Referer": "https://www.prydwen.gg/"},
-        proxy=proxy,
-        timeout=timeout,
-    )
-    return parse_prydwen_endfield_rsc(html)
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            html = http_get_text(
+                url,
+                headers={"Referer": "https://www.prydwen.gg/"},
+                proxy=proxy,
+                timeout=timeout,
+            )
+            parsed = parse_prydwen_endfield_rsc(html)
+            if parsed:
+                return parsed
+            raise RuntimeError(f"Prydwen Endfield RSC payload empty for {slug}")
+        except Exception as exc:
+            last_exc = exc
+            retryable = is_retryable_http_error(exc) or "RSC payload empty" in str(exc)
+            if retryable and attempt < 3:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return {}
 
 
 # ==================== Zero-Token Translation & Assembly ====================

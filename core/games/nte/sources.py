@@ -18,6 +18,7 @@ from typing import Any
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
+    is_retryable_http_error,
     load_cached_dict,
     resolve_rsc_value,
     save_cached_dict,
@@ -1010,21 +1011,30 @@ def parse_prydwen_nte_catalog(html: str) -> list[dict[str, Any]]:
 
 def fetch_prydwen_nte_catalog(*, proxy: str | None = None, timeout: float = 20.0) -> list[dict[str, Any]]:
     for url in (PRYDWEN_TIER_URL, PRYDWEN_CHARS_URL):
-        try:
-            html = http_get_text(
-                url,
-                headers={"Referer": "https://www.prydwen.gg/"},
-                proxy=proxy,
-                timeout=timeout,
-            )
-            items = parse_prydwen_nte_catalog(html)
-            if items and any("is_upcoming" in it for it in items):
-                return items
-            if url == PRYDWEN_CHARS_URL and items:
-                return items
-        except Exception:
-            if url == PRYDWEN_CHARS_URL:
-                raise
+        last_exc: Exception | None = None
+        for attempt in range(3):
+            try:
+                html = http_get_text(
+                    url,
+                    headers={"Referer": "https://www.prydwen.gg/"},
+                    proxy=proxy,
+                    timeout=timeout,
+                )
+                items = parse_prydwen_nte_catalog(html)
+                if items and any("is_upcoming" in it for it in items):
+                    return items
+                if url == PRYDWEN_CHARS_URL and items:
+                    return items
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if is_retryable_http_error(exc) and attempt < 2:
+                    time.sleep(1.5 * (2**attempt))
+                    continue
+                break
+        if last_exc is not None and url == PRYDWEN_CHARS_URL:
+            raise last_exc
     return []
 
 
@@ -1116,20 +1126,28 @@ def fetch_prydwen_nte_arcs(
 ) -> list[dict[str, Any]]:
     cached = load_cached_dict(cache_path) if cache_path is not None else None
     cached_list = (cached or {}).get("arcs") if isinstance((cached or {}).get("arcs"), list) else []
-    try:
-        html = http_get_text(
-            PRYDWEN_ARCS_URL,
-            headers={"Referer": "https://www.prydwen.gg/"},
-            proxy=proxy,
-            timeout=timeout,
-        )
-        arcs = parse_prydwen_nte_arcs(html)
-        if arcs:
-            if cache_path is not None:
-                save_cached_dict(cache_path, {"arcs": arcs})
-            return arcs
-    except Exception as exc:
-        print(f"[WARN] Prydwen NTE arcs index failed: {exc}")
+    for attempt in range(3):
+        try:
+            html = http_get_text(
+                PRYDWEN_ARCS_URL,
+                headers={"Referer": "https://www.prydwen.gg/"},
+                proxy=proxy,
+                timeout=timeout,
+            )
+            arcs = parse_prydwen_nte_arcs(html)
+            if arcs:
+                if cache_path is not None:
+                    save_cached_dict(cache_path, {"arcs": arcs})
+                return arcs
+            if attempt < 2:
+                time.sleep(1.5 * (2**attempt))
+                continue
+        except Exception as exc:
+            if is_retryable_http_error(exc) and attempt < 2:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            print(f"[WARN] Prydwen NTE arcs index failed: {exc}")
+            break
     return list(cached_list)
 
 
@@ -1201,13 +1219,29 @@ def fetch_prydwen_nte_character(
     timeout: float = 20.0,
 ) -> dict[str, Any]:
     url = PRYDWEN_CHAR_URL.format(slug=slug)
-    html = http_get_text(
-        url,
-        headers={"Referer": "https://www.prydwen.gg/"},
-        proxy=proxy,
-        timeout=timeout,
-    )
-    return parse_prydwen_nte_rsc(html)
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            html = http_get_text(
+                url,
+                headers={"Referer": "https://www.prydwen.gg/"},
+                proxy=proxy,
+                timeout=timeout,
+            )
+            parsed = parse_prydwen_nte_rsc(html)
+            if parsed:
+                return parsed
+            raise RuntimeError(f"Prydwen NTE RSC payload empty for {slug}")
+        except Exception as exc:
+            last_exc = exc
+            retryable = is_retryable_http_error(exc) or "RSC payload empty" in str(exc)
+            if retryable and attempt < 3:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return {}
 
 
 # ==================== Zero-Token Translation & Dictionaries ====================

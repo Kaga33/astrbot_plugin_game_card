@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -22,6 +24,7 @@ from core.games.nte.sources import (
     assemble_nte_character,
     build_nte_dictionaries,
     fetch_bwiki_dictionaries,
+    fetch_prydwen_nte_character,
     load_i18n_terms,
     merge_prydwen_catalog_entries,
     parse_bwiki_arcs_index,
@@ -614,6 +617,35 @@ class TestPhase8Nte(unittest.TestCase):
         )
         arcs_page_html = f"<script>self.__next_f.push([1,{json.dumps(arcs_page_payload)}])</script>"
         self.assertEqual(len(parse_prydwen_nte_arcs(arcs_page_html)), 10)
+
+    def test_prydwen_nte_character_retry_and_404_fail_fast(self) -> None:
+        ok_html = _prydwen_nte_html_fixture(slug="nanally")
+        with (
+            mock.patch(
+                "core.games.nte.sources.http_get_text",
+                side_effect=[
+                    urllib.error.URLError("transient"),
+                    urllib.error.HTTPError("https://ex", 503, "Service Unavailable", {}, io.BytesIO(b"")),
+                    "<html><body>empty</body></html>",
+                    ok_html,
+                ],
+            ),
+            mock.patch("core.games.nte.sources.time.sleep") as mock_sleep,
+        ):
+            parsed = fetch_prydwen_nte_character("nanally")
+            self.assertEqual(parsed["character"]["slug"], "nanally")
+            self.assertEqual(mock_sleep.call_count, 3)
+
+        with (
+            mock.patch(
+                "core.games.nte.sources.http_get_text",
+                side_effect=urllib.error.HTTPError("https://ex", 404, "Not Found", {}, io.BytesIO(b"")),
+            ),
+            mock.patch("core.games.nte.sources.time.sleep") as mock_404_sleep,
+        ):
+            with self.assertRaises(urllib.error.HTTPError):
+                fetch_prydwen_nte_character("missing")
+            self.assertEqual(mock_404_sleep.call_count, 0)
 
 
 if __name__ == "__main__":

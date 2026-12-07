@@ -17,6 +17,7 @@ from typing import Any
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
+    is_retryable_http_error,
     load_cached_dict,
     load_url_manifest,
     resolve_rsc_value,
@@ -1020,6 +1021,50 @@ def parse_hoyowiki_agent_detail(
     }
 
 
+class _RetryableHoYoWikiError(RuntimeError):
+    """HoYoWiki 接口限流或瞬态空页，触发指数退避重试。"""
+
+
+def _fetch_hoyowiki_page_payload(
+    url: str,
+    headers: dict[str, str],
+    *,
+    proxy: str | None = None,
+    timeout: float = 15.0,
+    max_attempts: int = 4,
+    base_delay: float = 1.5,
+) -> dict[str, Any]:
+    """拉取 HoYoWiki 详情 JSON 并校验 retcode 与 page 载荷，瞬态错误或空页自动退避重试。"""
+    last_exc: Exception | None = None
+    for attempt in range(max_attempts):
+        try:
+            payload = http_get_json(
+                url,
+                headers=headers,
+                proxy=proxy,
+                timeout=timeout,
+            )
+            retcode = payload.get("retcode")
+            if retcode not in (None, 0):
+                raise _RetryableHoYoWikiError(
+                    f"HoYoWiki API error retcode={retcode}: {payload.get('message') or ''}"
+                )
+            page = (payload.get("data") or {}).get("page")
+            if not isinstance(page, dict) or not page:
+                raise _RetryableHoYoWikiError("HoYoWiki returned empty page payload")
+            return payload
+        except Exception as exc:
+            last_exc = exc
+            retryable = isinstance(exc, _RetryableHoYoWikiError) or is_retryable_http_error(exc)
+            if retryable and attempt < max_attempts - 1:
+                time.sleep(base_delay * (2**attempt))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return {}
+
+
 def fetch_hoyowiki_agent_detail(
     entry_page_id: str,
     *,
@@ -1039,26 +1084,20 @@ def fetch_hoyowiki_agent_detail(
         "Referer": "https://wiki.hoyolab.com/",
         "Origin": "https://wiki.hoyolab.com",
     }
-    payload: dict[str, Any] = {}
-    for attempt in range(2):
-        try:
-            payload = http_get_json(
-                url,
-                headers=zh_headers,
-                proxy=proxy,
-                timeout=timeout,
-            )
-            break
-        except Exception:
-            if attempt == 0:
-                time.sleep(1.5)
-                continue
-            raise
+    payload = _fetch_hoyowiki_page_payload(
+        url,
+        zh_headers,
+        proxy=proxy,
+        timeout=timeout,
+        max_attempts=4,
+    )
     parsed = parse_hoyowiki_agent_detail(
         payload,
         materials_by_ep_id=materials_by_ep_id,
         obc_mats_by_norm=obc_mats_by_norm,
     )
+    zh_page_ok = bool(parsed)
+    en_page_ok = False
     needs_en_fallback = (
         not parsed.get("portrait_url")
         or not parsed.get("skills_info")
@@ -1068,23 +1107,26 @@ def fetch_hoyowiki_agent_detail(
     if not needs_en_fallback:
         return parsed
 
+    en_headers = {
+        "x-rpc-language": "en-us",
+        "x-rpc-wiki_app": "zzz",
+        "Referer": "https://wiki.hoyolab.com/",
+        "Origin": "https://wiki.hoyolab.com",
+    }
     try:
-        en_payload = http_get_json(
+        en_payload = _fetch_hoyowiki_page_payload(
             url,
-            headers={
-                "x-rpc-language": "en-us",
-                "x-rpc-wiki_app": "zzz",
-                "Referer": "https://wiki.hoyolab.com/",
-                "Origin": "https://wiki.hoyolab.com",
-            },
+            en_headers,
             proxy=proxy,
             timeout=timeout,
+            max_attempts=3,
         )
         en_parsed = parse_hoyowiki_agent_detail(
             en_payload,
             materials_by_ep_id=materials_by_ep_id,
             obc_mats_by_norm=obc_mats_by_norm,
         )
+        en_page_ok = bool(en_parsed)
     except Exception:
         return parsed
 
@@ -1136,6 +1178,20 @@ def fetch_hoyowiki_agent_detail(
             }
             for idx, ms in enumerate(en_parsed["mindscapes"][:6], start=1)
         ]
+
+    if (
+        zh_page_ok
+        and en_page_ok
+        and not parsed.get("ascension_materials")
+        and not parsed.get("skill_materials")
+        and bool(
+            parsed.get("name")
+            or parsed.get("portrait_url")
+            or parsed.get("mindscapes")
+            or parsed.get("skills_info")
+        )
+    ):
+        parsed["materials_pending_upstream"] = True
 
     return parsed
 
@@ -1210,13 +1266,29 @@ def parse_prydwen_catalog_slugs(html: str) -> list[str]:
 
 
 def fetch_prydwen_catalog_slugs(*, proxy: str | None = None, timeout: float = 20.0) -> list[str]:
-    html = http_get_text(
-        PRYDWEN_CHARS_URL,
-        headers={"Referer": "https://www.prydwen.gg/"},
-        proxy=proxy,
-        timeout=timeout,
-    )
-    return parse_prydwen_catalog_slugs(html)
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            html = http_get_text(
+                PRYDWEN_CHARS_URL,
+                headers={"Referer": "https://www.prydwen.gg/"},
+                proxy=proxy,
+                timeout=timeout,
+            )
+            slugs = parse_prydwen_catalog_slugs(html)
+            if slugs:
+                return slugs
+            raise RuntimeError("Prydwen ZZZ catalog returned empty slugs")
+        except Exception as exc:
+            last_exc = exc
+            retryable = is_retryable_http_error(exc) or "empty slugs" in str(exc)
+            if retryable and attempt < 2:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return []
 
 
 def _extract_rsc_payload_text(html: str) -> str:
@@ -1324,13 +1396,29 @@ def parse_prydwen_rsc(html: str) -> dict[str, Any]:
 
 def fetch_prydwen_character(slug: str, *, proxy: str | None = None, timeout: float = 20.0) -> dict[str, Any]:
     url = PRYDWEN_CHAR_URL.format(slug=slug)
-    html = http_get_text(
-        url,
-        headers={"Referer": "https://www.prydwen.gg/"},
-        proxy=proxy,
-        timeout=timeout,
-    )
-    return parse_prydwen_rsc(html)
+    last_exc: Exception | None = None
+    for attempt in range(4):
+        try:
+            html = http_get_text(
+                url,
+                headers={"Referer": "https://www.prydwen.gg/"},
+                proxy=proxy,
+                timeout=timeout,
+            )
+            parsed = parse_prydwen_rsc(html)
+            if parsed:
+                return parsed
+            raise RuntimeError(f"Prydwen ZZZ RSC payload empty for {slug}")
+        except Exception as exc:
+            last_exc = exc
+            retryable = is_retryable_http_error(exc) or "RSC payload empty" in str(exc)
+            if retryable and attempt < 3:
+                time.sleep(1.5 * (2**attempt))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return {}
 
 
 # ==================== Zero-Token Translation & Assembly ====================
@@ -2225,6 +2313,9 @@ def assemble_zzz_character(
             "summary_note": "注：技能材料按核心技满级(F) + 3 项常用主动技能满级估算，实际按需分配可更节省。",
         },
     }
+
+    if hoyo_detail.get("materials_pending_upstream") and not asc_mats and not sk_mats:
+        card_json["meta"]["hoyowiki_materials_pending"] = True
 
     quality_issues = evaluate_card_quality("zzz", card_json)
     card_json["meta"]["quality_issues"] = quality_issues

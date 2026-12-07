@@ -157,7 +157,7 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
         )
         if has_core_guide and not has_mats:
             if str(meta.get("hoyowiki_id") or "").strip():
-                if "missing_materials" not in seen:
+                if not meta.get("hoyowiki_materials_pending") and "missing_materials" not in seen:
                     seen.add("missing_materials")
                     issues.append("missing_materials")
             elif all_placeholder_ms and not str((ch.get("role_comment") if isinstance(ch, dict) else "") or "").strip():

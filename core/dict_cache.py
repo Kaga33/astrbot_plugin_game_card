@@ -4,13 +4,25 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import http.client
 import json
 import os
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 from .quality import evaluate_card_quality
+
+
+def is_retryable_http_error(exc: Exception) -> bool:
+    """判断网络/HTTP 异常是否属于可退避重试的瞬态错误。"""
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code in {408, 429} or exc.code >= 500
+    code = getattr(exc, "code", None)
+    if isinstance(code, int):
+        return code in {408, 429} or code >= 500
+    return isinstance(exc, (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, json.JSONDecodeError))
 
 
 def _now_iso() -> str:
@@ -142,7 +154,20 @@ def should_preserve_existing_card(
     )
     old_issues = evaluate_card_quality(gid, old_json)
     new_issues = evaluate_card_quality(gid, new_json)
-    return len(new_issues) > len(old_issues)
+    if len(new_issues) > len(old_issues):
+        return True
+    if gid == "zzz":
+        old_mats = old_json.get("materials") or {}
+        new_mats = new_json.get("materials") or {}
+        old_has_mats = isinstance(old_mats, dict) and bool(
+            old_mats.get("ascension_60") or old_mats.get("skill_upgrade")
+        )
+        new_has_mats = isinstance(new_mats, dict) and bool(
+            new_mats.get("ascension_60") or new_mats.get("skill_upgrade")
+        )
+        if old_has_mats and not new_has_mats:
+            return True
+    return False
 
 
 def resolve_rsc_value(

@@ -49,6 +49,8 @@ def is_zzz_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
     meta = data.get("meta") or {}
     if meta.get("template_hash") != expected_template_hash:
         return True
+    if meta.get("hoyowiki_materials_pending"):
+        return True
     if not (data.get("w_engines") or {}).get("items"):
         return True
     dd = data.get("drive_discs") or {}
@@ -256,6 +258,7 @@ class ZzzAdapter(BaseGameAdapter):
                         zh_to_ep = dicts.get("agents_zh_to_ep") or {}
                         hoyo_ep = zh_to_ep.get(name) or zh_to_ep.get(norm_token(name)) or ""
                         hoyo_detail: dict[str, Any] = {}
+                        hoyo_err = ""
                         if hoyo_ep:
                             try:
                                 hoyo_detail = fetch_hoyowiki_agent_detail(
@@ -266,6 +269,7 @@ class ZzzAdapter(BaseGameAdapter):
                                     proxy=proxy,
                                 )
                             except Exception as e:
+                                hoyo_err = str(e)
                                 print(f"  -> [WARN] HoYoWiki detail failed for {name}: {e}")
 
                         bwiki_data: dict[str, Any] = {}
@@ -318,8 +322,10 @@ class ZzzAdapter(BaseGameAdapter):
                             except Exception:
                                 old_json = None
                         if should_preserve_existing_card(old_json, char_json, game_id=self.game_id):
+                            hoyo_hint = f"（HoYoWiki: {hoyo_err}）" if hoyo_err else ""
+                            issues_disp = char_json["meta"].get("quality_issues") or ["missing_materials"]
                             raise RuntimeError(
-                                f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
+                                f"新版卡片存在质量缺陷 ({issues_disp})，已拒绝覆盖本地完整良品{hoyo_hint}"
                             )
 
                         pw, ph = render_and_commit_character(

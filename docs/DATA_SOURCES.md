@@ -25,6 +25,7 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 - **单源故障不中断**：同一款游戏的 Layer A（图鉴）与 Layer B（攻略）若某一个辅助源超时或结构变动，仅记录告警并保留已抓取的可用字段，不得阻断其他源或其他游戏的巡检。
 - **全源均失败才报异常**：仅当该角色所有可用图鉴源均失败时，才将该角色记入 `failed` 队列等待下轮重试。
 - **Layer C 手动覆盖最高优先级**：`data_dir/overrides/<game_id>/<char>.json`（运行期）与 `data/overrides/<game_id>/<char>.json`（仓库内置）永不被自动爬虫覆盖，用于第一时间补齐或修正特殊新角色。
+- **瞬态异常与空载荷退避重试**：Prydwen（ZZZ/终末地/异环）与 HoYoWiki 详情请求须经 `core.dict_cache.is_retryable_http_error` 对 `408`/`429`/`5xx`/超时/网络异常及空 RSC 或空 `page` 载荷做指数退避重试（`404` 等非瞬态错误直接快速失败）。
 
 ---
 
@@ -75,7 +76,7 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 - **HoYoWiki ZZZ 公开词典与中文详情 API（已验证 `200 OK`，完全免登录）**：
   - 双语词典列表：`POST https://sg-wiki-api.hoyolab.com/hoyowiki/zzz/wapi/get_entry_page_list`（请求头 `x-rpc-wiki_app: zzz`、`x-rpc-language: en-us | zh-cn`、`Referer: https://wiki.hoyolab.com/`；栏目 `menu_id`：`8`=代理人、`11`=音擎、`12`=驱动盘、`14`=材料、`15`=邦布）。通过相同 `entry_page_id` 精确配对 EN↔ZH，零 Token 自动生成全实体对照词典。
   - 代理人中文详情：`GET https://sg-wiki-api-static.hoyolab.com/hoyowiki/zzz/wapi/entry_page?entry_page_id={ep_id}`（`x-rpc-language: zh-cn`），直接输出高清立绘（`gallery_character`）、意象影画 1~6（`summaryList`）、技能图标与材料（`agent_talent`）及 1~60 级晋升面板/材料（`ascension`）。
-  - **已知避坑规则**：HoYoWiki `zh-cn` 的 `agent_talent` 核心技材料偶发残留日文字符串（如 `ディニー`、`高次元データ：閃く雷光`），但其 `ep_id` 编号准确，解析时必须优先用 `menu_id=14` 材料字典按 `ep_id` 反查简体中文名称并过滤日文假名残留。
+  - **已知避坑规则**：HoYoWiki `zh-cn` 的 `agent_talent` 核心技材料偶发残留日文字符串（如 `ディニー`、`高次元データ：閃く雷光`），但其 `ep_id` 编号准确，解析时必须优先用 `menu_id=14` 材料字典按 `ep_id` 反查简体中文名称并过滤日文假名残留。此外详情接口需校验 `retcode` 与非空 `data.page` 并做退避重试；当 `zh-cn` 与 `en-us` 均返回有效详情页但均未录入养成材料（如部分新代理人）时，标记 `hoyowiki_materials_pending` 避免误报 `missing_materials`，同时保留 `--fix-missing` 自动补全标记与“禁无材料新版覆盖已有材料旧卡”保护。
 - **已验证避坑记录**：
   - `api-takumi-static.mihoyo.com/.../content/info` 与 `act-api-takumi-static.mihoyo.com/.../content/info` 直接裸调返回 `retcode: -2010` / `-2005`，不可用于直接详情抓取；详情走 HoYoWiki 静态 API 或 BWIKI 备用。
 

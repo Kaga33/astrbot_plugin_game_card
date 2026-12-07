@@ -13,8 +13,8 @@
    - **阶段一与按需同步门控**：阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；入口层按需单角色同步（`enable_on_demand_sync`）须先过噪音词过滤与阶段一目录缓存命中门控，未命中官方目录严禁拉起 Playwright 子进程；
    - **巡检基线与防刷屏熔断**：各适配器 `probe_catalog` 返回空目录须显式抛异常禁止覆盖或完成基线；`PushStateStore` 禁止空目录置 `baseline_seeded=true`、支持按归一化角色名平滑迁移 `entry_id`（兼容 `pageid`/`prydwen:` 切换），并对单轮超阈值的异常增量与残余积压自动折叠为 `seeded` 防止群聊刷屏；老角色静默更新每轮设上限且与推送候选批隔离执行，结合退出码与产物更新校验后再推进状态；所有子进程须设超时并在 `terminate()` 时 `terminate/kill/wait` 清理，`_sync_lock` 仅锁阶段二同步（严禁锁阶段一探测或消息推送）。
    - **BWIKI** 须经共享线程安全 `core.bwiki.wait_bwiki_slot`（间隔 **≥1.5s**）与 `is_bwiki_retryable_error`（优先判定 `HTTPError.code` 567/429/503）退避请求，单干员页合并 `prop=wikitext|text` 一次拉取；
-   - **Prydwen & 终末地滞后回退**：Prydwen 须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；新角色 `analytics` 为空时绝区零须回退解析 `teams` 编辑推荐配队；终末地 BWIKI 目录滞后时须合并 Prydwen 目录并消费 `fullImageUrl`（占位星级置 `0` 以免覆盖 Prydwen 真实星级）；
-   - **HoYoWiki 新角色双语回退**：`zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤假名；新角色 `zh-cn` 列表/详情为空占位时须从 `en-us` 补查 `entry_page_id` 并仅提取立绘、图标与中文化材料，严禁英文文案泄漏到中文卡片。
+   - **Prydwen & 终末地滞后回退**：Prydwen 须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；ZZZ/终末地/异环拉取 Prydwen 目录与详情须经 `core.dict_cache.is_retryable_http_error` 对瞬态 HTTP 异常及空 RSC 载荷退避重试（404 快速失败），避免无 BWIKI 建档角色单次抖动失败；新角色 `analytics` 为空时绝区零须回退解析 `teams` 编辑推荐配队；终末地 BWIKI 目录滞后时须合并 Prydwen 目录并消费 `fullImageUrl`（占位星级置 `0` 以免覆盖 Prydwen 真实星级）；
+   - **HoYoWiki 新角色双语回退**：`zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤假名；详情接口须校验 `retcode` 与非空 `data.page` 并退避重试；新角色 `zh-cn` 列表/详情为空占位时须从 `en-us` 补查 `entry_page_id` 并仅提取立绘、图标与中文化材料，严禁英文文案泄漏到中文卡片；仅当双语均返回有效页面且均未录入材料时方可标记 `hoyowiki_materials_pending` 放行 `missing_materials`（保留 `--fix-missing` 自动补齐，且 `should_preserve_existing_card` 仍禁止无材料新版覆盖已有材料旧卡）。
    - **词典持久缓存、资产指纹与质量门控**：外部词典须经 `core.dict_cache` 持久化并支持分项回退，在线与缓存全缺失须 Fail-Fast 中止；图片资产须经 `.url_manifest.json` 校验 URL 指纹变更自动覆盖刷新；全部卡片须过 `core.quality.evaluate_card_quality`（禁英文泄漏与残缺占位）及 `should_preserve_existing_card` 防降级覆盖保护，落盘须经 `render_and_commit_character` 先渲染临时 PNG 再依次原子替换 `PNG -> MD -> JSON`。
 4. **样式调整先离线预览**：修改模板或渲染逻辑时优先用本地 JSON 离线重渲染 1~2 个样本角色验证，**严禁无故全量重爬**。
 5. **控制单次读取量**：**严禁一次性批量读取 `chars/` 下的全部角色 JSON**；排查数据最多抽查 1~2 个样本或用单行统计脚本。

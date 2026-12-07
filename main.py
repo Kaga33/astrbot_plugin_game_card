@@ -1614,6 +1614,8 @@ class GameCardPlugin(Star):
             if "[ERROR]" in ln
         ]
         if err_lines:
+            if len(err_lines) > 3:
+                return "；".join(err_lines[:3]) + f"；……共 {len(err_lines)} 项失败"
             return "；".join(err_lines[:3])
         stderr_clean = (stderr_text or "").strip()
         if stderr_clean:
