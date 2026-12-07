@@ -21,6 +21,7 @@ _ADMIN_ROLES = frozenset({"admin", "owner", "administrator", "creator", "群主"
 _SUB_STATUSES = frozenset({"seeded", "watching", "ready", "pushed", "expired"})
 DEFAULT_MAX_NEW_PER_CYCLE = 5
 _STATUS_PRIORITY = {"pushed": 5, "seeded": 4, "expired": 3, "ready": 2, "watching": 1}
+_LEGACY_V2_DEFAULT_GAMES = ("wuthering_waves", "zzz", "endfield")
 
 
 def _now_iso(now: datetime | None = None) -> str:
@@ -802,6 +803,10 @@ class PushStateStore:
             if isinstance(rec, dict) and rec.get("status") == "ready"
         ]
 
+    def list_tracked_games(self) -> list[str]:
+        """返回 push_state 中已记录的所有游戏 ID。"""
+        return [str(g) for g in (self._data.get("games") or {}).keys() if g]
+
     def get_game_summary(self, game_id: str) -> dict[str, Any]:
         """汇总指定游戏的基线状态与各状态条目计数。"""
         node = self._game_node(game_id)
@@ -818,3 +823,134 @@ class PushStateStore:
             "total": sum(counts.values()),
             "counts": counts,
         }
+
+
+@dataclass(frozen=True)
+class ReconciledGameConfig:
+    """插件升级时游戏启用/默认列表与历史已知适配器状态的对齐结果。"""
+
+    enabled_games: list[str]
+    default_games: list[str]
+    newly_added_games: list[str] = field(default_factory=list)
+    enabled_mutated: bool = False
+    default_mutated: bool = False
+    known_games: list[str] = field(default_factory=list)
+
+
+def reconcile_game_list_config(
+    *,
+    registered_ids: Sequence[str],
+    configured_enabled: Sequence[str] | None,
+    configured_default: Sequence[str] | None,
+    state_path: Path | str,
+    push_state_games: Sequence[str] = (),
+    has_existing_runtime_data: bool = False,
+    on_corrupt: Callable[[Path, Path | None, str], None] | None = None,
+    now: datetime | None = None,
+) -> ReconciledGameConfig:
+    """将持久化配置中的游戏列表与当前已注册适配器对齐，仅将版本新增游戏自动合入一次。"""
+    reg_list = list(dict.fromkeys(str(g).strip() for g in registered_ids if str(g).strip()))
+    reg_set = set(reg_list)
+
+    raw_enabled = list(
+        dict.fromkeys(
+            g for g in (str(x).strip() for x in (configured_enabled or ())) if g in reg_set
+        )
+    )
+    raw_default = list(
+        dict.fromkeys(
+            g for g in (str(x).strip() for x in (configured_default or ())) if g in reg_set
+        )
+    )
+    has_explicit_enabled = bool(raw_enabled)
+    has_explicit_default = bool(raw_default)
+
+    path = Path(state_path)
+    state_existed = False
+    prior_known_list: list[str] = []
+    prior_known: set[str] = set()
+
+    if path.is_file() and path.stat().st_size > 0:
+        corrupt_reason = ""
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("known_games"), list):
+                prior_known_list = list(
+                    dict.fromkeys(
+                        str(g).strip() for g in loaded["known_games"] if str(g).strip()
+                    )
+                )
+                prior_known = set(prior_known_list)
+                state_existed = True
+            else:
+                corrupt_reason = "JSON 结构缺少 known_games 列表"
+        except Exception as exc:
+            corrupt_reason = str(exc)
+
+        if not state_existed:
+            backup = _backup_corrupt_file(path)
+            if on_corrupt is not None:
+                try:
+                    on_corrupt(path, backup, corrupt_reason)
+                except Exception:
+                    pass
+
+    if state_existed:
+        newly_added = [g for g in reg_list if g not in prior_known]
+    else:
+        if not has_explicit_enabled:
+            newly_added = []
+        elif set(raw_enabled) == set(_LEGACY_V2_DEFAULT_GAMES) or has_existing_runtime_data:
+            inferred_prior = (
+                set(_LEGACY_V2_DEFAULT_GAMES)
+                | set(raw_enabled)
+                | {str(g).strip() for g in push_state_games if str(g).strip() in reg_set}
+            )
+            newly_added = [g for g in reg_list if g not in inferred_prior]
+        else:
+            newly_added = []
+
+    if has_explicit_enabled:
+        final_enabled = list(raw_enabled)
+        for gid in newly_added:
+            if gid not in final_enabled:
+                final_enabled.append(gid)
+        enabled_mutated = final_enabled != raw_enabled
+    else:
+        final_enabled = list(reg_list)
+        enabled_mutated = False
+
+    final_enabled_set = set(final_enabled)
+    if has_explicit_default:
+        old_enabled_set = set(raw_enabled) if has_explicit_enabled else set(reg_list)
+        final_default = [g for g in raw_default if g in final_enabled_set]
+        if newly_added and set(raw_default) >= old_enabled_set:
+            for gid in newly_added:
+                if gid in final_enabled_set and gid not in final_default:
+                    final_default.append(gid)
+        if not final_default:
+            final_default = list(final_enabled)
+        default_mutated = final_default != raw_default
+    else:
+        final_default = list(final_enabled)
+        default_mutated = False
+
+    merged_known = list(dict.fromkeys([*prior_known_list, *reg_list]))
+    if not state_existed or merged_known != prior_known_list:
+        _atomic_write_json(
+            path,
+            {
+                "version": 1,
+                "known_games": merged_known,
+                "updated_at": _now_iso(now),
+            },
+        )
+
+    return ReconciledGameConfig(
+        enabled_games=final_enabled,
+        default_games=final_default,
+        newly_added_games=newly_added,
+        enabled_mutated=enabled_mutated,
+        default_mutated=default_mutated,
+        known_games=merged_known,
+    )

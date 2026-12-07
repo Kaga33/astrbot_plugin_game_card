@@ -88,9 +88,11 @@ from .subscriptions import (
     CatalogDiff,
     ParsedSubscriptionTargets,
     PushStateStore,
+    ReconciledGameConfig,
     SubscriptionStore,
     can_manage_subscription,
     parse_subscription_targets,
+    reconcile_game_list_config,
 )
 from .syncer import ensure_character_card, sync_wiki
 
@@ -138,6 +140,7 @@ __all__ = [
     "PushStateStore",
     "ReadinessResult",
     "ReadyPushItem",
+    "ReconciledGameConfig",
     "RuntimePaths",
     "SubscriptionStore",
     "UpdateScheduler",
@@ -172,6 +175,7 @@ __all__ = [
     "migrate_legacy_ww_layout",
     "normalize_key",
     "parse_subscription_targets",
+    "reconcile_game_list_config",
     "render_and_commit_character",
     "render_card_png",
     "render_help_card_png",

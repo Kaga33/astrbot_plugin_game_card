@@ -302,6 +302,7 @@ class RuntimePaths:
     subscriptions_path: Path
     push_state_path: Path
     catalog_cache_path: Path
+    config_state_path: Path
 
     @classmethod
     def from_data_dir(cls, data_dir: Path | str) -> RuntimePaths:
@@ -322,6 +323,7 @@ class RuntimePaths:
             subscriptions_path=base / "subscriptions.json",
             push_state_path=base / "push_state.json",
             catalog_cache_path=base / "catalog_cache.json",
+            config_state_path=base / "config_state.json",
         )
 
     def for_game(self, game_id: str) -> GameRuntimePaths:

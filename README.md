@@ -35,7 +35,7 @@
   - **阶段一**：纯 HTTP 轻量探测各游戏目录，首次初始化静默建立基线（绝不向群聊补推历史老角色）；
   - **阶段二**：仅当发现新角色或已有角色更新时，按需调起单次 Playwright 抓取渲染；若新角色攻略尚未齐备则进入 `watching` 观察队列，待武器/套装/配队核心字段就绪后再向订阅会话节流推送。
 - **暗色工业风 Help 帮助卡片**：`/card help` 动态读取 `metadata.yaml` 版本号，展示支持游戏矩阵、本地卡片统计、当前会话订阅状态与全量指令速查（支持缓存命中、`html_render` 降级与 `/card help text` 纯文本兜底）。
-- **规范数据隔离与无损迁移**：所有持久化数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存储于 `data/plugin_data/astrbot_plugin_game_card`，插件源码目录只保留代码与静态资源；支持从旧目录 `data/plugin_data/astrbot_plugin_ww_card` 及旧版鸣潮存量目录启动时自动无损迁移至新目录与 `games/wuthering_waves/`（亦可通过环境变量 `GAME_CARD_DATA_DIR` 自定义数据目录，兼容旧变量 `WW_CARD_DATA_DIR`）。
+- **规范数据隔离与无损迁移**：所有持久化数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`config_state.json`、`help_cache/`、`overrides/`）统一存储于 `data/plugin_data/astrbot_plugin_game_card`，插件源码目录只保留代码与静态资源；支持从旧目录 `data/plugin_data/astrbot_plugin_ww_card` 及旧版鸣潮存量目录启动时自动无损迁移至新目录与 `games/wuthering_waves/`（亦可通过环境变量 `GAME_CARD_DATA_DIR` 自定义数据目录，兼容旧变量 `WW_CARD_DATA_DIR`）。
 
 ---
 
@@ -122,13 +122,14 @@ astrbot_plugin_game_card/
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `enabled_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | 全局启用的游戏 ID 列表 |
+| `enabled_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | 全局启用的游戏 ID 列表（版本新增游戏时自动合入一次，手动禁用会保留） |
 | `enable_auto_sync` | `bool` | `true` | 是否开启后台两阶段零 Token 自动巡检 |
 | `sync_interval_minutes` | `int` | `240` | 自动巡检周期（分钟，最低限制 `30`） |
 | `enable_push` | `bool` | `true` | 是否向已订阅会话自动推送新就绪角色一图流 |
-| `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | `/card sub` 不传参数时默认订阅的游戏列表 |
+| `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | `/card sub` 不传参数时默认订阅的游戏列表（升级新增游戏自动对齐） |
 | `push_readiness_required` | `bool` | `true` | 是否严格等待攻略核心字段齐备后再推送 |
 | `http_proxy` | `string` | `""` | 可选代理地址（访问海外结构化源时使用） |
+| `enable_on_demand_sync` | `bool` | `true` | 本地未缓存但官方图鉴存在时是否自动按需联网同步并生成卡片 |
 | `sync_python_path` | `string` | `""` | 可选覆盖外部 Playwright Python 解释器路径 |
 
 ---

@@ -50,6 +50,7 @@ try:
         migrate_legacy_plugin_data_dir,
         normalize_key,
         parse_subscription_targets,
+        reconcile_game_list_config,
         render_help_card_png,
         render_single_json,
         resolve_game_id,
@@ -80,6 +81,7 @@ except ImportError:
         migrate_legacy_plugin_data_dir,
         normalize_key,
         parse_subscription_targets,
+        reconcile_game_list_config,
         render_help_card_png,
         render_single_json,
         resolve_game_id,
@@ -216,16 +218,36 @@ def _parse_int_config(raw: Any, default: int, *, min_value: int = 0) -> int:
     return max(min_value, value)
 
 
-def _parse_game_list_config(raw: Any, fallback: list[str]) -> list[str]:
+def _parse_optional_game_list_config(raw: Any) -> list[str] | None:
     if isinstance(raw, list):
         items = [str(x).strip() for x in raw if str(x).strip()]
-        if items:
-            return items
-    elif isinstance(raw, str) and raw.strip():
+        return items if items else None
+    if isinstance(raw, str) and raw.strip():
         items = [x.strip() for x in re.split(r"[\s,，、]+", raw) if x.strip()]
-        if items:
-            return items
-    return list(fallback)
+        return items if items else None
+    return None
+
+
+def _parse_game_list_config(raw: Any, fallback: list[str]) -> list[str]:
+    parsed = _parse_optional_game_list_config(raw)
+    return parsed if parsed is not None else list(fallback)
+
+
+def _has_existing_runtime_data(paths: RuntimePaths) -> bool:
+    for p in (paths.push_state_path, paths.subscriptions_path, paths.catalog_cache_path):
+        if p.is_file() and p.stat().st_size > 0:
+            return True
+    if paths.games_dir.is_dir():
+        for game_dir in paths.games_dir.iterdir():
+            if not game_dir.is_dir():
+                continue
+            cards_dir = game_dir / "cards"
+            chars_dir = game_dir / "chars"
+            if cards_dir.is_dir() and next(cards_dir.glob("*.png"), None) is not None:
+                return True
+            if chars_dir.is_dir() and next(chars_dir.glob("*.json"), None) is not None:
+                return True
+    return False
 
 
 def _python_has_runtime(exe: str) -> bool:
@@ -328,22 +350,56 @@ class GameCardPlugin(Star):
 
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
+        self._raw_config = config
         self.config: dict[str, Any] = dict(config) if config else {}
         self.data_dir = StarTools.get_data_dir(PLUGIN_NAME)
         migrate_legacy_plugin_data_dir(self.data_dir, logger=logger)
         self.paths = RuntimePaths.from_data_dir(self.data_dir)
         self.paths.ensure_dirs()
 
+        def _log_corrupt_state(src: Path, backup: Path | None, reason: str) -> None:
+            logger.error(
+                f"[game_card] 状态文件损坏已备份并重置: {src} -> {backup or '备份失败'} ({reason})"
+            )
+
+        self.sub_store = SubscriptionStore(self.paths.subscriptions_path, on_corrupt=_log_corrupt_state)
+        self.push_state = PushStateStore(self.paths.push_state_path, on_corrupt=_log_corrupt_state)
+
         self.adapters = discover_adapters()
         registered_ids = [a.game_id for a in self.adapters]
-        self.enabled_games = [
-            g for g in _parse_game_list_config(self.config.get("enabled_games"), registered_ids)
-            if g in registered_ids
-        ] or list(registered_ids)
-        self.default_games = [
-            g for g in _parse_game_list_config(self.config.get("default_games"), self.enabled_games)
-            if g in self.enabled_games
-        ] or list(self.enabled_games)
+        reconciled = reconcile_game_list_config(
+            registered_ids=registered_ids,
+            configured_enabled=_parse_optional_game_list_config(self.config.get("enabled_games")),
+            configured_default=_parse_optional_game_list_config(self.config.get("default_games")),
+            state_path=self.paths.config_state_path,
+            push_state_games=self.push_state.list_tracked_games(),
+            has_existing_runtime_data=_has_existing_runtime_data(self.paths),
+            on_corrupt=_log_corrupt_state,
+        )
+        self.enabled_games = reconciled.enabled_games or list(registered_ids)
+        self.default_games = reconciled.default_games or list(self.enabled_games)
+
+        if reconciled.enabled_mutated or reconciled.default_mutated:
+            if reconciled.enabled_mutated:
+                self.config["enabled_games"] = list(self.enabled_games)
+            if reconciled.default_mutated:
+                self.config["default_games"] = list(self.default_games)
+            if self._raw_config is not None:
+                try:
+                    if reconciled.enabled_mutated:
+                        self._raw_config["enabled_games"] = list(self.enabled_games)
+                    if reconciled.default_mutated:
+                        self._raw_config["default_games"] = list(self.default_games)
+                    save_fn = getattr(self._raw_config, "save_config", None)
+                    if callable(save_fn):
+                        save_fn()
+                except Exception as exc:
+                    logger.warning(f"[game_card] 回写升级后的游戏列表配置失败: {exc}")
+            logger.info(
+                f"[game_card] 检测到版本新增游戏 {reconciled.newly_added_games}，已自动合入配置: "
+                f"enabled_games={self.enabled_games}, default_games={self.default_games}"
+            )
+
         self.enable_auto_sync = bool(self.config.get("enable_auto_sync", True))
         self.sync_interval_minutes = _parse_int_config(
             self.config.get("sync_interval_minutes", 240), 240, min_value=30
@@ -356,14 +412,6 @@ class GameCardPlugin(Star):
 
         self.multi_resolver = MultiGameAliasResolver.from_adapters(self.adapters, runtime_paths=self.paths)
         self.resolver = self.multi_resolver.get_resolver(DEFAULT_GAME_ID)
-
-        def _log_corrupt_state(src: Path, backup: Path | None, reason: str) -> None:
-            logger.error(
-                f"[game_card] 状态文件损坏已备份并重置: {src} -> {backup or '备份失败'} ({reason})"
-            )
-
-        self.sub_store = SubscriptionStore(self.paths.subscriptions_path, on_corrupt=_log_corrupt_state)
-        self.push_state = PushStateStore(self.paths.push_state_path, on_corrupt=_log_corrupt_state)
         self._multi_query_pattern = _build_multi_query_pattern(self.adapters)
 
         self._sync_lock = asyncio.Lock()
@@ -718,7 +766,7 @@ class GameCardPlugin(Star):
         if proc.returncode == 0:
             self._load_aliases()
             return True, ""
-        err_tail = (stderr_text.strip() or stdout_text.strip())[-200:]
+        err_tail = self._extract_sync_error_summary(stdout_text, stderr_text)
         logger.warning(f"[game_card] 按需同步 {game_id}/{char_name} 返回 {proc.returncode}: {err_tail}")
         return False, err_tail
 
@@ -769,7 +817,15 @@ class GameCardPlugin(Star):
             )
             return
 
-        if self.enable_on_demand_sync and game_id in self.enabled_games:
+        if game_id not in self.enabled_games:
+            event.stop_event()
+            yield event.plain_result(
+                f"《{gname}》({game_id}) 当前未启用，且本地尚无角色「{raw_name}」的缓存卡片。\n"
+                f"请在 AstrBot 插件配置 enabled_games 中加入 {game_id} 并重载插件后再试。"
+            )
+            return
+
+        if self.enable_on_demand_sync:
             matched_name, cat_amb = await self._lookup_catalog_entry_match(
                 game_id,
                 raw_name,

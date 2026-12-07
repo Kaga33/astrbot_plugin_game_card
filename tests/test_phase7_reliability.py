@@ -28,6 +28,7 @@ from core import (
     SubscriptionStore,
     UpdateScheduler,
     get_adapter,
+    reconcile_game_list_config,
     render_and_commit_character,
     rewrite_paths_for_render,
     safe_filename,
@@ -894,6 +895,192 @@ with tempfile.TemporaryDirectory() as tmp:
             finally:
                 sys.modules.pop("game_card_main_p7_stop", None)
                 _restore_modules(saved_mods)
+
+    def test_upgrade_game_list_reconciliation_and_disabled_game_ux(self) -> None:
+        class _FakeAstrBotConfig(dict):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                super().__init__(*args, **kwargs)
+                self.save_calls = 0
+
+            def save_config(self) -> None:
+                self.save_calls += 1
+
+        # 1. 模拟从 v2.3 升级到 v2.4.1：持久化配置仍为旧三游，首次加载自动合入 nte 并回写宿主配置
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            main_mod, saved_mods = _load_main_module(data_dir, "game_card_main_p7_upgrade1")
+            try:
+                raw_cfg = _FakeAstrBotConfig(
+                    {
+                        "enabled_games": ["wuthering_waves", "zzz", "endfield"],
+                        "default_games": ["wuthering_waves", "zzz", "endfield"],
+                        "enable_auto_sync": False,
+                        "enable_on_demand_sync": True,
+                    }
+                )
+                plugin = main_mod.GameCardPlugin(_FakeContext(), config=raw_cfg)
+                self.assertEqual(plugin.enabled_games, ["wuthering_waves", "zzz", "endfield", "nte"])
+                self.assertEqual(plugin.default_games, ["wuthering_waves", "zzz", "endfield", "nte"])
+                self.assertEqual(raw_cfg["enabled_games"], ["wuthering_waves", "zzz", "endfield", "nte"])
+                self.assertEqual(raw_cfg["default_games"], ["wuthering_waves", "zzz", "endfield", "nte"])
+                self.assertEqual(raw_cfg.save_calls, 1)
+
+                state_obj = json.loads(plugin.paths.config_state_path.read_text(encoding="utf-8"))
+                self.assertEqual(state_obj["known_games"], ["wuthering_waves", "zzz", "endfield", "nte"])
+
+                # 升级后查询 /异环exe一图流 与 异环娜娜莉一图流 应触发按需目录探测并成功同步出图
+                nte_adapter = plugin._get_adapter("nte")
+                assert nte_adapter is not None
+                sync_calls: list[tuple[str, str]] = []
+
+                async def fake_sync_subproc(game_id: str, char_name: str):
+                    sync_calls.append((game_id, char_name))
+                    gp = plugin.paths.for_game(game_id)
+                    gp.ensure_dirs()
+                    (gp.cards_dir / f"{char_name}.png").write_bytes(b"NTE-PNG")
+                    return True, ""
+
+                async def fake_to_thread(fn, *args, **kwargs):
+                    return fn(*args, **kwargs)
+
+                catalog = [
+                    CatalogEntry(entry_id="prydwen:exe", name="Exe", update_at="u1", raw={"en_name": "Exe"}),
+                    CatalogEntry(entry_id="6963", name="娜娜莉", update_at="u2"),
+                ]
+                with (
+                    mock.patch.object(nte_adapter, "probe_catalog", return_value=catalog),
+                    mock.patch.object(plugin, "_sync_single_char_subprocess", side_effect=fake_sync_subproc),
+                    mock.patch.object(main_mod.asyncio, "to_thread", side_effect=fake_to_thread),
+                ):
+                    ev_exe = _StopTrackingEvent(umo="group:1", message_str="/异环exe一图流")
+                    res_exe = _collect_async_gen(plugin.on_game_card_query(ev_exe))
+                    self.assertEqual(res_exe[-1][0], "image")
+                    self.assertTrue(res_exe[-1][1].endswith("Exe.png"))
+
+                    ev_nana = _StopTrackingEvent(umo="group:1", message_str="异环娜娜莉一图流")
+                    res_nana = _collect_async_gen(plugin.on_game_card_query(ev_nana))
+                    self.assertEqual(res_nana[-1][0], "image")
+                    self.assertTrue(res_nana[-1][1].endswith("娜娜莉.png"))
+
+                self.assertEqual(sync_calls, [("nte", "Exe"), ("nte", "娜娜莉")])
+
+                # 2. 用户随后手动禁用 nte：重启重载不再重新加入，且查图明确提示“当前未启用”
+                raw_cfg2 = _FakeAstrBotConfig(
+                    {
+                        "enabled_games": ["wuthering_waves", "zzz", "endfield"],
+                        "default_games": ["wuthering_waves", "zzz", "endfield"],
+                        "enable_auto_sync": False,
+                        "enable_on_demand_sync": True,
+                    }
+                )
+                plugin2 = main_mod.GameCardPlugin(_FakeContext(), config=raw_cfg2)
+                self.assertEqual(plugin2.enabled_games, ["wuthering_waves", "zzz", "endfield"])
+                self.assertEqual(raw_cfg2.save_calls, 0)
+
+                # 移除上面生成的 nte 卡片以测试未启用提示
+                for p in plugin2.paths.for_game("nte").cards_dir.glob("*.png"):
+                    p.unlink()
+
+                with mock.patch.object(
+                    nte_adapter,
+                    "probe_catalog",
+                    side_effect=AssertionError("未启用游戏不应探测目录"),
+                ):
+                    ev_dis_nat = _StopTrackingEvent(umo="group:1", message_str="异环娜娜莉一图流")
+                    res_dis_nat = _collect_async_gen(plugin2.on_game_card_query(ev_dis_nat))
+                    self.assertEqual(len(res_dis_nat), 1)
+                    self.assertIn("当前未启用", res_dis_nat[0][1])
+                    self.assertIn("nte", res_dis_nat[0][1])
+                    self.assertEqual(ev_dis_nat.stop_calls, 1)
+
+                    ev_dis_cmd = _StopTrackingEvent(umo="group:1", message_str="/card 异环 娜娜莉")
+                    res_dis_cmd = _collect_async_gen(plugin2.on_card_direct_query(ev_dis_cmd))
+                    self.assertEqual(len(res_dis_cmd), 1)
+                    self.assertIn("当前未启用", res_dis_cmd[0][1])
+                    self.assertGreaterEqual(ev_dis_cmd.stop_calls, 1)
+
+                    ev_noise = _StopTrackingEvent(umo="group:1", message_str="异环怎么一图流")
+                    self.assertEqual(_collect_async_gen(plugin2.on_game_card_query(ev_noise)), [])
+            finally:
+                sys.modules.pop("game_card_main_p7_upgrade1", None)
+                _restore_modules(saved_mods)
+
+        # 3. 存量定制子集（如老版本手动禁用了 zzz 且 default_games=["endfield"]）升级时仅补入 nte
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "plugin_data"
+            main_mod, saved_mods = _load_main_module(data_dir, "game_card_main_p7_upgrade2")
+            try:
+                paths = RuntimePaths.from_data_dir(data_dir)
+                paths.ensure_dirs()
+                PushStateStore(paths.push_state_path).seed_baseline(
+                    "endfield",
+                    [CatalogEntry(entry_id="1", name="佩丽卡")],
+                )
+                raw_cfg = _FakeAstrBotConfig(
+                    {
+                        "enabled_games": ["wuthering_waves", "endfield"],
+                        "default_games": ["endfield"],
+                        "enable_auto_sync": False,
+                    }
+                )
+                plugin = main_mod.GameCardPlugin(_FakeContext(), config=raw_cfg)
+                self.assertEqual(plugin.enabled_games, ["wuthering_waves", "endfield", "nte"])
+                self.assertEqual(plugin.default_games, ["endfield"])
+                self.assertEqual(raw_cfg.save_calls, 1)
+            finally:
+                sys.modules.pop("game_card_main_p7_upgrade2", None)
+                _restore_modules(saved_mods)
+
+        # 4. 未来新增第 5 款游戏时，仅新增游戏自动合入，此前手动禁用的 nte 保持禁用
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "config_state.json"
+            state_path.write_text(
+                json.dumps({"version": 1, "known_games": ["wuthering_waves", "zzz", "endfield", "nte"]}),
+                encoding="utf-8",
+            )
+            rec = reconcile_game_list_config(
+                registered_ids=["wuthering_waves", "zzz", "endfield", "nte", "future_game"],
+                configured_enabled=["wuthering_waves", "zzz", "endfield"],
+                configured_default=["wuthering_waves", "zzz", "endfield"],
+                state_path=state_path,
+            )
+            self.assertEqual(rec.newly_added_games, ["future_game"])
+            self.assertEqual(rec.enabled_games, ["wuthering_waves", "zzz", "endfield", "future_game"])
+            self.assertEqual(rec.default_games, ["wuthering_waves", "zzz", "endfield", "future_game"])
+            self.assertTrue(rec.enabled_mutated)
+            self.assertTrue(rec.default_mutated)
+
+        # 5. config_state.json 损坏先备份 .corrupt-<ts> 并回调 on_corrupt
+        with tempfile.TemporaryDirectory() as tmp:
+            corrupt_state = Path(tmp) / "config_state.json"
+            corrupt_state.write_text("{bad json", encoding="utf-8")
+            corrupt_events: list[tuple[Path, Path | None, str]] = []
+            rec_corrupt = reconcile_game_list_config(
+                registered_ids=["wuthering_waves", "zzz", "endfield", "nte"],
+                configured_enabled=["wuthering_waves", "zzz", "endfield"],
+                configured_default=["wuthering_waves", "zzz", "endfield"],
+                state_path=corrupt_state,
+                on_corrupt=lambda s, b, r: corrupt_events.append((s, b, r)),
+            )
+            self.assertEqual(len(corrupt_events), 1)
+            self.assertIsNotNone(corrupt_events[0][1])
+            self.assertTrue(corrupt_events[0][1].is_file())
+            self.assertIn("nte", rec_corrupt.enabled_games)
+
+        # 6. 全新空目录显式只启用 ["endfield"] 时不强行开启其他游戏
+        with tempfile.TemporaryDirectory() as tmp:
+            fresh_state = Path(tmp) / "config_state.json"
+            rec_fresh = reconcile_game_list_config(
+                registered_ids=["wuthering_waves", "zzz", "endfield", "nte"],
+                configured_enabled=["endfield"],
+                configured_default=["endfield"],
+                state_path=fresh_state,
+                has_existing_runtime_data=False,
+            )
+            self.assertEqual(rec_fresh.enabled_games, ["endfield"])
+            self.assertEqual(rec_fresh.default_games, ["endfield"])
+            self.assertFalse(rec_fresh.enabled_mutated)
+            self.assertFalse(rec_fresh.default_mutated)
 
 
 if __name__ == "__main__":

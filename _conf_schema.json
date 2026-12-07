@@ -1,6 +1,6 @@
 {
   "enabled_games": {
-    "description": "全局启用的游戏 ID 列表（可选：wuthering_waves、zzz、endfield、nte）",
+    "description": "全局启用的游戏 ID 列表（可选：wuthering_waves、zzz、endfield、nte；插件版本新增游戏时会自动一次性合入，手动移除的游戏会保持禁用）",
     "type": "list",
     "items": {
       "type": "string"
@@ -23,7 +23,7 @@
     "default": true
   },
   "default_games": {
-    "description": "执行 /card sub 不传参数时默认订阅的游戏 ID 列表",
+    "description": "执行 /card sub 不传参数时默认订阅的游戏 ID 列表（插件版本新增游戏时若此前与启用列表一致则自动合入一次）",
     "type": "list",
     "items": {
       "type": "string"
