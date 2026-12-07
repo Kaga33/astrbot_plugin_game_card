@@ -5,8 +5,8 @@
 ## 1. 核心约束
 
 1. **核心层严格解耦与分游戏持久化**：`core/`、`cli.py`、`api_server.py` 与 `sync_wiki.py` **严禁导入 `astrbot`**；全库严禁导入 Python 内置 `logging` 模块（AstrBot 插件市场上架规范），仅允许在 `main.py` 从 `astrbot.api` 导入 `logger`，`core/` 如需输出日志须由入口层注入；`core/` 内部模块互相导入（含动态 `pkgutil`/`importlib` 扫描）**严禁使用 `import core...` / `from core...` 绝对导入，必须统一使用相对导入**（AstrBot 以 `data.plugins.<plugin>.main` 包方式加载时插件目录不在 `sys.path` 上，绝对导入 `core` 会导致 `No module named 'core'` 加载失败，且双命名空间会破坏 `issubclass` 判定）；`core/` 内 `playwright` 与 `PIL` 须在函数内**延迟导入**（严禁模块顶层导入）；库函数严禁 `raise SystemExit`（退出码仅由 CLI 入口控制）；全部路径经 `core.paths` 动态解析，严禁写死本机绝对路径。新增游戏须置于 `core/games/<game_id>/` 并继承 `BaseGameAdapter`，入口层自然语言正则与默认启用游戏列表须由 `discover_adapters()` 动态派生（严禁写死游戏列表），角色匹配统一走 `core.aliases` 多级引擎（L1 别名 -> L2 分段/英文名 -> L3 唯一前缀 -> L4 显式包含，歧义只提示不乱猜）。运行时数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`help_cache/`、`overrides/`）统一存于 `data/plugin_data/astrbot_plugin_game_card`（启动时自动兼容无损迁移旧目录 `astrbot_plugin_ww_card`，同进程迁移锁须用 `threading.RLock()` 防嵌套自死锁；状态文件损坏须先备份 `.corrupt-<ts>` 再重置），不得写入源码目录；`overrides/` 优先级最高且不被爬虫覆盖。
-2. **鸣潮卡片视觉原则**（具体色值与尺寸以 `templates/card_ww.html` 为准）：
-   - 顶部徽章区仅保留 **星级 + 属性 + 武器类型** 三项，不添加 `damage_type` 标签。
+2. **卡片视觉规范**（全游戏共享精密战术板体系见 `DESIGN.md` 与 `templates/base.html`；《鸣潮》专属约束以 `templates/card_ww.html` 为准）：
+   - 视觉体系：采用无边框冷石板层级（禁用背景网格线、四角装饰角标与 `< 11px` 微型字），`templates/card_ww.html` 顶部徽章区仅保留 **星级 + 属性 + 武器类型** 三项，不添加 `damage_type` 标签。
    - **属性标签**沿用属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格。
    - **共鸣链与技能图标**保持深底圆圈与亮显反色，确保深色背景下清晰可辨。
 3. **免登录零 Token 数据源避坑红线**：
