@@ -1,6 +1,6 @@
 # 多游戏角色一图流（astrbot_plugin_game_card）设计规范
 
-更新：2026-12-07
+更新：2026-12-08
 
 ## 方向
 
@@ -26,7 +26,7 @@
 
 以下共享组件样式均已沉淀在 `templates/base.html`：
 
-- `.command-hero`：分栏指挥头，含左侧立绘视窗 `.portrait-pane`（带 `::after` 上下边缘暗角遮罩防浅底文字失真）与右侧档案面板 `.dossier-pane`（Agent 推断）。
+- `.command-hero`：分栏指挥头，含左侧立绘视窗 `.portrait-pane`（带 `::after` 上下边缘暗角遮罩防浅底文字失真）与右侧档案面板 `.dossier-pane`（Agent 推断）。**立绘构图标准**：仅当角色拥有独立背景图时才渲染 `.hero-bg-splash`（单图或同源回退必须置 `show_bg_splash=false`）；透明全身立绘须先经 `core.dict_cache.trim_transparent_image` 裁去多余透明留白，前景统一采用 `bottom: 0`、`object-fit: contain; object-position: center bottom` 贴底渐隐，避免 1:1 透明画布在视窗内缩小悬空或暴露平切底边。
 - `.chain-block` / `.chain-matrix`（鸣潮与绝区零 2×3 矩阵）与 `.chain-strip`（终末地全宽 5 列潜能解析带 `.pot-nodes`）（Agent 推断）。
 - `.weapon-primary` + `.weapon-alts-grid`：首推武器全宽大卡配动态列数（`.cols-1` / `.cols-2` / `.cols-3`）替代网格（用户确认）。
 - `.two-col`：左侧 `.skill-grid` 技能加点与手法，右侧 `.gauge-grid` 毕业参考面板（Agent 推断）。
@@ -50,6 +50,7 @@
 - 禁止在《鸣潮》顶部徽章区添加 `damage_type` 标签（用户确认）。
 - 禁止在《绝区零》《终末地》《异环》彩色影画/技能/属性图标上误加 `invert(1)`（Agent 推断）。
 - 禁止新增 `< 11px` 的可见正文或说明文字（用户确认）。
+- 禁止用同一张透明立绘同时充当 `.hero-bg-splash` 与 `.hero-stand` 产生大号半透明重影，且禁止对 1:1 透明立绘使用顶对齐悬空构图（用户确认）。
 
 ## 待迁移
 

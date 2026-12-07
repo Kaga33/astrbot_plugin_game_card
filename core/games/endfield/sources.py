@@ -26,6 +26,7 @@ from ...dict_cache import (
     save_url_manifest,
     seed_url_manifest_entry,
     should_redownload_asset,
+    trim_transparent_image,
     update_url_manifest_entry,
 )
 from ...paths import GameRuntimePaths
@@ -1063,6 +1064,7 @@ def _download_image_png(
     proxy: str | None = None,
     timeout: float = 12.0,
     force: bool = False,
+    trim_alpha: bool = False,
 ) -> bool:
     if not url and not fallback_url:
         return False
@@ -1082,6 +1084,8 @@ def _download_image_png(
             from PIL import Image
 
             with Image.open(io.BytesIO(raw)) as im:
+                if trim_alpha:
+                    im = trim_transparent_image(im)
                 if im.mode not in ("RGB", "RGBA"):
                     im = im.convert("RGBA")
                 im.save(tmp_path, format="PNG")
@@ -1427,6 +1431,7 @@ def assemble_endfield_character(
             referer=_asset_referer(u),
             proxy=proxy,
             force=force,
+            trim_alpha=(d.name == "portrait.png"),
         ),
     )
 

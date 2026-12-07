@@ -1520,6 +1520,86 @@ class TestPhase2Zzz(unittest.TestCase):
                 fetch_prydwen_character("missing")
             self.assertEqual(mock_404_sleep.call_count, 0)
 
+    def test_zzz_same_portrait_dedup_trim_and_template_layout(self) -> None:
+        from PIL import Image, ImageDraw
+
+        # 1. assemble_zzz_character 当 portrait_url == portrait_stand_url 时置 show_bg_splash=False
+        obc = parse_obc_catalog(_obc_fixture())
+        dicts = build_en_zh_dictionaries(
+            {
+                "agents": {"en": [], "zh": []},
+                "w_engines": {"en": [], "zh": []},
+                "drive_discs": {"en": [], "zh": []},
+                "bangboos": {"en": [], "zh": []},
+                "materials": {"en": [], "zh": []},
+            },
+            obc,
+            load_i18n_terms(),
+        )
+        same_detail = {
+            "name": "星见雅",
+            "portrait_url": "https://example.com/same.png",
+            "portrait_stand_url": "https://example.com/same.png",
+            "ascension_materials": [{"name": "丁尼", "count": 100}],
+            "skill_materials": [{"name": "丁尼", "count": 100}],
+        }
+        card_json, _ = assemble_zzz_character(
+            obc["agents"][0],
+            same_detail,
+            _prydwen_rsc_payload() if "_prydwen_rsc_payload" in globals() else {},
+            {},
+            dicts,
+            load_i18n_terms(),
+            template_hash="h_zzz_same",
+        )
+        self.assertIs(card_json["character"]["show_bg_splash"], False)
+
+        # 2. 存量同图经连续两次 prepare_render_context 后仍稳定置 show_bg_splash=False 且 stand.png 被裁剪
+        zzz = get_adapter("zzz")
+        env = create_jinja_env(TEMPLATES_DIR)
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+            gp.ensure_dirs()
+            p_path = gp.assets_dir / "chars" / "星见雅" / "portrait.png"
+            s_path = gp.assets_dir / "chars" / "星见雅" / "stand.png"
+            p_path.parent.mkdir(parents=True, exist_ok=True)
+            canvas = Image.new("RGBA", (1200, 1200), (0, 0, 0, 0))
+            ImageDraw.Draw(canvas).rectangle([350, 100, 850, 1199], fill=(80, 200, 240, 255))
+            canvas.save(p_path, format="PNG")
+            canvas.save(s_path, format="PNG")
+
+            for _ in range(2):
+                ctx = {
+                    "character": {
+                        "name": "星见雅",
+                        "en_name": "MIYABI",
+                        "element": "烈霜",
+                        "element_key": "frost",
+                        "rarity_grade": "S",
+                        "portrait_local": p_path.resolve().as_uri(),
+                        "portrait_stand_local": s_path.resolve().as_uri(),
+                        "role_tags": [],
+                        "mindscapes": [],
+                        "title": "代理人",
+                    },
+                    "w_engines": {"items": []},
+                    "skills": {"priority": []},
+                    "graduation_stats": {"items": []},
+                    "drive_discs": {"four_pc": [], "two_pc": [], "main_stats": [], "sub_stats": []},
+                    "bangboos": {"items": []},
+                    "teams": {"items": []},
+                    "materials": {},
+                    "meta": {"updated_at": "2026-12-08"},
+                }
+                zzz.prepare_render_context(ctx, game_paths=gp)
+                self.assertIs(ctx["character"].get("show_bg_splash"), False)
+                with Image.open(s_path) as sim:
+                    self.assertLess(sim.size[0], 1200)
+                rendered = env.get_template("card_zzz.html").render(**ctx)
+                self.assertNotIn('<img class="hero-bg-splash"', rendered)
+                self.assertIn('<img class="hero-stand"', rendered)
+                self.assertIn("object-position: center bottom;", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

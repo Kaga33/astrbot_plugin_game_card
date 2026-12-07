@@ -43,6 +43,8 @@ from core.games.nte.sources import (
     translate_console_spec,
     translate_stat_expr,
     translate_team_name,
+    trim_portrait_file_if_needed,
+    trim_transparent_image,
 )
 from core.paths import TEMPLATES_DIR, RuntimePaths
 from core.quality import evaluate_card_quality
@@ -522,6 +524,9 @@ class TestPhase8Nte(unittest.TestCase):
         self.assertIn("灵系", rendered)
         self.assertIn("预备备", rendered)
         self.assertIn("森林萤火之心", rendered)
+        self.assertNotIn('<img class="hero-bg-splash"', rendered)
+        self.assertIn("hero-stand", rendered)
+        self.assertIn("object-position: center bottom;", rendered)
         self.assertNotIn("CRIT Rate", rendered)
         self.assertTrue(get_template_hash(TEMPLATES_DIR / "card_nte.html"))
 
@@ -646,6 +651,74 @@ class TestPhase8Nte(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError):
                 fetch_prydwen_nte_character("missing")
             self.assertEqual(mock_404_sleep.call_count, 0)
+
+    def test_portrait_trim_and_prepare_render_context(self) -> None:
+        from PIL import Image, ImageDraw
+
+        # 1. RGBA 2048x2048 模拟大留白立绘 + 抗锯齿低 alpha 噪点 + 贴底裁剪
+        canvas = Image.new("RGBA", (2048, 2048), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(canvas)
+        draw.rectangle([600, 300, 1400, 2047], fill=(200, 120, 255, 255))
+        # 低 alpha 噪点应被阈值过滤
+        canvas.putpixel((50, 50), (255, 255, 255, 4))
+        trimmed = trim_transparent_image(canvas)
+        self.assertEqual(trimmed.size, (805, 1750))  # 598..1403 x 298..2048（底部贴边保持 2048）
+
+        # 2. 不透明 RGB 与全透明图应原样返回
+        rgb = Image.new("RGB", (512, 512), (20, 30, 40))
+        self.assertEqual(trim_transparent_image(rgb).size, (512, 512))
+        empty_rgba = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        self.assertEqual(trim_transparent_image(empty_rgba).size, (512, 512))
+
+        # 3. trim_portrait_file_if_needed 原子裁剪与幂等性 + prepare_render_context URI 解析
+        with tempfile.TemporaryDirectory() as tmp:
+            rp = RuntimePaths.from_data_dir(tmp)
+            gp = rp.for_game("nte")
+            gp.ensure_dirs()
+            p_path = gp.assets_dir / "chars" / "娜娜莉" / "portrait.png"
+            p_path.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(p_path, format="PNG")
+
+            outside = Path(tmp) / "outside" / "portrait.png"
+            outside.parent.mkdir(parents=True, exist_ok=True)
+            canvas.save(outside, format="PNG")
+
+            nte = get_adapter("nte")
+            # 目录外文件不处理
+            nte.prepare_render_context({"character": {"portrait_local": outside.resolve().as_uri()}}, game_paths=gp)
+            with Image.open(outside) as out_im:
+                self.assertEqual(out_im.size, (2048, 2048))
+
+            # 目录内 file:// 中文路径原地裁剪，再次调用幂等返回 False
+            nte.prepare_render_context({"character": {"portrait_local": p_path.resolve().as_uri()}}, game_paths=gp)
+            with Image.open(p_path) as trimmed_im:
+                self.assertEqual(trimmed_im.size, (805, 1750))
+            self.assertFalse(trim_portrait_file_if_needed(p_path))
+
+        # 4. 有 portrait_local 时渲染 card_nte.html 也不输出背景重影 img，仅输出前景 hero-stand
+        env = create_jinja_env(TEMPLATES_DIR)
+        rendered = env.get_template("card_nte.html").render(
+            character={
+                "name": "测试角色",
+                "en_name": "TEST",
+                "element": "光",
+                "element_key": "cosmos",
+                "rarity_grade": "S",
+                "portrait_local": "assets/chars/test/portrait.png",
+                "role_tags": [],
+                "awakenings": [],
+                "title": "测试",
+            },
+            arcs={"items": []},
+            skills={"items": []},
+            graduation_stats={"items": []},
+            cartridges={"sets": [], "main_stats": [], "sub_stats": []},
+            teams={"items": []},
+            materials={},
+            meta={"updated_at": "2026-12-08"},
+        )
+        self.assertNotIn('<img class="hero-bg-splash"', rendered)
+        self.assertIn('<img class="hero-stand"', rendered)
 
 
 if __name__ == "__main__":

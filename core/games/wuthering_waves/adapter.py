@@ -63,6 +63,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
         *,
         game_paths: GameRuntimePaths | None = None,
     ) -> dict[str, Any]:
+        render_ctx = super().prepare_render_context(render_ctx, game_paths=game_paths)
         char_info = render_ctx.get("character")
         if isinstance(char_info, dict) and not char_info.get("weapon_type_icon_uri"):
             char_info["weapon_type_icon_uri"] = load_weapon_type_icon_uri(

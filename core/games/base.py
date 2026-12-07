@@ -11,6 +11,7 @@ from ..aliases import AliasResolver
 from ..models import CatalogEntry, ReadinessResult
 from ..paths import ALIASES_PATH, DEFAULT_GAME_ID, TEMPLATES_DIR, GameRuntimePaths, RuntimePaths
 from ..quality import evaluate_card_quality
+from ..renderer import prepare_portrait_assets_for_render
 
 
 class BaseGameAdapter(ABC):
@@ -69,7 +70,9 @@ class BaseGameAdapter(ABC):
         *,
         game_paths: GameRuntimePaths | None = None,
     ) -> dict[str, Any]:
-        """渲染前的模板上下文注入钩子（默认透传，由各游戏按需注入内联图标等）。"""
+        """渲染前的模板上下文注入钩子（默认净化立绘留白与抑制同图重影，由各游戏按需扩展）。"""
+        allowed_roots = (game_paths.data_dir,) if game_paths is not None else ()
+        prepare_portrait_assets_for_render(render_ctx, allowed_roots=allowed_roots)
         return render_ctx
 
     @abstractmethod

@@ -1015,6 +1015,9 @@ def parse_character_bundle(
             "portrait_local": portrait_local,
             "portrait_size": list(portrait_size) if portrait_size else None,
             "portrait_stand_local": portrait_stand_local,
+            "show_bg_splash": bool(banner_url and stand_url and banner_url != stand_url)
+            if (banner_url and stand_url)
+            else False,
             "avatar_local": avatar_local,
             "camp_icon_local": camp_icon_local,
             "resonance_chains": chain_rows,

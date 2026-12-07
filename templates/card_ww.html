@@ -267,7 +267,7 @@
   <!-- 1. SPLIT COMMAND HERO -->
   <header class="command-hero">
     <div class="portrait-pane">
-      {% if character.portrait_local %}
+      {% if character.portrait_local and character.show_bg_splash is not sameas false %}
       <img class="hero-bg-splash" src="{{ character.portrait_local }}" alt="{{ character.name }}背景立绘" />
       {% endif %}
       <div class="portrait-scrim"></div>

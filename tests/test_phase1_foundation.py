@@ -255,6 +255,46 @@ class TestPhase1Foundation(unittest.TestCase):
         self.assertIn("150万", html_ww)
         self.assertTrue(get_template_hash())
 
+    def test_ww_portrait_dedup_and_banner_preservation(self) -> None:
+        from PIL import Image, ImageDraw
+
+        ww = get_adapter("wuthering_waves")
+        env = create_jinja_env()
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = RuntimePaths.from_data_dir(tmp).for_game("wuthering_waves")
+            gp.ensure_dirs()
+            banner_path = gp.assets_dir / "chars" / "1001" / "portrait_banner.png"
+            stand_path = gp.assets_dir / "chars" / "1001" / "portrait_stand.png"
+            banner_path.parent.mkdir(parents=True, exist_ok=True)
+
+            # 1. 独立横版海报 + 透明留白竖版立绘：保留海报不被裁剪，正常渲染背景图
+            Image.new("RGBA", (1100, 600), (20, 30, 40, 255)).save(banner_path, format="PNG")
+            stand_canvas = Image.new("RGBA", (1000, 1000), (0, 0, 0, 0))
+            ImageDraw.Draw(stand_canvas).rectangle([300, 100, 700, 999], fill=(240, 120, 80, 255))
+            stand_canvas.save(stand_path, format="PNG")
+
+            ctx1 = _sample_ww_char(complete=True)
+            ctx1["character"]["portrait_local"] = banner_path.resolve().as_uri()
+            ctx1["character"]["portrait_stand_local"] = stand_path.resolve().as_uri()
+            ww.prepare_render_context(ctx1, game_paths=gp)
+            self.assertNotIn("show_bg_splash", ctx1["character"])
+            with Image.open(banner_path) as bim:
+                self.assertEqual(bim.size, (1100, 600))
+            html_independent = env.get_template("card_ww.html").render(**ctx1)
+            self.assertIn('<img class="hero-bg-splash"', html_independent)
+
+            # 2. 缺失海报回退成同图时：两次 prepare_render_context 均抑制重影，不渲染 hero-bg-splash
+            stand_canvas.save(banner_path, format="PNG")
+            stand_canvas.save(stand_path, format="PNG")
+            for _ in range(2):
+                ctx2 = _sample_ww_char(complete=True)
+                ctx2["character"]["portrait_local"] = banner_path.resolve().as_uri()
+                ctx2["character"]["portrait_stand_local"] = stand_path.resolve().as_uri()
+                ww.prepare_render_context(ctx2, game_paths=gp)
+                self.assertIs(ctx2["character"].get("show_bg_splash"), False)
+                html_same = env.get_template("card_ww.html").render(**ctx2)
+                self.assertNotIn('<img class="hero-bg-splash"', html_same)
+
 
 if __name__ == "__main__":
     unittest.main()

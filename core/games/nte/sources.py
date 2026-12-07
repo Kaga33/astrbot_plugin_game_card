@@ -24,6 +24,8 @@ from ...dict_cache import (
     save_cached_dict,
     seed_url_manifest_entry,
     should_redownload_asset,
+    trim_portrait_file_if_needed,
+    trim_transparent_image,
     update_url_manifest_entry,
     load_url_manifest,
 )
@@ -1490,6 +1492,7 @@ def _download_image_png(
     proxy: str | None = None,
     timeout: float = 12.0,
     force: bool = False,
+    trim_alpha: bool = False,
 ) -> bool:
     if not url and not fallback_url:
         return False
@@ -1509,6 +1512,8 @@ def _download_image_png(
             from PIL import Image
 
             with Image.open(io.BytesIO(raw)) as im:
+                if trim_alpha:
+                    im = trim_transparent_image(im)
                 if im.mode not in ("RGB", "RGBA"):
                     im = im.convert("RGBA")
                 im.save(tmp_path, format="PNG")
@@ -1560,6 +1565,7 @@ def assemble_nte_character(
             referer=_asset_referer(u),
             proxy=proxy,
             force=force,
+            trim_alpha=(d.name == "portrait.png"),
         ),
     )
 

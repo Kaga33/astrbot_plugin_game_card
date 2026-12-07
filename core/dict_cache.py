@@ -315,3 +315,99 @@ class AssetLocalizer:
 
         if save_manifest and self.manifest_path is not None and self.url_manifest is not None:
             save_url_manifest(self.manifest_path, self.url_manifest)
+
+
+def trim_transparent_image(im: Any, *, alpha_threshold: int = 8) -> Any:
+    """裁剪 PNG/WebP 立绘四周多余透明留白，保留 2px 抗锯齿缓冲且贴边底边不补缝。"""
+    if getattr(im, "mode", "") == "P" and "transparency" in getattr(im, "info", {}):
+        im = im.convert("RGBA")
+    if "A" not in im.getbands():
+        return im
+
+    alpha = im.getchannel("A")
+    mask = alpha.point(lambda a: 255 if a > alpha_threshold else 0)
+    bbox = mask.getbbox()
+    if bbox is None:
+        return im
+
+    left, top, right, bottom = bbox
+    w, h = im.size
+    if (right - left) < 16 or (bottom - top) < 16:
+        return im
+
+    l = max(0, left - 2)
+    t = max(0, top - 2)
+    r = min(w, right + 2)
+    b = h if bottom >= h - 2 else min(h, bottom + 2)
+    if (w - (r - l)) < 8 and (h - (b - t)) < 8:
+        return im
+    return im.crop((l, t, r, b))
+
+
+def trim_portrait_file_if_needed(img_path: Path) -> bool:
+    """对本地立绘 PNG 原地裁剪多余透明留白（幂等，无显著留白时不改写磁盘）。"""
+    import threading
+    from PIL import Image
+
+    p = Path(img_path)
+    if not p.is_file() or p.stat().st_size == 0:
+        return False
+
+    tmp_path = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.tmp.png")
+    try:
+        with Image.open(p) as im:
+            orig_size = im.size
+            trimmed = trim_transparent_image(im)
+            if trimmed.size == orig_size:
+                return False
+            if trimmed.mode not in ("RGB", "RGBA"):
+                trimmed = trimmed.convert("RGBA")
+            trimmed.save(tmp_path, format="PNG")
+        os.replace(tmp_path, p)
+        return True
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def files_have_same_content(path_a: Path, path_b: Path) -> bool:
+    """快速判断两个本地文件路径是否指向相同内容（同路径或大小+SHA256一致）。"""
+    try:
+        ra = Path(path_a).resolve()
+        rb = Path(path_b).resolve()
+        if not ra.is_file() or not rb.is_file():
+            return False
+        if ra == rb:
+            return True
+        if ra.stat().st_size != rb.stat().st_size:
+            return False
+        ha = hashlib.sha256(ra.read_bytes()).hexdigest()
+        hb = hashlib.sha256(rb.read_bytes()).hexdigest()
+        return ha == hb
+    except OSError:
+        return False
+
+
+def are_same_portrait_assets(portrait_path: Path, stand_path: Path) -> bool:
+    """判断背景图与前景立绘是否同源（兼容前景 stand.png 已被裁剪后的二次渲染识别）。"""
+    if files_have_same_content(portrait_path, stand_path):
+        return True
+    try:
+        pa = Path(portrait_path)
+        pb = Path(stand_path)
+        if not pa.is_file() or not pb.is_file() or pa.stat().st_size == 0 or pb.stat().st_size == 0:
+            return False
+        from PIL import Image
+
+        with Image.open(pa) as im_p, Image.open(pb) as im_s:
+            has_alpha = "A" in im_p.getbands() or (
+                getattr(im_p, "mode", "") == "P" and "transparency" in getattr(im_p, "info", {})
+            )
+            if not has_alpha:
+                return False
+            trimmed_p = trim_transparent_image(im_p)
+            if trimmed_p.size != im_s.size:
+                return False
+            return trimmed_p.convert("RGBA").tobytes() == im_s.convert("RGBA").tobytes()
+    except Exception:
+        return False

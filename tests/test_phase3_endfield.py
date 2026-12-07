@@ -866,6 +866,49 @@ class TestPhase3Endfield(unittest.TestCase):
         }
         self.assertIn("dirty_wiki_markup:gear_piece_name", evaluate_card_quality("endfield", dirty_card))
 
+    def test_endfield_portrait_trim_and_no_bg_splash(self) -> None:
+        from PIL import Image, ImageDraw
+
+        ef = get_adapter("endfield")
+        env = create_jinja_env(TEMPLATES_DIR)
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = RuntimePaths.from_data_dir(tmp).for_game("endfield")
+            gp.ensure_dirs()
+            p_path = gp.assets_dir / "chars" / "莱万汀" / "portrait.png"
+            p_path.parent.mkdir(parents=True, exist_ok=True)
+            canvas = Image.new("RGBA", (1000, 1000), (0, 0, 0, 0))
+            ImageDraw.Draw(canvas).rectangle([260, 80, 740, 999], fill=(242, 100, 68, 255))
+            canvas.save(p_path, format="PNG")
+
+            ctx = {
+                "character": {
+                    "name": "莱万汀",
+                    "en_name": "LAEVATAIN",
+                    "element": "灼热",
+                    "element_key": "heat",
+                    "rarity": 6,
+                    "portrait_local": p_path.resolve().as_uri(),
+                    "role_tags": [],
+                    "potentials": [],
+                    "title": "罗德岛",
+                },
+                "weapons": {"items": []},
+                "skills": {"priority": []},
+                "graduation_stats": {"items": []},
+                "gear": {"sets": [], "pieces": [], "stat_focus": []},
+                "talents": [],
+                "teams": {"items": []},
+                "materials": {},
+                "meta": {"updated_at": "2026-12-08"},
+            }
+            ef.prepare_render_context(ctx, game_paths=gp)
+            with Image.open(p_path) as pim:
+                self.assertEqual(pim.size, (485, 922))
+            rendered = env.get_template("card_endfield.html").render(**ctx)
+            self.assertNotIn('<img class="hero-bg-splash"', rendered)
+            self.assertIn('<img class="hero-stand"', rendered)
+            self.assertIn("object-position: center bottom;", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

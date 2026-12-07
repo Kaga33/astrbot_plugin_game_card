@@ -25,6 +25,7 @@ from ...dict_cache import (
     save_url_manifest,
     seed_url_manifest_entry,
     should_redownload_asset,
+    trim_transparent_image,
     update_url_manifest_entry,
 )
 from ...paths import GameRuntimePaths
@@ -1563,6 +1564,7 @@ def _download_image_png(
     proxy: str | None = None,
     timeout: float = 12.0,
     force: bool = False,
+    trim_alpha: bool = False,
 ) -> bool:
     """下载远程图片并统一经 Pillow 校验转换为 PNG，确保无头浏览器离线加载零破图。"""
     if not url:
@@ -1585,6 +1587,8 @@ def _download_image_png(
         from PIL import Image
 
         with Image.open(io.BytesIO(raw)) as im:
+            if trim_alpha:
+                im = trim_transparent_image(im)
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGBA")
             im.save(tmp_path, format="PNG")
@@ -1690,6 +1694,7 @@ def assemble_zzz_character(
             referer=_asset_referer(u),
             proxy=proxy,
             force=force,
+            trim_alpha=(d.name == "stand.png"),
         ),
     )
 
@@ -2275,6 +2280,11 @@ def assemble_zzz_character(
             "role_comment": role_comment,
             "portrait_local": char_assets.get("portrait_local", ""),
             "portrait_stand_local": char_assets.get("portrait_stand_local", ""),
+            "show_bg_splash": bool(
+                portrait_url and portrait_stand_url and portrait_url != portrait_stand_url
+            )
+            if (portrait_url and portrait_stand_url)
+            else False,
             "avatar_local": char_assets.get("avatar_local", ""),
             "element_icon_local": char_assets.get("element_icon_local", ""),
             "specialty_icon_local": char_assets.get("specialty_icon_local", ""),

@@ -9,6 +9,7 @@
    - 视觉体系：采用无边框冷石板层级（禁用背景网格线、四角装饰角标与 `< 11px` 微型字），`templates/card_ww.html` 顶部徽章区仅保留 **星级 + 属性 + 武器类型** 三项，不添加 `damage_type` 标签。
    - **属性标签**沿用属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格。
    - **共鸣链与技能图标**保持深底圆圈与亮显反色，确保深色背景下清晰可辨。
+   - **立绘去重影与透明裁剪**：透明全身立绘下载及渲染前须经 `core.dict_cache.trim_transparent_image` / `BaseGameAdapter.prepare_render_context` 自动裁去四周多余透明留白并贴底渐隐（`bottom: 0` + `object-position: center bottom`），禁止 1:1 透明画布悬空缩成小图；严禁同张立绘同时渲染 `.hero-bg-splash` 与 `.hero-stand` 产生背景重影（无独立背景图时必须置 `show_bg_splash: false` 或不渲染背景 `<img>`）。
 3. **免登录零 Token 数据源避坑红线**：
    - **阶段一与按需同步门控**：阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；入口层按需单角色同步（`enable_on_demand_sync`）须先过噪音词过滤与阶段一目录缓存命中门控，未命中官方目录严禁拉起 Playwright 子进程；
    - **巡检基线与防刷屏熔断**：各适配器 `probe_catalog` 返回空目录须显式抛异常禁止覆盖或完成基线；`PushStateStore` 禁止空目录置 `baseline_seeded=true`、支持按归一化角色名平滑迁移 `entry_id`（兼容 `pageid`/`prydwen:` 切换），并对单轮超阈值的异常增量与残余积压自动折叠为 `seeded` 防止群聊刷屏；老角色静默更新每轮设上限且与推送候选批隔离执行，结合退出码与产物更新校验后再推进状态；所有子进程须设超时并在 `terminate()` 时 `terminate/kill/wait` 清理，`_sync_lock` 仅锁阶段二同步（严禁锁阶段一探测或消息推送）。

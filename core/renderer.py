@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import threading
+import urllib.parse
+import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,7 @@ from typing import Any
 from jinja2 import Environment, FileSystemLoader, select_autoescape
 
 from .aliases import AliasResolver, safe_filename
+from .dict_cache import are_same_portrait_assets, trim_portrait_file_if_needed
 from .paths import (
     DEFAULT_GAME_ID,
     TEMPLATE_PATH,
@@ -144,6 +147,66 @@ def _resolve_game_and_root_paths(
     return root_paths, root_paths.for_game(game_id)
 
 
+def _resolve_local_asset_path(
+    val: str,
+    allowed_roots: Sequence[Path],
+) -> Path | None:
+    """将 file:// URI、绝对或相对资产路径安全解析为存在且位于允许根目录内的本地文件路径。"""
+    if not isinstance(val, str) or not val.strip():
+        return None
+    raw = val.strip()
+    roots = [Path(r).resolve() for r in allowed_roots]
+    try:
+        if raw.startswith("file://"):
+            parsed = urllib.parse.urlparse(raw)
+            cand = Path(urllib.request.url2pathname(parsed.path))
+        else:
+            p = Path(raw)
+            if p.is_absolute():
+                cand = p
+            else:
+                for root in roots:
+                    joined = (root / p).resolve()
+                    if joined.is_relative_to(root) and joined.is_file() and joined.stat().st_size > 0:
+                        return joined
+                return None
+        rp = cand.resolve()
+        if not rp.is_file() or rp.stat().st_size == 0:
+            return None
+        if roots and not any(rp.is_relative_to(root) for root in roots):
+            return None
+        return rp
+    except OSError:
+        return None
+
+
+def prepare_portrait_assets_for_render(
+    render_ctx: dict[str, Any],
+    allowed_roots: Sequence[Path] = (),
+) -> None:
+    """渲染前统一检测同图重影（设置 show_bg_splash=False）并裁剪前景立绘多余透明留白。"""
+    try:
+        char_info = render_ctx.get("character")
+        if not isinstance(char_info, dict):
+            return
+        portrait_val = char_info.get("portrait_local") or ""
+        stand_val = char_info.get("portrait_stand_local") or ""
+        portrait_path = _resolve_local_asset_path(portrait_val, allowed_roots) if portrait_val else None
+        stand_path = _resolve_local_asset_path(stand_val, allowed_roots) if stand_val else None
+
+        if portrait_path is not None and stand_path is not None:
+            if are_same_portrait_assets(portrait_path, stand_path):
+                char_info["show_bg_splash"] = False
+
+        if stand_path is not None:
+            if stand_path.name in ("stand.png", "portrait_stand.png"):
+                trim_portrait_file_if_needed(stand_path)
+        elif portrait_path is not None and portrait_path.name == "portrait.png":
+            trim_portrait_file_if_needed(portrait_path)
+    except Exception:
+        pass
+
+
 def render_card_png(
     render_page,
     jinja_env: Environment,
@@ -178,12 +241,17 @@ def render_card_png(
     )
     if adapter is not None and hasattr(adapter, "prepare_render_context"):
         render_ctx = adapter.prepare_render_context(render_ctx, game_paths=game_paths)
-    elif resolved_tpl in ("card.html", "card_ww.html"):
-        char_info = render_ctx.get("character")
-        if isinstance(char_info, dict) and not char_info.get("weapon_type_icon_uri"):
-            char_info["weapon_type_icon_uri"] = load_weapon_type_icon_uri(
-                char_info.get("weapon_type", "")
-            )
+    else:
+        prepare_portrait_assets_for_render(
+            render_ctx,
+            allowed_roots=(game_paths.data_dir, root_paths.data_dir),
+        )
+        if resolved_tpl in ("card.html", "card_ww.html"):
+            char_info = render_ctx.get("character")
+            if isinstance(char_info, dict) and not char_info.get("weapon_type_icon_uri"):
+                char_info["weapon_type_icon_uri"] = load_weapon_type_icon_uri(
+                    char_info.get("weapon_type", "")
+                )
 
     rendered_html = template.render(**render_ctx)
 
