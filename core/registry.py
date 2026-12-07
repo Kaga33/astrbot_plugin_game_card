@@ -10,7 +10,7 @@ from typing import Sequence
 from .aliases import normalize_key
 from .games.base import BaseGameAdapter
 
-_PRIORITY_ORDER: tuple[str, ...] = ("wuthering_waves", "zzz", "endfield")
+_PRIORITY_ORDER: tuple[str, ...] = ("wuthering_waves", "zzz", "endfield", "nte")
 _ADAPTER_CACHE: dict[str, BaseGameAdapter] | None = None
 
 

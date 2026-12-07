@@ -11,8 +11,10 @@ _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 _SAFE_TOKEN_RE = re.compile(
     r"(?:"
     r"O\.B\.J\.|J\.E\.T\.|M\.I\."
+    r"|\bExe\b"
+    r"|\bQTE\b"
     r"|\bLv\.?\s*\d+(?:\s*[~-]\s*\d+)?"
-    r"|\b[PMCT]\d+\b"
+    r"|\b[PMCTA]\d+\b|\bR[36]\b"
     r"|\bv\d+(?:\.\d+)*\b"
     r"|\b(?:SP|NPC|COST|DPS|CD|AOE|DoT|HP%|ATK%|DEF%)\b"
     r")",
@@ -219,6 +221,59 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
                 checks.append(("team_member_name", m.get("name")))
                 if m.get("weapon"):
                     checks.append(("team_member_weapon", m.get("weapon")))
+
+    elif gid == "nte":
+        ch = char_json.get("character") or {}
+        if isinstance(ch, dict):
+            for aw in ch.get("awakenings") or []:
+                if not isinstance(aw, dict):
+                    continue
+                checks.append(("awakening_title", aw.get("title")))
+                checks.append(("awakening_summary", aw.get("summary")))
+            if ch.get("resonance_note"):
+                checks.append(("resonance_note", ch.get("resonance_note")))
+
+        for a in (char_json.get("arcs") or {}).get("items") or []:
+            if not isinstance(a, dict):
+                continue
+            a_name = str(a.get("name") or "")
+            if "文件:" in a_name or re.search(r"\.(?:png|jpg|jpeg|webp)\b", a_name, re.I):
+                dirty_key = "dirty_wiki_markup:arc_name"
+                if dirty_key not in seen:
+                    seen.add(dirty_key)
+                    issues.append(dirty_key)
+            checks.append(("arc_name", a_name))
+            checks.append(("arc_main_stat", a.get("main_stat")))
+            checks.append(("arc_tier", a.get("tier")))
+            checks.append(("arc_note", a.get("note")))
+
+        carts = char_json.get("cartridges") or {}
+        if isinstance(carts, dict):
+            for cs in carts.get("sets") or []:
+                if not isinstance(cs, dict):
+                    continue
+                checks.append(("cartridge_set_name", cs.get("name")))
+                checks.append(("cartridge_2pc", cs.get("two_pc")))
+                checks.append(("cartridge_4pc", cs.get("four_pc")))
+            for ms in carts.get("main_stats") or []:
+                checks.append(("cartridge_main_stat", ms))
+            for sub in carts.get("sub_stats") or []:
+                checks.append(("cartridge_sub_stat", sub))
+            cspec = carts.get("console_spec") or {}
+            if isinstance(cspec, dict):
+                checks.append(("console_spec_title", cspec.get("title")))
+                checks.append(("console_spec_effect", cspec.get("effect")))
+
+        for t in (char_json.get("teams") or {}).get("items") or []:
+            if not isinstance(t, dict):
+                continue
+            checks.append(("team_name", t.get("name")))
+            checks.append(("team_tag", t.get("tag")))
+            checks.append(("team_note", t.get("note")))
+            for m in t.get("members") or []:
+                if not isinstance(m, dict):
+                    continue
+                checks.append(("team_member_name", m.get("name")))
 
     else:
         for w in (char_json.get("weapons") or {}).get("items") or []:

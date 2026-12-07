@@ -1,0 +1,679 @@
+{% extends "base.html" %}
+
+{% block title %}{{ character.name }} - 异环角色一图流{% endblock %}
+
+{% block theme_styles %}
+  /* NTE Esper Element Theme Overrides */
+  #card-root[data-element="anima"] {
+    --accent: #45d98c;
+    --accent-2: #99f6c6;
+    --accent-rgb: 69, 217, 140;
+    --bg-tint: rgba(69, 217, 140, 0.08);
+  }
+  #card-root[data-element="cosmos"] {
+    --accent: #f3d26b;
+    --accent-2: #ffe8a1;
+    --accent-rgb: 243, 210, 107;
+    --bg-tint: rgba(243, 210, 107, 0.08);
+  }
+  #card-root[data-element="incantation"] {
+    --accent: #f26444;
+    --accent-2: #ffab94;
+    --accent-rgb: 242, 100, 68;
+    --bg-tint: rgba(242, 100, 68, 0.08);
+  }
+  #card-root[data-element="chaos"] {
+    --accent: #b574f5;
+    --accent-2: #dfc2ff;
+    --accent-rgb: 181, 116, 245;
+    --bg-tint: rgba(181, 116, 245, 0.08);
+  }
+  #card-root[data-element="psyche"] {
+    --accent: #4ec8f0;
+    --accent-2: #a5ecff;
+    --accent-rgb: 78, 200, 240;
+    --bg-tint: rgba(78, 200, 240, 0.08);
+  }
+  #card-root[data-element="lakshana"] {
+    --accent: #f59e0b;
+    --accent-2: #fde68a;
+    --accent-rgb: 245, 158, 11;
+    --bg-tint: rgba(245, 158, 11, 0.08);
+  }
+{% endblock %}
+
+{% block extra_styles %}
+  .hero-stand-wrap {
+    inset: 28px 4px 36px;
+  }
+
+  .hero-stand {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    object-position: center top;
+  }
+
+  .grade-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 3px 10px;
+    border-radius: 3px;
+    font-family: var(--font-display);
+    font-size: 13px;
+    font-weight: 800;
+    letter-spacing: 0.8px;
+    background: rgba(246, 201, 69, 0.22);
+    border: 1px solid rgba(246, 201, 69, 0.55);
+    color: #ffe07d;
+  }
+  .grade-pill.grade-a {
+    background: rgba(181, 116, 245, 0.22);
+    border-color: rgba(181, 116, 245, 0.55);
+    color: #e2bfff;
+  }
+
+  .attr-icon {
+    width: 16px;
+    height: 16px;
+    display: block;
+    object-fit: contain;
+    filter: drop-shadow(0 0 4px rgba(var(--accent-rgb), 0.7));
+  }
+
+  .meta-pill.neutral-pill {
+    background: rgba(255, 255, 255, 0.07);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    color: #d6dae2;
+  }
+
+  .role-icon {
+    width: 15px;
+    height: 15px;
+    display: block;
+    object-fit: contain;
+  }
+
+  /* Awakening 2x3 matrix inside dossier-pane */
+  .chain-matrix .chain-node {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+    padding: 8px 10px;
+  }
+  .chain-matrix .chain-node.rec {
+    border-left: 2.5px solid var(--accent);
+  }
+  .aw-title {
+    font-size: 12px;
+    font-weight: 700;
+    color: #ffffff;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .chain-matrix .chain-node-desc {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    font-size: 11px;
+    font-weight: 400;
+    line-height: 1.4;
+    color: var(--text-sub);
+  }
+
+  .resonance-note {
+    margin-top: 8px;
+    background: var(--surface-inset);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 5px 5px 0;
+    padding: 7px 10px;
+    font-size: 11.5px;
+    line-height: 1.45;
+    color: var(--text-sub);
+  }
+
+  .trait-box {
+    margin-top: auto;
+    background: var(--surface-inset);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 6px 6px 0;
+    padding: 9px 12px;
+    font-size: 12.5px;
+    line-height: 1.52;
+    color: var(--text-sub);
+  }
+  .trait-box strong { color: var(--accent-2); }
+
+  /* ==================== CARTRIDGE SETS & CONSOLE AFFIXES ==================== */
+  .cart-grid {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 16px;
+  }
+
+  .cart-left {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .cart-card {
+    background: var(--surface-2);
+    border-radius: 6px;
+    padding: 11px 13px;
+    display: flex;
+    gap: 12px;
+    align-items: flex-start;
+  }
+
+  .cart-icon {
+    width: 54px;
+    height: 54px;
+    border-radius: 6px;
+    background: var(--surface-inset);
+    border: 1px solid rgba(var(--accent-rgb), 0.45);
+    padding: 4px;
+    object-fit: contain;
+    flex-shrink: 0;
+  }
+
+  .cart-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .cart-name {
+    font-size: 15px;
+    font-weight: 700;
+    color: #ffffff;
+  }
+
+  .cart-tag {
+    font-size: 11.5px;
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 3px;
+    background: rgba(var(--accent-rgb), 0.16);
+    color: var(--accent-2);
+  }
+
+  .cart-eff {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.48;
+    color: var(--text-sub);
+  }
+  .cart-eff strong { color: var(--text-main); }
+
+  .console-spec-box {
+    background: var(--surface-inset);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 6px 6px 0;
+    padding: 9px 12px;
+    font-size: 12px;
+    line-height: 1.48;
+    color: var(--text-sub);
+  }
+  .console-spec-box strong { color: var(--accent-2); }
+
+  .cart-right {
+    background: var(--surface-2);
+    border-radius: 6px;
+    padding: 13px 15px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 12px;
+  }
+
+  .affix-label {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: var(--text-main);
+    margin-bottom: 7px;
+  }
+
+  .affix-chain {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+  }
+
+  .affix-pill {
+    background: rgba(var(--accent-rgb), 0.14);
+    color: var(--accent-2);
+    padding: 3px 8px;
+    border-radius: 3px;
+    font-weight: 700;
+  }
+  .affix-pill.sub {
+    background: var(--surface-inset);
+    color: var(--text-main);
+    border: 1px solid var(--divider-strong);
+  }
+
+  .affix-arrow {
+    color: var(--text-muted);
+    font-weight: 700;
+  }
+
+  /* 4-Esper squad sizing */
+  .mate-avatar {
+    width: 52px;
+    height: 52px;
+    border-radius: 7px;
+    font-size: 17px;
+  }
+
+  .mate-name {
+    font-size: 12px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .mate-role {
+    font-size: 11px;
+  }
+
+  .mate-link {
+    font-size: 13px;
+    margin-top: 17px;
+  }
+{% endblock %}
+
+{% block root_attrs %}data-element="{{ character.element_key }}"{% endblock %}
+
+{% block content %}
+  <!-- 1. SPLIT COMMAND HERO + 6-AWAKENING MATRIX -->
+  <header class="command-hero">
+    <div class="portrait-pane">
+      {% if character.portrait_local %}
+      <img class="hero-bg-splash" src="{{ character.portrait_local }}" alt="{{ character.name }}背景立绘" />
+      {% endif %}
+      <div class="portrait-scrim"></div>
+      <div class="portrait-top-bar">
+        <span>ESPER{% if character.version %} // v{{ character.version }}{% endif %}</span>
+        {% if character.en_name and character.en_name != character.name %}
+        <span>{{ character.en_name }}</span>
+        {% endif %}
+      </div>
+
+      {% if character.portrait_local %}
+      <div class="hero-stand-wrap">
+        <img class="hero-stand" src="{{ character.portrait_local }}" alt="{{ character.name }}立绘" />
+      </div>
+      {% endif %}
+
+      <div class="portrait-bottom-cap">
+        <span>{{ character.title }}</span>
+      </div>
+    </div>
+
+    <div class="dossier-pane">
+      <div>
+        <div class="dossier-kicker">
+          <span>NEVERNESS TO EVERNESS // ESPER GUIDE</span>
+          {% if character.version %}<span>v{{ character.version }}</span>{% endif %}
+        </div>
+
+        <div class="hero-badges">
+          <span class="grade-pill {% if character.rarity_grade == 'A' %}grade-a{% endif %}">{{ character.rarity_grade }}级</span>
+          {% if character.element %}
+          <span class="meta-pill">
+            {% if character.element_icon_local %}
+            <img class="attr-icon" src="{{ character.element_icon_local }}" alt="" />
+            {% endif %}
+            <span>{{ character.element }}系</span>
+          </span>
+          {% endif %}
+          {% if character.role %}
+          <span class="meta-pill neutral-pill">
+            {% if character.role_icon_local %}
+            <img class="role-icon" src="{{ character.role_icon_local }}" alt="" />
+            {% endif %}
+            <span>{{ character.role }}</span>
+          </span>
+          {% endif %}
+          {% if character.arc_compat %}
+          <span class="meta-pill neutral-pill">
+            <span>{{ character.arc_compat }}弧盘</span>
+          </span>
+          {% endif %}
+        </div>
+
+        <div class="hero-name-row">
+          <h1 class="hero-name">{{ character.name }}</h1>
+          {% if character.en_name and character.en_name != character.name %}
+          <span class="hero-en">{{ character.en_name }}</span>
+          {% endif %}
+        </div>
+
+        <div class="hero-tags">
+          {% for tag in character.role_tags %}
+          <span class="role-tag">{{ tag }}</span>
+          {% endfor %}
+        </div>
+      </div>
+
+      {% if character.role_comment %}
+      <div class="hero-quote">{{ character.role_comment }}</div>
+      {% endif %}
+
+      <div class="chain-block">
+        <div class="chain-header">
+          <span class="chain-title">自选觉醒与共鸣解析</span>
+          <span class="sec-code">AWAKENING // A1 - A6</span>
+        </div>
+        <div class="chain-summary-text">{{ character.awakening_summary }}</div>
+        <div class="chain-matrix">
+          {% for aw in character.awakenings %}
+          <div class="chain-node {% if aw.recommended %}rec{% endif %}">
+            <div class="chain-node-label">
+              <span>{{ aw.node }}</span>
+              {% if aw.recommended %}
+              <span class="chain-badge">{% if aw.gain_badge %}推荐 {{ aw.gain_badge }}{% else %}推荐{% endif %}</span>
+              {% elif aw.gain_badge %}
+              <span>{{ aw.gain_badge }}</span>
+              {% endif %}
+            </div>
+            <div class="aw-title">{{ aw.title }}</div>
+            {% if aw.summary %}
+            <div class="chain-node-desc">{{ aw.summary }}</div>
+            {% endif %}
+          </div>
+          {% endfor %}
+        </div>
+        {% if character.resonance_note %}
+        <div class="resonance-note">{{ character.resonance_note }}</div>
+        {% endif %}
+      </div>
+    </div>
+  </header>
+
+  <!-- 2. FULL-WIDTH ARCS SHOWCASE -->
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">弧盘搭配推荐</h2>
+      </div>
+      <span class="sec-code">{{ arcs.order_text }}</span>
+    </div>
+
+    {% if arcs['items'] %}
+      {% set top_a = arcs['items'][0] %}
+      <div class="weapon-primary r{{ top_a.rarity if top_a.rarity in (3, 4, 5) else 5 }}">
+        <div class="weapon-icon-box">
+          {% if top_a.icon_local %}<img src="{{ top_a.icon_local }}" alt="{{ top_a.name }}" />{% endif %}
+          <div class="weapon-rarity-bar"></div>
+        </div>
+        <div class="weapon-info">
+          <div class="weapon-top">
+            <span class="weapon-name">{{ top_a.name }}</span>
+            <span class="weapon-tier">{{ top_a.tier }}</span>
+          </div>
+          <div class="weapon-stats">
+            {% if top_a.atk_max %}<span>满级攻击 <strong>{{ top_a.atk_max }}</strong></span>{% endif %}
+            {% if top_a.main_stat %}<span><strong>{{ top_a.main_stat }}</strong></span>{% endif %}
+          </div>
+          <div class="weapon-note">{{ top_a.note }}</div>
+        </div>
+      </div>
+
+      {% set alt_arcs = arcs['items'][1:] %}
+      {% if alt_arcs %}
+      <div class="weapon-alts-grid cols-{{ 1 if alt_arcs|length == 1 else (2 if alt_arcs|length == 2 else 3) }}">
+        {% for a in alt_arcs %}
+        <div class="weapon-alt r{{ a.rarity if a.rarity in (3, 4, 5) else 4 }}">
+          <div class="weapon-alt-head">
+            <div class="weapon-icon-box">
+              {% if a.icon_local %}<img src="{{ a.icon_local }}" alt="{{ a.name }}" />{% endif %}
+              <div class="weapon-rarity-bar"></div>
+            </div>
+            <div class="weapon-info">
+              <div class="weapon-top">
+                <span class="weapon-name">{{ a.name }}</span>
+              </div>
+              <div style="margin-top:4px;"><span class="weapon-tier">{{ a.tier }}</span></div>
+            </div>
+          </div>
+          <div class="weapon-stats">
+            {% if a.atk_max %}<span>攻 <strong>{{ a.atk_max }}</strong></span>{% endif %}
+            {% if a.main_stat %}<span><strong>{{ a.main_stat }}</strong></span>{% endif %}
+          </div>
+          <div class="weapon-note">{{ a.note }}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    {% else %}
+    <div class="empty-hint">攻略收集中：暂无弧盘推荐数据</div>
+    {% endif %}
+
+    {% if arcs.note %}
+    <div class="weapon-footnote">{{ arcs.note }}</div>
+    {% endif %}
+  </section>
+
+  <!-- 3. TWO-COLUMN: SKILLS (LEFT) & STATS BENCHMARK (RIGHT) -->
+  <section class="two-col">
+    <div class="section">
+      <div class="sec-head">
+        <div class="sec-title-wrap">
+          <div class="sec-bar"></div>
+          <h2 class="sec-title">异能技能加点推荐</h2>
+        </div>
+        <span class="sec-code">SKILL PRIORITY</span>
+      </div>
+
+      <div class="skill-prio-banner">{{ skills.priority_text }}</div>
+
+      <div class="skill-grid">
+        {% for sk in skills.priority %}
+        <div class="skill-item {% if sk.rank <= 2 %}top{% endif %}">
+          <span class="skill-icon-wrap">
+            <span class="skill-fallback">#{{ sk.rank }}</span>
+          </span>
+          <div class="skill-meta">
+            <div class="skill-name">
+              <span>{{ sk.slot }}{% if sk.name and sk.name != sk.slot %} · {{ sk.name }}{% endif %}</span>
+            </div>
+            <div class="skill-lvl">推荐：{{ sk.level_target }}</div>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      {% if skills.trait_summary %}
+      <div class="trait-box"><strong>{% if skills.trait_name %}特性「{{ skills.trait_name }}」{% else %}核心特性{% endif %}：</strong>{{ skills.trait_summary }}</div>
+      {% endif %}
+    </div>
+
+    <div class="section">
+      <div class="sec-head">
+        <div class="sec-title-wrap">
+          <div class="sec-bar"></div>
+          <h2 class="sec-title">毕业参考面板</h2>
+        </div>
+        <span class="sec-code">ENDGAME BENCHMARK</span>
+      </div>
+
+      {% if graduation_stats['items'] %}
+      <div class="gauge-grid">
+        {% for g in graduation_stats['items'] %}
+        <div class="gauge-card {% if g.highlight %}hi{% endif %}">
+          <div class="gauge-top">
+            <span class="gauge-label">{{ g.label }}</span>
+            <span class="gauge-val">{{ g.value }}</span>
+          </div>
+          <div class="gauge-sub">{{ g.sub }}</div>
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="empty-hint">暂无毕业面板参考数据</div>
+      {% endif %}
+    </div>
+  </section>
+
+  <!-- 4. CARTRIDGE SETS & CONSOLE AFFIXES -->
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">空幕卡带与驱动词条</h2>
+      </div>
+      <span class="sec-code">CARTRIDGES // CONSOLE AFFIXES</span>
+    </div>
+
+    {% if cartridges.sets or cartridges.main_stats or cartridges.sub_stats %}
+    <div class="cart-grid">
+      <div class="cart-left">
+        {% for cs in cartridges.sets %}
+        <div class="cart-card">
+          {% if cs.icon_local %}<img class="cart-icon" src="{{ cs.icon_local }}" alt="{{ cs.name }}" />{% endif %}
+          <div>
+            <div class="cart-head">
+              <span class="cart-name">{{ cs.name }}</span>
+              <span class="cart-tag">{{ cs.tag }}</span>
+            </div>
+            <div class="cart-eff"><strong>2件套：</strong>{{ cs.two_pc }}</div>
+            <div class="cart-eff"><strong>4件套：</strong>{{ cs.four_pc }}</div>
+          </div>
+        </div>
+        {% endfor %}
+
+        {% if cartridges.console_spec and cartridges.console_spec.effect %}
+        <div class="console-spec-box">
+          <strong>{{ cartridges.console_spec.title }}：</strong>{{ cartridges.console_spec.effect }}
+        </div>
+        {% endif %}
+      </div>
+
+      <div class="cart-right">
+        <div>
+          <div class="affix-label">空幕主词条优先级</div>
+          <div class="affix-chain">
+            {% for ms in cartridges.main_stats %}
+              <span class="affix-pill">{{ ms }}</span>
+              {% if not loop.last %}<span class="affix-arrow">&gt;</span>{% endif %}
+            {% endfor %}
+          </div>
+        </div>
+
+        <div>
+          <div class="affix-label">驱动块副词条优先级</div>
+          <div class="affix-chain">
+            {% for sub in cartridges.sub_stats %}
+              <span class="affix-pill sub">{{ sub }}</span>
+              {% if not loop.last %}<span class="affix-arrow">&gt;</span>{% endif %}
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+    </div>
+    {% else %}
+    <div class="empty-hint">攻略收集中：暂无空幕卡带推荐</div>
+    {% endif %}
+  </section>
+
+  <!-- 5. RECOMMENDED 4-ESPER TEAMS -->
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">4 人异能环合配队方案</h2>
+      </div>
+      <span class="sec-code">ESPER CYCLE // 4-UNIT SQUAD</span>
+    </div>
+
+    {% if teams.general_note %}
+    <div class="team-general">{{ teams.general_note }}</div>
+    {% endif %}
+
+    {% if teams['items'] %}
+    <div class="team-list {% if teams['items']|length == 1 %}single{% endif %}">
+      {% for tm in teams['items'] %}
+      <div class="team-card">
+        <div class="team-head">
+          <span class="team-name">{{ tm.name }}</span>
+          <span class="team-tag">{{ tm.tag }}</span>
+        </div>
+
+        <div class="avatar-strip">
+          {% for m in tm.members %}
+          <div class="mate-item {% if m.name == character.name %}is-self{% endif %}">
+            <div class="mate-avatar">
+              {% if m.avatar_local %}
+              <img src="{{ m.avatar_local }}" alt="{{ m.name }}" />
+              {% else %}
+              <span>{{ m.name[0] }}</span>
+              {% endif %}
+            </div>
+            <div class="mate-name">{{ m.name }}</div>
+            <div class="mate-role">{{ m.role }}</div>
+          </div>
+          {% if not loop.last %}
+          <div class="mate-link">+</div>
+          {% endif %}
+          {% endfor %}
+        </div>
+
+        <div class="team-note">{{ tm.note }}</div>
+      </div>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="empty-hint">攻略收集中：暂无 4 人配队方案</div>
+    {% endif %}
+  </section>
+
+  <!-- 6. CONDITIONAL MATERIALS -->
+  {% if materials.ascension or materials.skill_upgrade %}
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">角色养成材料参考</h2>
+      </div>
+      <span class="sec-code">ASCENSION &amp; SKILL MATS</span>
+    </div>
+
+    {% if materials.ascension %}
+    <div class="mat-group">
+      <div class="mat-group-head">
+        <span class="mat-group-title">突破材料</span>
+      </div>
+      <div class="bag-grid">
+        {% for mat in materials.ascension %}
+        <div class="bag-slot">
+          <div class="bag-box r{{ mat.rarity if mat.rarity in (2, 3, 4, 5) else 4 }}">
+            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
+            {% if mat.count and mat.count > 0 %}<span class="bag-count">×{{ mat.count | fmt_count }}</span>{% endif %}
+            <div class="bag-rarity-line"></div>
+          </div>
+          <div class="bag-name">{{ mat.name }}</div>
+        </div>
+        {% endfor %}
+      </div>
+    </div>
+    {% endif %}
+  </section>
+  {% endif %}
+{% endblock %}
+
+{% block footer %}
+  <footer class="footer">
+    <span>DATA: BWIKI 异环 // GAMEKEE // PRYDWEN</span>
+    <span>UPDATED: {{ meta.fetched_at }}</span>
+  </footer>
+{% endblock %}

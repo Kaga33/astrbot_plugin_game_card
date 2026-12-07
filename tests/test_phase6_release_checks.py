@@ -21,8 +21,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         meta_text = meta_path.read_text(encoding="utf-8")
         self.assertIn("name: astrbot_plugin_game_card", meta_text)
         self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", meta_text)
-        self.assertIn("version: v2.3.0", meta_text)
-        self.assertEqual(get_project_version(), "v2.3.0")
+        self.assertIn("version: v2.4.0", meta_text)
+        self.assertEqual(get_project_version(), "v2.4.0")
 
         req_path = ROOT_DIR / "requirements.txt"
         req_text = req_path.read_text(encoding="utf-8").lower()
@@ -62,6 +62,7 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             "docs/preview_phoebe.jpg",
             "docs/preview_zzz_miyabi.jpg",
             "docs/preview_endfield_laevatain.jpg",
+            "docs/preview_nte_nanally.jpg",
             "docs/preview_help.jpg",
         ):
             self.assertIn(img_rel, readme_text)
@@ -144,7 +145,7 @@ for pkg_name, pkg_path in (
 
 mod = importlib.import_module("fake_data.plugins.astrbot_plugin_game_card.core.registry")
 adapters = mod.discover_adapters(refresh=True)
-assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield"], adapters
+assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield", "nte"], adapters
 for adapter in adapters:
     assert adapter.__class__.__module__.startswith(
         "fake_data.plugins.astrbot_plugin_game_card.core.games."

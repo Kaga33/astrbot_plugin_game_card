@@ -1,7 +1,7 @@
 <div align="center">
   <img src="logo.png" alt="astrbot_plugin_game_card Logo" width="128" />
   <h1>多游戏角色高清一图流 (astrbot_plugin_game_card)</h1>
-  <p>支持 <b>《鸣潮》</b> · <b>《绝区零》</b> · <b>《明日方舟：终末地》</b> 的插件化全角色高清一图流攻略工具</p>
+  <p>支持 <b>《鸣潮》</b> · <b>《绝区零》</b> · <b>《明日方舟：终末地》</b> · <b>《异环》</b> 的插件化全角色高清一图流攻略工具</p>
   <p>三层零 LLM Token 混合管线 · 两阶段自动巡检 · 会话订阅就绪推送 · 暗色工业风 Help 卡片</p>
 </div>
 
@@ -18,6 +18,7 @@
 | **鸣潮** | `wuthering_waves` | `鸣潮`、`mc`、`ww` | 库街区《鸣潮》官方 WIKI | 共鸣链 (6)、武器推荐、声骸套装 + COST (`43311`)、轮切配队 |
 | **绝区零** | `zzz` | `绝区零`、`zzz`、`绝` | 米游社 OBC + HoYoWiki + BWIKI + Prydwen | 影画 (6)、音擎推荐、驱动盘 `4+2` & `4/5/6` 主词条、邦布协同 |
 | **明日方舟：终末地** | `endfield` | `终末地`、`zmd`、`endfield` | BWIKI 终末地 + Prydwen Endfield | 干员潜能 (5)、武器与基质方向、装备 3 件套、4 人连携配队 |
+| **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | BWIKI 异环 + GameKee + Prydwen NTE | 自选觉醒 (6)、弧盘推荐、空幕卡带与驱动特化、4 人异能环合配队 |
 
 > 新增游戏只需在 `core/games/<game_id>/` 下继承 `BaseGameAdapter` 实现适配器，系统会自动扫描发现并接入 `/card`、CLI 与 HTTP API。
 
@@ -42,9 +43,9 @@
 
 > 实际渲染分辨率为 `1800px` 宽 2x 高清 PNG（下表为压缩预览图）：
 
-| 鸣潮 · 长离（热熔） | 鸣潮 · 菲比（衍射） | 绝区零 · 星见雅（烈霜） | 终末地 · 莱万汀（灼热） |
-| :---: | :---: | :---: | :---: |
-| <img src="docs/preview_changli.jpg" alt="长离一图流预览" width="210" /> | <img src="docs/preview_phoebe.jpg" alt="菲比一图流预览" width="210" /> | <img src="docs/preview_zzz_miyabi.jpg" alt="星见雅一图流预览" width="210" /> | <img src="docs/preview_endfield_laevatain.jpg" alt="莱万汀一图流预览" width="210" /> |
+| 鸣潮 · 长离（热熔） | 鸣潮 · 菲比（衍射） | 绝区零 · 星见雅（烈霜） | 终末地 · 莱万汀（灼热） | 异环 · 娜娜莉（灵系） |
+| :---: | :---: | :---: | :---: | :---: |
+| <img src="docs/preview_changli.jpg" alt="长离一图流预览" width="180" /> | <img src="docs/preview_phoebe.jpg" alt="菲比一图流预览" width="180" /> | <img src="docs/preview_zzz_miyabi.jpg" alt="星见雅一图流预览" width="180" /> | <img src="docs/preview_endfield_laevatain.jpg" alt="莱万汀一图流预览" width="180" /> | <img src="docs/preview_nte_nanally.jpg" alt="娜娜莉一图流预览" width="180" /> |
 
 <details>
 <summary>点击展开 Help 帮助卡片效果预览</summary>
@@ -72,7 +73,8 @@ astrbot_plugin_game_card/
 │       ├── base.py               # BaseGameAdapter 抽象基类
 │       ├── wuthering_waves/      # 鸣潮适配器与库街区解析器
 │       ├── zzz/                  # 绝区零适配器与三层混合管线
-│       └── endfield/             # 明日方舟：终末地适配器与三层混合管线
+│       ├── endfield/             # 明日方舟：终末地适配器与三层混合管线
+│       └── nte/                  # 异环适配器与三层混合管线
 ├── templates/                    # 共享 base.html 与分游戏/Help 模板
 ├── assets/                       # 静态只读资产（logo.png、weapon_types/）
 ├── data/                         # 内置默认别名与 overrides 目录
@@ -105,7 +107,7 @@ astrbot_plugin_game_card/
 
 | 指令 / 口令 | 权限 | 说明 |
 | :--- | :--- | :--- |
-| `<游戏> <角色名> 一图流` | 所有人 | 自然语言查图，如 `鸣潮长离一图流`、`绝区零鲨鱼妹一图流`、`终末地42姐一图流` |
+| `<游戏> <角色名> 一图流` | 所有人 | 自然语言查图，如 `鸣潮长离一图流`、`绝区零鲨鱼妹一图流`、`终末地42姐一图流`、`异环娜娜莉一图流` |
 | `/card <游戏> <角色名>` | 所有人 | 按游戏精准查图（支持外号）；省略游戏前缀时仅全局唯一命中直出，重名时提示补充前缀 |
 | `/card help [text]` | 所有人 | 发送暗色工业风 Help 帮助长图；传入 `text` 输出纯文本帮助 |
 | `/card games` | 所有人 | 查看当前支持的所有游戏、`game_id`、触发别名与本地已缓存卡片数 |
@@ -120,11 +122,11 @@ astrbot_plugin_game_card/
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `enabled_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield"]` | 全局启用的游戏 ID 列表 |
+| `enabled_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | 全局启用的游戏 ID 列表 |
 | `enable_auto_sync` | `bool` | `true` | 是否开启后台两阶段零 Token 自动巡检 |
 | `sync_interval_minutes` | `int` | `240` | 自动巡检周期（分钟，最低限制 `30`） |
 | `enable_push` | `bool` | `true` | 是否向已订阅会话自动推送新就绪角色一图流 |
-| `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield"]` | `/card sub` 不传参数时默认订阅的游戏列表 |
+| `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | `/card sub` 不传参数时默认订阅的游戏列表 |
 | `push_readiness_required` | `bool` | `true` | 是否严格等待攻略核心字段齐备后再推送 |
 | `http_proxy` | `string` | `""` | 可选代理地址（访问海外结构化源时使用） |
 | `sync_python_path` | `string` | `""` | 可选覆盖外部 Playwright Python 解释器路径 |
@@ -156,6 +158,7 @@ python cli.py --game wuthering_waves --sync --render-only   # 仅离线重渲染
 python cli.py 今汐
 python cli.py 鲨鱼妹 --game zzz
 python cli.py 42姐 --game endfield
+python cli.py 娜娜莉 --game nte
 python cli.py 光主 --refresh
 python cli.py --list --game zzz
 
@@ -198,4 +201,5 @@ curl -o miyabi.png "http://127.0.0.1:8765/card?game=zzz&name=星见雅"
   - **《鸣潮》**：库街区《鸣潮》官方 WIKI（`wiki.kurobbs.com`）、鸣潮 BWIKI
   - **《绝区零》**：米游社观测枢（`baike.mihoyo.com`）、HoYoWiki（`wiki.hoyolab.com`）、BWIKI 绝区零、`Prydwen.gg`
   - **《明日方舟：终末地》**：BWIKI 终末地（`wiki.biligame.com/zmd`）、`Prydwen.gg`
-- 相关游戏立绘、图标、角色名称及设定知识产权分别归 **库洛游戏（KURO GAMES）**、**米哈游（miHoYo / HoYoverse）**、**鹰角网络（Hypergryph）** 及各社区原作者所有。攻略数值与配队建议仅供参考，本项目仅限个人学习、技术研究与非商业交流使用，请勿用于高频恶意爬取或侵犯原版权方权益的用途，如有侵权请联系删除。
+  - **《异环》**：BWIKI 异环（`wiki.biligame.com/yh`）、GameKee 异环、`Prydwen.gg`
+- 相关游戏立绘、图标、角色名称及设定知识产权分别归 **库洛游戏（KURO GAMES）**、**米哈游（miHoYo / HoYoverse）**、**鹰角网络（Hypergryph）**、**完美世界 / Hotta Studio** 及各社区原作者所有。攻略数值与配队建议仅供参考，本项目仅限个人学习、技术研究与非商业交流使用，请勿用于高频恶意爬取或侵犯原版权方权益的用途，如有侵权请联系删除。

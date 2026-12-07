@@ -76,11 +76,12 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             png_icon = load_game_icon_data_uri("zzz", "绝区零", icon_filename="zzz.png", game_icons_dir=icons_dir)
             self.assertTrue(png_icon.startswith("data:image/png;base64,"))
 
-            # 验证内置三款游戏官方图标文件均存在且返回 PNG Data URI
+            # 验证内置四款游戏官方图标文件均存在且返回 PNG Data URI
             for gid, gname in (
                 ("wuthering_waves", "鸣潮"),
                 ("zzz", "绝区零"),
                 ("endfield", "明日方舟：终末地"),
+                ("nte", "异环"),
             ):
                 icon_file = ROOT_DIR / "assets" / "game_icons" / f"{gid}.png"
                 self.assertTrue(icon_file.is_file() and icon_file.stat().st_size > 0, f"缺少游戏图标: {icon_file}")
@@ -105,6 +106,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertIn("鸣潮", html_str)
             self.assertIn("绝区零", html_str)
             self.assertIn("明日方舟：终末地", html_str)
+            self.assertIn("异环", html_str)
             self.assertIn("已订阅推送", html_str)
             self.assertIn("data:image/png;base64,", html_str)
             self.assertIn("/CARD &amp; /一图流", html_str)
@@ -146,7 +148,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             st, _, body, _ = dispatch_api_request("/games", runtime_paths=paths)
             self.assertEqual(st, HTTPStatus.OK)
             games_data = json.loads(body.decode("utf-8"))["games"]
-            self.assertEqual([g["game_id"] for g in games_data], ["wuthering_waves", "zzz", "endfield"])
+            self.assertEqual([g["game_id"] for g in games_data], ["wuthering_waves", "zzz", "endfield", "nte"])
             self.assertEqual(games_data[1]["cards_count"], 1)
 
             # GET /health
@@ -154,7 +156,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.3.0")
+            self.assertEqual(health["version"], "v2.4.0")
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 

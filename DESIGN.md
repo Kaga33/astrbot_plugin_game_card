@@ -31,13 +31,14 @@
 - `.weapon-primary` + `.weapon-alts-grid`：首推武器全宽大卡配动态列数（`.cols-1` / `.cols-2` / `.cols-3`）替代网格（用户确认）。
 - `.two-col`：左侧 `.skill-grid` 技能加点与手法，右侧 `.gauge-grid` 毕业参考面板（Agent 推断）。
 - `.team-list` / `.team-card`（去内套盒 `.avatar-strip`）与 `.bag-grid`（7 列材料网格）（Agent 推断）。
-- **分游戏图标滤镜约定**：《鸣潮》`.chain-node-icon` / `.skill-icon` 需 `invert(1)` 反色；《绝区零》与《终末地》保持原生亮显滤镜，不加 `invert(1)`（Agent 推断）。
+- **分游戏图标滤镜约定**：《鸣潮》`.chain-node-icon` / `.skill-icon` 需 `invert(1)` 反色；《绝区零》、《终末地》与《异环》保持原生亮显滤镜，不加 `invert(1)`（Agent 推断）。
 
 ## 样板页面
 
 - `templates/card_ww.html`：已按本规范完成（用户确认）。
 - `templates/card_zzz.html`：已按本规范完成（Agent 推断）。
 - `templates/card_endfield.html`：已按本规范完成（Agent 推断）。
+- `templates/card_nte.html`：已按本规范完成（Agent 推断）。
 
 ## 用户取舍
 
@@ -47,7 +48,7 @@
 
 - 禁止在改动模板时修改后端抓取逻辑、重命名模板变量或删减数据字段（用户确认）。
 - 禁止在《鸣潮》顶部徽章区添加 `damage_type` 标签（用户确认）。
-- 禁止在《绝区零》《终末地》彩色影画/技能图标上误加 `invert(1)`（Agent 推断）。
+- 禁止在《绝区零》《终末地》《异环》彩色影画/技能/属性图标上误加 `invert(1)`（Agent 推断）。
 - 禁止新增 `< 11px` 的可见正文或说明文字（用户确认）。
 
 ## 待迁移

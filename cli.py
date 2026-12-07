@@ -4,6 +4,7 @@
   python cli.py 今汐                       # 获取或按需生成《鸣潮》「今汐」一图流卡片
   python cli.py 星见雅 --game zzz          # 获取或按需生成《绝区零》「星见雅」一图流卡片
   python cli.py 佩丽卡 --game endfield     # 获取或按需生成《明日方舟：终末地》「佩丽卡」卡片
+  python cli.py 娜娜莉 --game nte          # 获取或按需生成《异环》「娜娜莉」一图流卡片
   python cli.py 光主 --refresh             # 使用本地 JSON 重新渲染最新卡片
   python cli.py --game endfield --probe    # 阶段一：纯 HTTP 轻量探测角色目录
   python cli.py --game zzz --sync --limit 2
@@ -42,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--game",
         default=DEFAULT_GAME_ID,
-        help="目标游戏 ID 或别名（默认 wuthering_waves，支持鸣潮/ww/mc、绝区零/zzz/绝、终末地/zmd/endfield 等）",
+        help="目标游戏 ID 或别名（默认 wuthering_waves，支持鸣潮/ww/mc、绝区零/zzz/绝、终末地/zmd/endfield、异环/yh/nte 等）",
     )
     parser.add_argument(
         "--probe",

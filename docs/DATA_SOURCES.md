@@ -131,7 +131,35 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 ---
 
-## 5. 实测验证汇总表（2026-12-02）
+## 5. 《异环》(`nte`)
+
+### 5.1 Layer A 主力：BWIKI 异环 MediaWiki API（已验证 `200 OK`）
+
+- **目录探测（阶段一）**：
+  - `GET https://wiki.biligame.com/yh/api.php?action=query&generator=categorymembers&gcmtitle=Category:角色&gcmlimit=100&prop=revisions&rvprop=ids|timestamp&format=json`（需过滤 `ns != 0` 及标题包含 `:` 或以 `创建`/`测试`/`模板`/`预设` 开头的非角色维护页）。
+  - `GET https://wiki.biligame.com/yh/api.php?action=parse&page=角色图鉴&prop=text&format=json`（解析 `<tr class="divsort" data-param1=...>`，提取稀有度 `S/A`、定位、异能属性、战斗类型标签与头像）。
+- **弧盘与卡带词典索引（已验证 `200 OK`）**：
+  - `action=parse&page=弧盘图鉴&prop=text&format=json`（提取 47 把中文弧盘，`S/A/B`、适配类型、效果简述，清洗 `文件:*.png ` 脏前缀）。
+  - `action=parse&page=卡带图鉴&prop=text&format=json` + 单次 `action=query&titles=<卡带1>|<卡带2>|...&prop=revisions&rvprop=content&format=json`（提取全量卡带 `|TAG=` 英文名与 2/4 件套中文描述，将残留 `Nova`/`Stain`/`Remora` 映射为 `黯星`/`侵染`/`延滞`）。
+- **单角色详情（单次合并请求）**：
+  - `GET https://wiki.biligame.com/yh/api.php?action=parse&page=<角色名>&prop=wikitext|text&format=json`（提取 `{{角色图鉴|...}}` 档案、技能、最高四维与立绘/小图标直链）。
+- **频控约束**：共享 `core.bwiki.wait_bwiki_slot`（间隔 **≥1.6s**）与 `567`/`429` 退避。
+
+### 5.2 Layer A 增强：GameKee 异环 WIKI JSON API（已验证 `200 OK`）
+
+- **目录树**：`GET https://www.gamekee.com/v1/wiki/entry`（Header `game-alias: yh`、`game-id: 50442`、`Referer: https://www.gamekee.com/yh/`），映射自机角色与卡带 `content_id`（`零（女主）`/`零（男主）` 归并至 `异能者·零`）。
+- **详情文本**：`GET https://www.gamekee.com/v1/content/detail/{content_id}`，解析 `content_json` 中的 `skill-info`（`常规技能`中文名、`觉醒效果` 1~6 觉中文标题与描述、`共鸣效果` 3/6 觉加成），并补齐 BWIKI 缺失的 `迪亚波罗斯` 卡带效果。
+- **已知避坑**：`cdnimg-v2.gamekee.com` 图片直链对非浏览器请求返回 `HTTP 567`，故仅消费 GameKee JSON 文本字段，图片资产统一从 `cdn.prydwen.gg` 与 `patchwiki.biligame.com` 本地化。
+
+### 5.3 Layer B 结构化攻略主力：Prydwen NTE（已验证 `200 OK`）
+
+- **目录页**：`GET https://www.prydwen.gg/neverness-to-everness/tier-list`（回退 `/characters`，解析 RSC 角色数组并过滤 `is_upcoming=True` 未实装角色）。
+- **弧盘目录**：`GET https://www.prydwen.gg/neverness-to-everness/arcs`（提取全量 53 把弧盘攻击力、副词条数值与 `id`）。
+- **角色详情页**：`GET https://www.prydwen.gg/neverness-to-everness/characters/<slug>`（App Router RSC 载荷，含 `arcRecs`、`setRecs`、`statsRecs`、`skillPriority`、`dupeCalcs`、`teams`、`synergies`、`endgame_stats` 与 `console` 驱动特化），资源来自 `cdn.prydwen.gg/images/nte/`。
+
+---
+
+## 6. 实测验证汇总表（2026-12-07）
 
 | 游戏 | 数据源 | 角色/层级 | HTTP 状态 | 关键限制 / 备注 |
 | :--- | :--- | :--- | :--- | :--- |
@@ -146,3 +174,6 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 | `endfield` | `www.prydwen.gg/arknights-endfield/characters/<slug>` | Layer B 攻略 | `200 OK` | 注意路径为 `/arknights-endfield/`，App Router SSR |
 | `endfield` | `zonai.skland.com/.../catalog` | 已淘汰 | `401` | 需鉴权，不符合免登录原则 |
 | `endfield` | `endfield.huijiwiki.com/api.php` | 已淘汰 | `403` | 被屏蔽，暂不接入 |
+| `nte` | `wiki.biligame.com/yh/api.php` | Layer A 主力 | `200 OK` | `{{角色图鉴}}` 模板 + 弧盘/卡带词典，需 ≥1.6s 防 `567` |
+| `nte` | `www.gamekee.com/v1/wiki/entry` & `/v1/content/detail/{id}` | Layer A 增强 | `200 OK` | 消费 `content_json` 1~6 觉中文与卡带文案（不直拉其图床 CDN） |
+| `nte` | `www.prydwen.gg/neverness-to-everness/characters/<slug>` | Layer B 攻略 | `200 OK` | App Router RSC 载荷，过滤 `is_upcoming` 未实装角色 |

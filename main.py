@@ -89,7 +89,7 @@ _LEADING_TAG_PREFIX_PATTERN = r"(?:\s*[\[【][^\]】]{1,64}[\]】])*"
 _LEADING_TAG_PREFIX_RE = re.compile(rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*")
 _CMD_BOUNDARY = r"(?:^|(?<=[\s\]】)）>:：/!！.]))(?:[/!！.]?\s*)?"
 _YITULIU_CMD_PATTERN = re.compile(rf"{_CMD_BOUNDARY}一图流(?:\s+|$)")
-_FALLBACK_GAME_TOKENS = ("鸣潮", "mc", "ww", "绝区零", "zzz", "终末地", "zmd", "endfield")
+_FALLBACK_GAME_TOKENS = ("鸣潮", "mc", "ww", "绝区零", "zzz", "终末地", "zmd", "endfield", "异环", "yh", "nte")
 
 
 def _build_multi_query_pattern(adapters: Sequence[Any] | None = None) -> re.Pattern[str]:

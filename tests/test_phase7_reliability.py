@@ -92,7 +92,7 @@ sys.meta_path.insert(0, _BlockPkgs())
 
 core = importlib.import_module("core")
 adapters = core.discover_adapters(refresh=True)
-assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield"], adapters
+assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield", "nte"], adapters
 
 with tempfile.TemporaryDirectory() as tmp:
     data_dir = Path(tmp) / "plugin_data"
@@ -561,7 +561,7 @@ with tempfile.TemporaryDirectory() as tmp:
         with tempfile.TemporaryDirectory() as tmp:
             paths = RuntimePaths.from_data_dir(tmp)
             paths.ensure_dirs()
-            for gid in ("wuthering_waves", "zzz", "endfield"):
+            for gid in ("wuthering_waves", "zzz", "endfield", "nte"):
                 gp = paths.for_game(gid)
                 gp.ensure_dirs()
                 (gp.chars_dir / "坏数据.json").write_text("{broken-json", encoding="utf-8")
@@ -572,7 +572,7 @@ with tempfile.TemporaryDirectory() as tmp:
             fake_pw_mod = mock.MagicMock(sync_playwright=mock.MagicMock(return_value=fake_pw_cm))
 
             with mock.patch.dict(sys.modules, {"playwright": mock.MagicMock(), "playwright.sync_api": fake_pw_mod}):
-                for gid in ("wuthering_waves", "zzz", "endfield"):
+                for gid in ("wuthering_waves", "zzz", "endfield", "nte"):
                     adapter = get_adapter(gid)
                     stats = adapter.sync_all(render_only=True, data_dir=paths.data_dir)
                     self.assertEqual(stats["failed"], 1)

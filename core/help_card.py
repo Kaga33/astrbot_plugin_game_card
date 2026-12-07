@@ -34,6 +34,7 @@ _SAMPLE_CHARACTER_BY_GAME: dict[str, str] = {
     "wuthering_waves": "鸣潮 长离 一图流",
     "zzz": "绝区零 星见雅 一图流",
     "endfield": "终末地 佩丽卡 一图流",
+    "nte": "异环 娜娜莉 一图流",
 }
 
 _FALLBACK_LOGO_SVG = (
@@ -145,7 +146,7 @@ def _build_command_groups() -> list[dict[str, Any]]:
             "items": [
                 {
                     "usage": "<游戏> <角色> 一图流",
-                    "desc": "自然语言触发，如「鸣潮长离一图流」「绝区零雅一图流」「终末地莱万汀一图流」。",
+                    "desc": "自然语言触发，如「鸣潮长离一图流」「绝区零雅一图流」「终末地莱万汀一图流」「异环娜娜莉一图流」。",
                 },
                 {
                     "usage": "/card <游戏> <角色>",

@@ -298,16 +298,16 @@ class TestPhase4Scheduler(unittest.TestCase):
 
         # all / 全部
         res_all = parse_subscription_targets("all", adapters=adapters)
-        self.assertEqual(res_all.game_ids, ["wuthering_waves", "zzz", "endfield"])
+        self.assertEqual(res_all.game_ids, ["wuthering_waves", "zzz", "endfield", "nte"])
         self.assertTrue(res_all.is_all)
 
         # 逗号/顿号/空格混合 & 别名归一化
-        res_mix = parse_subscription_targets("mc, 绝区零、zmd", adapters=adapters)
-        self.assertEqual(res_mix.game_ids, ["wuthering_waves", "zzz", "endfield"])
+        res_mix = parse_subscription_targets("mc, 绝区零、zmd, yh", adapters=adapters)
+        self.assertEqual(res_mix.game_ids, ["wuthering_waves", "zzz", "endfield", "nte"])
 
         # 无空格连写切分
-        res_concat = parse_subscription_targets("鸣潮绝区零终末地", adapters=adapters)
-        self.assertEqual(res_concat.game_ids, ["wuthering_waves", "zzz", "endfield"])
+        res_concat = parse_subscription_targets("鸣潮绝区零终末地异环", adapters=adapters)
+        self.assertEqual(res_concat.game_ids, ["wuthering_waves", "zzz", "endfield", "nte"])
         self.assertEqual(res_concat.unknown_tokens, [])
 
         # 未启用游戏与未知 token 隔离

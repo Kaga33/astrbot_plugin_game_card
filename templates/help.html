@@ -197,6 +197,9 @@
     grid-template-columns: repeat(3, 1fr);
     gap: 12px;
   }
+  .games-grid.cols-2 {
+    grid-template-columns: repeat(2, 1fr);
+  }
 
   .game-card {
     background: var(--bg-card);
@@ -527,7 +530,7 @@
       <span class="sec-code">SUPPORTED GAMES // {{ games | length }} TITLES</span>
     </div>
 
-    <div class="games-grid">
+    <div class="games-grid {% if games|length in (2, 4) %}cols-2{% endif %}">
       {% for g in games %}
       <div class="game-card" style="--g-rgb: {{ g.theme_rgb }};">
         <div class="game-head">
@@ -612,7 +615,7 @@
 
 {% block footer %}
   <footer class="footer">
-    <span>SOURCES: KURO WIKI // MIHOYO OBC &amp; HOYOWIKI // BWIKI // PRYDWEN</span>
+    <span>SOURCES: KURO WIKI // MIHOYO OBC &amp; HOYOWIKI // BWIKI // GAMEKEE // PRYDWEN</span>
     <span>REPO: Kaga33/{{ plugin_name | default('astrbot_plugin_game_card') }}</span>
   </footer>
 {% endblock %}
