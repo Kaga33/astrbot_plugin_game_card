@@ -116,6 +116,40 @@ def _scan_fields_for_leaks(
                 issues.append(key)
 
 
+def nte_guide_gaps(data: dict[str, Any]) -> list[str]:
+    """国服先行档案转正与旧卡保护使用同一份检查，不依赖新目录是否还带有公告。"""
+    gaps = []
+    ch = data.get("character") or {}
+    if not (data.get("skills") or {}).get("priority_text"):
+        gaps.append("skill_priority")
+    arcs = [a for a in (data.get("arcs") or {}).get("items") or [] if isinstance(a, dict) and a.get("name")]
+    if not arcs:
+        gaps.append("arc_recommendation")
+    sets = (data.get("cartridges") or {}).get("sets") or []
+    if not any(isinstance(item, dict) and item.get("name") for item in sets):
+        gaps.append("cartridge_set")
+    # 首推自身的 100%、属性中的百分数、纯文字标签不能充当对比测算。
+    measured = any(
+        re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?%", str(node.get("gain_badge") or ""))
+        for node in ch.get("awakenings") or [] if isinstance(node, dict)
+    )
+    if not measured and not any(
+        a["name"] != arcs[0]["name"] and type(a.get("comparison_pct")) in (float, int)
+        and 0 < a["comparison_pct"] < float("inf") for a in arcs[1:]
+    ):
+        gaps.append("comparison")
+    for team in (data.get("teams") or {}).get("items") or []:
+        rows = team.get("members") if isinstance(team, dict) else None
+        if not isinstance(rows, list) or len(rows) != 4:
+            continue
+        members = {m["name"] for m in rows if isinstance(m, dict) and m.get("name")}
+        if len(members) == 4 and ch.get("name") in members:
+            break
+    else:
+        gaps.append("full_team")
+    return gaps
+
+
 def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
     """校验角色卡片结构化数据是否存在降级、英文泄漏或关键详情缺失，返回问题列表。"""
     if not isinstance(char_json, dict) or not char_json:
@@ -285,12 +319,16 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
 
     elif gid == "nte":
         ch = char_json.get("character") or {}
+        sk = char_json.get("skills") or {}
+        checks.append(("skill_advice", sk.get("advice")))
+        checks.append(("skill_rotation", sk.get("rotation")))
         if isinstance(ch, dict):
             for aw in ch.get("awakenings") or []:
                 if not isinstance(aw, dict):
                     continue
                 checks.append(("awakening_title", aw.get("title")))
                 checks.append(("awakening_summary", aw.get("summary")))
+                checks.append(("awakening_brief", aw.get("brief")))
             if ch.get("resonance_note"):
                 checks.append(("resonance_note", ch.get("resonance_note")))
 
@@ -310,6 +348,7 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
 
         carts = char_json.get("cartridges") or {}
         if isinstance(carts, dict):
+            checks.append(("cartridge_note", carts.get("note")))
             for cs in carts.get("sets") or []:
                 if not isinstance(cs, dict):
                     continue

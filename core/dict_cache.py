@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .aliases import safe_filename
-from .quality import evaluate_card_quality, has_profile_mismatch
+from .quality import evaluate_card_quality, has_profile_mismatch, nte_guide_gaps
 
 
 def is_retryable_http_error(exc: Exception) -> bool:
@@ -171,6 +171,20 @@ def _profile_coverage(data: dict[str, Any], *, compare_counts: bool = True) -> d
     return counts
 
 
+def _nte_complete_icons(data: dict[str, Any]) -> set[str]:
+    """阵容和装备可能调整，只比较是否全员有图，不要求候选数量固定。"""
+    members = [m for team in (data.get("teams") or {}).get("items") or [] if isinstance(team, dict)
+               for m in team.get("members") or []]
+    groups = {
+        "teammates": (members, "avatar_local"),
+        "arcs": ((data.get("arcs") or {}).get("items"), "icon_local"),
+        "sets": ((data.get("cartridges") or {}).get("sets"), "icon_local"),
+        "passives": ((data.get("skills") or {}).get("passives"), "icon_local"),
+    }
+    return {key for key, (items, icon) in groups.items()
+            if items and all(isinstance(item, dict) and item.get(icon) for item in items)}
+
+
 def _unchanged_legacy_materials(old: dict[str, Any], new: dict[str, Any], group: str) -> bool:
     """ZZZ v2 从未区分已知部分和完整清单。只接受逐项可证明无损的标注更新。"""
     if ((old.get("meta") or {}).get("schema_version") != 2
@@ -225,12 +239,16 @@ def card_regressions(
     if (gid == "nte" and new_meta.get("nte_rate_pending")
             and "异环信息站" in (old_meta.get("profile_sources") or [])):
         reasons.append("coverage_lost:awakening_rate")
-    if (gid == "nte" and new_meta.get("guide_pending") and not old_meta.get("guide_pending")
+    if (gid == "nte" and not old_meta.get("guide_pending")
+            and (new_meta.get("guide_pending") or (old_meta.get("cn_guide") and nte_guide_gaps(new_json)))
             and (old_json.get("skills") or {}).get("priority_text")
             and (old_json.get("arcs") or {}).get("items")
             and (old_json.get("cartridges") or {}).get("sets")
             and (old_json.get("teams") or {}).get("items")):
         reasons.append("coverage_lost:guide")
+    if gid == "nte" and old_meta.get("cn_guide"):
+        for key in sorted(_nte_complete_icons(old_json) - _nte_complete_icons(new_json)):
+            reasons.append(f"coverage_lost:icons:{key}")
     old_rev, new_rev = old_meta.get("catalog_update_at"), new_meta.get("catalog_update_at")
     compare_counts = not (old_rev and new_rev and old_rev != new_rev)
     old_coverage = _profile_coverage(old_json, compare_counts=compare_counts)

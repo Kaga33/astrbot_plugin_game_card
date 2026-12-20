@@ -29,6 +29,7 @@ from ...dict_cache import (
 )
 from ...paths import GameRuntimePaths
 from ...quality import detect_english_leak, evaluate_card_quality, has_cjk
+from . import cn_guide, everness
 from .profile import BASE_URL as NTE_DB_URL, SKILL_SLOTS
 from .station import STATION
 
@@ -161,14 +162,24 @@ def http_get_text(
     headers: dict[str, str] | None = None,
     proxy: str | None = None,
     timeout: float = 20.0,
+    body: bytes | None = None,
+    max_bytes: int | None = None,
+    cookie_jar=None,
 ) -> str:
     hdrs = {"User-Agent": DEFAULT_UA}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
+    req = urllib.request.Request(url, data=body, headers=hdrs)
     opener = build_opener(proxy)
+    if cookie_jar is not None:
+        opener.add_handler(urllib.request.HTTPCookieProcessor(cookie_jar))
     with opener.open(req, timeout=timeout) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        if max_bytes is None:
+            return resp.read().decode("utf-8", errors="replace")
+        payload = resp.read(max_bytes + 1)
+        if len(payload) > max_bytes:
+            raise ValueError("公开数据超过长度限制")
+        return payload.decode("utf-8")
 
 
 def bwiki_get_json(
@@ -1457,6 +1468,8 @@ def _resolve_char_info(
 
 
 def _asset_referer(url: str) -> str:
+    if url.startswith(everness.ASSETS):
+        return everness.SITE + "/"
     if url.startswith(STATION + "/"):
         return STATION + "/"
     if url.startswith(NTE_DB_URL + "/"):
@@ -1564,6 +1577,7 @@ def assemble_nte_character(
     terms: dict[str, Any],
     *,
     profile: dict[str, Any] | None = None,
+    domestic_guide: dict[str, Any] | None = None,
     lookup_arc: Callable[[str, str], dict] | None = None,
     template_hash: str = "",
     catalog_update_at: str = "",
@@ -1635,8 +1649,8 @@ def assemble_nte_character(
     p_name = (dicts.get("char_en_to_zh") or {}).get(norm_token(p_char.get("slug") or ""))
     if p_name and p_name != char_name:
         raise ValueError("Prydwen 角色与目录不一致")
-    if p_char.get("is_upcoming"):
-        # 国服已实装但国际服仍在预告时，详情仅供取同一角色的立绘和基础标识。
+    if p_char.get("is_upcoming") or domestic_guide:
+        # 只保留同一角色的立绘和基础标识，不拼接两套独立测算的推荐和百分比。
         prydwen_data = {"character": p_char}
 
     # 稀有度 (S=5 / A=4)
@@ -1659,11 +1673,11 @@ def assemble_nte_character(
     role = (tags[0] if tags else "") or bwiki_detail.get("role") or catalog_char.get("role") or ""
     if not role and p_role_en:
         role = (terms.get("roles") or {}).get(p_role_en, "")
-    arc_compat = profile.get("arc_compat") or bwiki_detail.get("arc_compat") or ""
+    arc_compat = profile.get("arc_compat") or (domestic_guide or {}).get("arc_class") or bwiki_detail.get("arc_compat") or ""
     if not arc_compat and p_char.get("arcCompatibility"):
         arc_compat = (terms.get("arc_classes") or {}).get(str(p_char["arcCompatibility"]), "")
 
-    version = str(profile.get("version") or p_char.get("release_patch") or "").strip()
+    version = str(profile.get("version") or (domestic_guide or {}).get("version") or p_char.get("release_patch") or "").strip()
     en_name = str(profile.get("en_name") or p_char.get("name") or "").upper()
     if not en_name:
         for k, zh in (terms.get("character_overrides") or {}).items():
@@ -2016,7 +2030,9 @@ def assemble_nte_character(
     main_stats_list = _stats("console_main")
     sub_stats_list = _stats("subs_priority")
 
-    console_spec = translate_console_spec(p_char.get("console"), terms)
+    console_spec = profile.get("console_spec") or translate_console_spec(
+        p_char.get("console") if not p_char.get("is_upcoming") else None, terms,
+    )
 
     # 4 人异能环合配队方案
     global_chars_by_slug = {
@@ -2093,6 +2109,11 @@ def assemble_nte_character(
         if syn_slugs:
             _add_team([char_name, *syn_slugs[:3]], "协同角色")
 
+    cn_sections = cn_guide.build_sections(
+        domestic_guide, dicts, terms, nodes=awakenings, skills=skill_priority, avatar_url=avatar_url,
+        lookup_arc=lookup_arc, bind=_bind_asset,
+    ) if domestic_guide else {}
+
     # 备选图也要按自己的 URL 记录指纹。已有旧文件时主图仍可能下载失败。
     localizer.flush(save_manifest=(url_manifest is None))
     for target, field, primary, fallback, rel_path in fallbacks:
@@ -2113,12 +2134,14 @@ def assemble_nte_character(
             "profile_sources": [label for label, used in (
                 ("异环官网", catalog_char.get("cn_notice")),
                 ("NTE DB", profile and (not profile.get("station") or profile.get("arc_icon"))),
-                ("异环信息站", profile.get("station") or profile.get("rate_source")),
-                ("BWIKI", bwiki_detail or (carts_by_name and cart_sets)),
+                ("异环信息站", profile.get("station") or profile.get("station_supplement") or profile.get("rate_source")),
+                ("Everness", profile.get("everness_id")),
+                ("BWIKI", bwiki_detail or (carts_by_name and (cart_sets or domestic_guide))),
                 ("GAMEKEE", gamekee_detail), ("PRYDWEN", prydwen_data),
             ) if used],
             **({"nte_rate_pending": True} if profile.get("rate_pending") else {}),
             **({"cn_notice": catalog_char["cn_notice"]} if catalog_char.get("cn_notice") else {}),
+            **({"everness_id": profile["everness_id"]} if profile.get("everness_id") else {}),
         },
         "character": {
             "name": char_name,
@@ -2174,6 +2197,20 @@ def assemble_nte_character(
         "materials": materials,
     }
 
+    for section, fields in cn_sections.items():
+        card_json[section].update(fields)
+    if catalog_char.get("cn_notice"):
+        card_json["meta"]["cn_guide_revision"] = cn_guide.revision(char_name)
+    if domestic_guide and game_paths:
+        # 角色自己的头像不能证明队友素材可用。整组缺失时继续补查，单个装饰图缺失不触发反复联网。
+        groups = (skill_priority, awakenings, card_json["arcs"]["items"], card_json["cartridges"]["sets"])
+        missing_team = any(
+            not any(m.get("avatar_local") for m in team["members"] if m["name"] != char_name)
+            for team in card_json["teams"]["items"]
+        )
+        if (not grad_items or not char_assets.get("portrait_local") or missing_team
+                or any(not any(row.get("icon_local") for row in group) for group in groups)):
+            card_json["meta"]["cn_assets_pending"] = True
     quality_issues = evaluate_card_quality("nte", card_json)
     card_json["meta"]["quality_issues"] = quality_issues
     card_json["meta"]["degraded"] = bool(quality_issues)
@@ -2189,11 +2226,13 @@ def build_nte_kb_markdown(card_json: dict[str, Any]) -> str:
     sk = card_json.get("skills") or {}
     ct = card_json.get("cartridges") or {}
     tm = card_json.get("teams") or {}
+    meta = card_json.get("meta") or {}
+    guide = meta.get("cn_guide") or {}
 
     lines = [
         f"# {ch.get('name', '')}（异环角色一图流）",
         "",
-        "国服角色档案 · 攻略资料待补全" if (card_json.get("meta") or {}).get("guide_pending") else "",
+        "国服角色档案 · 攻略资料待补全" if meta.get("guide_pending") else "",
         f"- **稀有度**：{ch['rarity_grade']}级" if ch.get("rarity_grade") else "",
         f"- **异能属性**：{ch.get('element', '')}",
         f"- **战斗定位 / 弧盘适配**：{ch.get('role', '')} / {ch.get('arc_compat', '')}",
@@ -2207,21 +2246,46 @@ def build_nte_kb_markdown(card_json: dict[str, Any]) -> str:
     if ch.get("resonance_note"):
         lines.append(f"- **共鸣加成**：{ch.get('resonance_note')}")
 
+    bench = guide.get("benchmark")
+    if bench:
+        lineup = "、".join(f"{n}（{r}，{a}）" for n, r, a in zip(bench["team"], bench["roles"], bench["arcs"]))
+        collapse = "计入" if bench["include_collapse"] else "未计入"
+        lines.extend([
+            "", "### 觉醒测算条件",
+            f"- 异环战力云 V{bench['version']}，每轮 {bench['cycle']} 秒，{collapse}倾陷估算。",
+            f"- 全员 {bench['level']} 级，弧盘混频 {bench['arc_rank']}。{lineup}。",
+            f"- {ch['name']}携带{bench['set']}，主词条选{bench['main_stat']}。",
+            f"- 零觉队伍秒伤 {bench['baseline']:,.2f}。每次仅开启一个节点，未计入生存收益和额外共鸣。",
+            "- 单项模拟队伍秒伤为 " + "、".join(
+                f"{r['number']}觉 {r['dps']:,.2f}" for r in bench["nodes"]
+            ) + "。",
+        ])
     if arcs.get("items"):
         lines.extend(["", "## 弧盘推荐", f"- 推荐顺序：{arcs.get('order_text', '')}"])
+        if arcs.get("note"):
+            lines.append("- " + arcs["note"])
     for a in arcs.get("items") or []:
-        lines.append(f"- **{a.get('name')}**（{a.get('tier', '')}）：{a.get('main_stat', '')} | {a.get('note', '')}")
+        attack = f"满级攻击 {a['atk_max']} · " if a.get("atk_max") else ""
+        lines.append(f"- **{a.get('name')}**（{a.get('tier', '')}）{attack}{a.get('main_stat', '')} | {a.get('note', '')}")
 
     if sk.get("priority_text"):
         lines.extend(["", "## 技能加点", f"- 加点优先级：{sk['priority_text']}"])
     elif sk.get("priority") or sk.get("passives") or sk.get("trait_summary"):
         lines.extend(["", "## 异能技能说明"])
+    if sk.get("advice"):
+        lines.append("- " + sk["advice"])
+    if sk.get("rotation"):
+        lines.append("- **推荐手法** " + sk["rotation"])
     for skill in (sk.get("priority") or []) + (sk.get("passives") or []):
         label = " · ".join(x for x in (skill.get("slot", "被动"), skill.get("name"), skill.get("level_target")) if x)
         lines.append(f"- **{label}** {skill.get('summary', '')}".rstrip())
     if sk.get("trait_summary"):
         lines.append(f"- 核心特性 **{sk.get('trait_name', '')}**：{sk.get('trait_summary')}")
 
+    stats = (card_json.get("graduation_stats") or {}).get("items") or []
+    if stats:
+        lines.extend(["", "## 面板参考"])
+        lines.extend(f"- {s['label']} {s['value']} {s.get('sub', '')}".rstrip() for s in stats)
     if ct.get("sets") or ct.get("main_stats") or ct.get("sub_stats"):
         lines.extend(["", "## 空幕卡带与词条"])
     for cs in ct.get("sets") or []:
@@ -2230,6 +2294,11 @@ def build_nte_kb_markdown(card_json: dict[str, Any]) -> str:
         lines.append("- 空幕主词条：" + " > ".join(ct["main_stats"]))
     if ct.get("sub_stats"):
         lines.append("- 空幕副词条：" + " > ".join(ct["sub_stats"]))
+    if ct.get("note"):
+        lines.append("- " + ct["note"])
+    if ct.get("console_spec"):
+        spec = ct["console_spec"]
+        lines.append(f"- **{spec.get('title', '')}** {spec.get('effect', '')}")
 
     if tm.get("items"):
         lines.extend(["", "## 4 人异能环合配队"])
@@ -2242,4 +2311,9 @@ def build_nte_kb_markdown(card_json: dict[str, Any]) -> str:
             lines.extend(["", f"## {title}", materials.get(f"{key}_note", "")])
             lines.extend(f"- {material['name']} × {material['count']}" for material in materials[key])
 
+    if guide.get("references"):
+        lines.extend(["", "## 国服攻略出处", f"国服 {guide['version']}，复核于 {guide['checked']}。"])
+        lines.extend(f"- [{ref['label']}]({ref['url']})" for ref in guide["references"])
+        if meta.get("overrides_applied"):
+            lines.append("已应用本地修订。以上来源仅对应修订前的资料。")
     return "\n".join(lines).strip() + "\n"

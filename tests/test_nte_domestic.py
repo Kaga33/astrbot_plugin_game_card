@@ -148,6 +148,13 @@ class TestNteDomestic(unittest.TestCase):
         self.assertEqual(fetch_station_profile("妮夏", get, proxy=None, cache_dir=self.cache), profile)
         self.assertFalse(fetch_station_profile("绘莉", get, proxy=None, cache_dir=self.cache))
 
+    def test_console_spec_stays_in_the_matching_section(self):
+        page = _station() + "<h3>空幕特性</h3><p>每装配一个Ⅱ型驱动，使攻击力增加7.5%。</p>"
+        spec = parse_station_profile(page, "妮夏")["console_spec"]
+        self.assertEqual(spec, {"title": "Ⅱ型驱动特化", "effect": "每装配一个Ⅱ型驱动，使攻击力增加7.5%。"})
+        self.assertNotIn("console_spec", parse_station_profile(page.replace("空幕特性", "其他内容"), "妮夏"))
+        self.assertNotIn("console_spec", parse_station_profile(page.replace("7.5%", "待补"), "妮夏"))
+
     def _sync_profile(self, detail, catalog=UPCOMING):
         with (
             patch.dict("sys.modules", {"playwright.sync_api": MagicMock()}),

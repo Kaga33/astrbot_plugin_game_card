@@ -94,6 +94,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             "docs/preview_zzz_robin.jpg",
             "docs/preview_endfield_kay.jpg",
             "docs/preview_nte_zankou.jpg",
+            "docs/preview_nte_nitsa.jpg",
+            "docs/preview_nte_nitsa_guide.jpg",
             "docs/preview_help.jpg",
         ):
             self.assertIn(img_rel, readme_text)

@@ -309,6 +309,21 @@ class NteProfiles:
             lookup_rate=lambda node, title, rule: self._rate(cid, name, node, title, rule),
         )
 
+    def teammate_icons(self) -> dict[str, str]:
+        """只用已加载的简中目录核实队友。无需国际服建档，不给阶段一新增条目。"""
+        locale = self.tables.get("locales/zh-CN") or {}
+        entries = (self.tables.get("core/characters") or {}).get("characters") or []
+        found: dict[str, list[str]] = {}
+        for row in entries:
+            if not isinstance(row, dict) or row.get("implementationStatusRaw") != "implemented":
+                continue
+            name, cid = _zh(row.get("name"), locale), row.get("id")
+            if not name or not isinstance(cid, str) or not cid.isdigit():
+                continue
+            url = _asset(row.get("likeabilityIcon"), "characters/likeability", stem=cid)
+            found.setdefault(name, []).append(url)
+        return {name: icons[0] for name, icons in found.items() if len(icons) == 1 and icons[0]}
+
     def arc_class_icon(self, label: str) -> str:
         """未有推荐弧盘时，从已知类型取唯一图标，不借用其他角色的装备推荐。"""
         locale = self.tables.get("locales/zh-CN") or {}
@@ -334,6 +349,9 @@ class NteProfiles:
             "icon_url": _asset(item.get("icon"), "forks/icons"),
             "class_icon": _asset(item.get("forkTypeIcon"), "forks/types"),
         }
+        if not level:
+            # 国服对比表已单独复核效果，只取索引中的图标，不请求每把弧盘的完整详情。
+            return result
 
         def valid(data: dict) -> bool:
             fork = data.get("fork") or {}

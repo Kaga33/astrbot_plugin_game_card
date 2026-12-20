@@ -97,6 +97,10 @@ class BaseGameAdapter(ABC):
         """旧版资料确有缺口时由适配器标记，不能只因样式变化请求网络。"""
         return False
 
+    def profile_check_is_current(self, char_json: dict[str, Any]) -> bool:
+        """仅当命中角色的内置资料发生变化时，允许跳过旧资料的补查冷却。"""
+        return True
+
     def cached_card_state(self, game_paths: GameRuntimePaths, card_path: Path) -> CachedCardState:
         """只检查命中 PNG 的同名 JSON，绝不模糊匹配第二个角色或扫描全库。"""
         path = game_paths.chars_dir / f"{card_path.stem}.json"
@@ -118,6 +122,7 @@ class BaseGameAdapter(ABC):
                 needs_profile=self.needs_profile_update(data),
                 profile_checked_recently=(
                     isinstance(checked, (int, float)) and 0 <= time.time() - checked < 4 * 3600
+                    and self.profile_check_is_current(data)
                 ),
             )
         except (OSError, ValueError, TypeError, AttributeError):

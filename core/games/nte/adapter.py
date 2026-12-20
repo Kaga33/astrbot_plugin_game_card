@@ -12,7 +12,7 @@ from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, get_runtime_paths
-from ...quality import evaluate_card_quality
+from ...quality import evaluate_card_quality, nte_guide_gaps
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -20,7 +20,9 @@ from ...renderer import (
     render_local_cards,
 )
 from ..base import BaseGameAdapter
+from . import cn_guide
 from .domestic import fetch_cn_releases, merge_cn_releases
+from .everness import enrich_station_profile
 from .profile import NteProfiles
 from .sources import (
     SCHEMA_VERSION,
@@ -74,36 +76,46 @@ def _profile_gaps(data: dict[str, Any]) -> list[str]:
     return gaps
 
 
+def _full_profile(profile: dict) -> bool:
+    """判断数据源档案是否完整，尚未组装的技能使用英文槽位作为键。"""
+    skills = [{"slot": key, "name": item.get("name")} for key, item in (profile.get("skills") or {}).items()]
+    return not _profile_gaps({"character": profile, "materials": profile.get("materials"),
+                              "skills": {"priority": skills}})
+
+
+def _select_cn_profile(primary: dict, station: dict) -> dict:
+    """中文图鉴补录初期可能只有一半字段。整份选择核心档案，禁止跨人拼接。"""
+    if not primary:
+        return station
+    if (not station or station.get("name") != primary.get("name")
+            or any(primary.get(k) and station.get(k) and primary[k] != station[k]
+                   for k in ("element", "rarity_grade", "version", "arc_compat"))):
+        return primary
+    if not _full_profile(primary) and _full_profile(station):
+        return {**station, "id": primary.get("id")}
+    extra = {key: station[key] for key in ("arc_compat", "console_spec", "version", "en_name")
+             if not primary.get(key) and station.get(key)}
+    return {**primary, **extra, "station_supplement": True} if extra else primary
+
+
 def _needs_profile_update(data: dict[str, Any]) -> bool:
     meta = data.get("meta") or {}
     name = (data.get("character") or {}).get("name")
     return (not name or meta.get("schema_version") != SCHEMA_VERSION or bool(meta.get("nte_rate_pending"))
             or bool(meta.get("guide_pending")) or bool(_cn_guide_gaps(data))
+            or cn_guide.changed(data)
             or meta.get("profile_name") != name or bool(_profile_gaps(data)))
 
 
 def _cn_guide_gaps(data: dict[str, Any]) -> list[str]:
     """国服先行档案转为攻略前，须有实际配装、加点、四人编队和可核实的测算。"""
-    if not (data.get("meta") or {}).get("cn_notice"):
-        return []
-    gaps = []
-    ch = data.get("character") or {}
-    if not (data.get("skills") or {}).get("priority_text"):
-        gaps.append("skill_priority")
-    arcs = (data.get("arcs") or {}).get("items") or []
-    if not any(item.get("name") for item in arcs):
-        gaps.append("arc_recommendation")
-    if not any(item.get("name") for item in (data.get("cartridges") or {}).get("sets") or []):
-        gaps.append("cartridge_set")
-    if not (any(node.get("gain_badge") for node in ch.get("awakenings") or [])
-            or any(item.get("comparison_pct") for item in arcs)):
-        gaps.append("comparison")
-    for team in (data.get("teams") or {}).get("items") or []:
-        members = {m["name"] for m in team.get("members") or [] if m.get("name")}
-        if len(members) == 4 and ch.get("name") in members:
-            break
-    else:
-        gaps.append("full_team")
+    meta = data.get("meta") or {}
+    gaps = nte_guide_gaps(data) if meta.get("cn_notice") or meta.get("cn_guide") else []
+    if meta.get("cn_guide"):
+        if any(not (s.get("two_pc") and s.get("four_pc")) for s in (data.get("cartridges") or {}).get("sets", [])):
+            gaps.append("cartridge_effects")
+        if meta.get("cn_assets_pending"):
+            gaps.append("cn_assets_pending")
     return gaps
 
 
@@ -150,6 +162,9 @@ class NteAdapter(BaseGameAdapter):
 
     def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
         return _needs_profile_update(char_json)
+
+    def profile_check_is_current(self, char_json: dict[str, Any]) -> bool:
+        return not cn_guide.changed(char_json)
 
     def probe_catalog(
         self,
@@ -396,13 +411,12 @@ class NteAdapter(BaseGameAdapter):
                             # 新增图鉴只负责补充资料，原有中文词典的强制校验仍在初始化阶段执行。
                             print(f"  -> [WARN] NTE DB 资料不可用，回退其他来源 {name} ({exc})")
                             profile = {}
-                        if not profile:
-                            profile = fetch_station_profile(name, http_get_text, proxy=proxy, cache_dir=cache_dir)
-                            if profile:
-                                try:
-                                    profile["arc_icon"] = profiles.arc_class_icon(profile.get("arc_compat", ""))
-                                except Exception as exc:
-                                    print(f"  -> [WARN] {name} 的弧盘类型图标暂不可用 ({exc})")
+                        if not profile or (ch.get("cn_notice") and
+                                           (not _full_profile(profile) or not profile.get("arc_compat"))):
+                            station = fetch_station_profile(name, http_get_text, proxy=proxy, cache_dir=cache_dir)
+                            profile = _select_cn_profile(profile, station)
+                        if ch.get("cn_notice") and profile.get("station"):
+                            enrich_station_profile(profile, terms, http_get_text, cache_dir=cache_dir, proxy=proxy)
                         gamekee_detail: dict[str, Any] = {}
                         gk_cid = (gk_index.get("chars_by_name") or {}).get(name, 0)
                         if gk_cid and not profile:
@@ -431,7 +445,7 @@ class NteAdapter(BaseGameAdapter):
                                 if any(it.get("slug") == p_slug and it.get("is_upcoming") is True
                                        for it in prydwen_chars):
                                     # 详情有时只带角色标识。不能据此解除目录中的预告状态。
-                                    prydwen_data = {"character": prydwen_data["character"]}
+                                    prydwen_data = {"character": {**prydwen_data["character"], "is_upcoming": True}}
                             except Exception as e:
                                 prydwen_err = str(e)
                                 print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
@@ -440,14 +454,32 @@ class NteAdapter(BaseGameAdapter):
                             err_hint = f"（Prydwen: {prydwen_err}）" if prydwen_err else ""
                             raise RuntimeError(f"所有来源均未能获取 {name} 详情数据{err_hint}")
 
+                        guide = {}
+                        character_dicts = dicts
+                        if ch.get("cn_notice") and profile:
+                            # 仅用于校对配队。不要把图鉴里的其他人加入目录、推送或同步目标。
+                            roster = dict(dicts["char_by_name"])
+                            for teammate, icon in profiles.teammate_icons().items():
+                                roster[teammate] = {**roster.get(teammate, {}), "team_icon": icon}
+                            guide = cn_guide.load_guide(
+                                ch, profile, roster, get_text=http_get_text, cache_dir=cache_dir, proxy=proxy,
+                            )
+                            if guide:
+                                character_dicts = {**dicts, "char_by_name": roster}
+                        if profile and not profile.get("arc_icon") and (profile.get("station") or guide):
+                            try:
+                                profile["arc_icon"] = profiles.arc_class_icon(profile.get("arc_compat") or guide.get("arc_class", ""))
+                            except Exception as exc:
+                                print(f"  -> [WARN] {name} 的弧盘类型图标暂不可用 ({exc})")
                         char_json, kb_md = assemble_nte_character(
                             ch,
                             bwiki_detail,
                             gamekee_detail,
                             prydwen_data,
-                            dicts,
+                            character_dicts,
                             terms,
                             profile=profile,
+                            domestic_guide=guide,
                             lookup_arc=profiles.arc if profile else None,
                             template_hash=template_hash,
                             catalog_update_at=str(rec_upd or ""),

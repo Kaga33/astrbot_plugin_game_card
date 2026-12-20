@@ -19,7 +19,7 @@
 | **鸣潮** | `wuthering_waves` | `鸣潮`、`mc`、`ww` | 库街区《鸣潮》官方 WIKI | 共鸣链 (6)、武器推荐、声骸套装 + COST (`43311`)、轮切配队 |
 | **绝区零** | `zzz` | `绝区零`、`zzz`、`绝` | 米游社 OBC + HoYoWiki + BWIKI + Prydwen | 影画 (6)、音擎推荐、驱动盘 `4+2` & `4/5/6` 主词条、邦布协同 |
 | **明日方舟：终末地** | `endfield` | `终末地`、`zmd`、`endfield` | BWIKI + CEP + 基质工具箱 + wiki.gg + Prydwen | 干员档案、五档潜能、连携条件、武器与基质、精英化及专精材料 |
-| **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | 国服公告、NTE DB、异环信息站、BWIKI、GameKee、Prydwen | 国服先行档案、六档觉醒与两次共鸣、弧盘、空幕卡带、驱动特化、异能环合配队、突破及技能材料 |
+| **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | 国服公告、NTE DB、异环信息站、Everness、BWIKI、GameKee、Prydwen、国服攻略 | 国服先行档案、六档觉醒与两次共鸣、弧盘、空幕卡带、驱动特化、异能环合配队、突破及技能材料 |
 
 > 新游戏在 `core/games/<game_id>/` 中继承 `BaseGameAdapter` 即可接入查询。开发时请核对[设计与验收标准](DESIGN.md)和[数据源规范](docs/DATA_SOURCES.md)。
 
@@ -28,11 +28,11 @@
 ## 功能特性
 
 - **旧卡按需更新**。更新并重载插件后照常查卡，无需全量 `/card sync`。纯样式变化时离线重绘，旧资料缺项时默认只联网补齐当前角色。
-- **异环国服先行角色**。例如发送 `/card 异环 妮夏`。已开放且有可核实资料时可以先查档案，攻略仍待补的角色不会自动推送。
+- **异环国服先行角色**。发送 `/card 异环 妮夏` 可查已开放的角色。国内攻略经过核对后即可补齐推荐，无需等待国际服攻略上线。仅有档案时会标明攻略待补，暂缓自动推送。
 - **高清 2x 精密战术板长图**：统一 `900px` 逻辑宽度（`1800px` 导出），按角色属性自动切换主题强调色，完整呈现养成优先级、面板参考、装备套装、配队方案与材料清单。
 - **三层零 LLM Token 混合管线**：
   - **Layer A（中文官方/社区图鉴）**：精准中文名、立绘、技能/材料/头像图标与自动双语词典构建；
-  - **Layer B（结构化攻略）**：库街区专题 / Prydwen App Router RSC 载荷确定性词典映射（不调用任何付费大模型）；
+  - **Layer B（结构化攻略）**。使用库街区专题、Prydwen 公开数据及已核对的异环国服攻略。知识库保留国服攻略的作者、原帖、测算条件和来源链接。
   - **Layer C（本地手动覆盖 `overrides/`）**：支持仓库内置 `data/overrides/<game_id>/` 与运行期 `data_dir/overrides/<game_id>/` 热修正，优先级最高且永不被爬虫覆盖。
 - **两阶段零 Token 自动巡检 & 就绪推送**：
   - **阶段一**：纯 HTTP 轻量探测各游戏目录，首次初始化静默建立基线（绝不向群聊补推历史老角色）；
@@ -50,7 +50,7 @@
 | :---: | :---: | :---: | :---: |
 | [![莉莉](docs/preview_ww_lily.jpg)](docs/preview_ww_lily.jpg) | [![知更鸟](docs/preview_zzz_robin.jpg)](docs/preview_zzz_robin.jpg) | [![小刻](docs/preview_endfield_kay.jpg)](docs/preview_endfield_kay.jpg) | [![残虹](docs/preview_nte_zankou.jpg)](docs/preview_nte_zankou.jpg) |
 
-[异环 · 妮夏国服角色档案](docs/preview_nte_nitsa.jpg)展示了攻略待补时的查询结果。早期样图可查看 [长离](docs/preview_changli.jpg)、[菲比](docs/preview_phoebe.jpg)、[星见雅](docs/preview_zzz_miyabi.jpg)、[莱万汀](docs/preview_endfield_laevatain.jpg) 和 [娜娜莉](docs/preview_nte_nanally.jpg)。
+异环国服先行示例可对照[妮夏档案](docs/preview_nte_nitsa.jpg)和[妮夏完整攻略](docs/preview_nte_nitsa_guide.jpg)。早期样图可查看 [长离](docs/preview_changli.jpg)、[菲比](docs/preview_phoebe.jpg)、[星见雅](docs/preview_zzz_miyabi.jpg)、[莱万汀](docs/preview_endfield_laevatain.jpg) 和 [娜娜莉](docs/preview_nte_nanally.jpg)。
 
 <details>
 <summary>点击展开 Help 帮助卡片效果预览</summary>
@@ -82,7 +82,8 @@ astrbot_plugin_game_card/
 │       └── nte/                  # 异环适配器与三层混合管线
 ├── templates/                    # 共享 base.html 与分游戏/Help 模板
 ├── assets/                       # 静态只读资产（logo.png、weapon_types/）
-├── data/                         # 内置默认别名与 overrides 目录
+├── data/                         # 默认别名、已核对的 guides 和 overrides
+├── tools/                        # 维护者用的原帖核对工具
 ├── docs/                         # 公开数据源实测规范与预览图
 ├── tests/                        # 离线单元测试与发布合规门禁
 ├── _conf_schema.json             # AstrBot WebUI 插件配置面板定义
@@ -129,6 +130,10 @@ astrbot_plugin_game_card/
 ### 异环新角色什么时候能查到
 
 插件会核对[国服更新公告](https://yh.wanmei.com/news/gamebroad/index.html)中的新角色棋盘和北京时间。角色已开放、国际服攻略仍在预告时，优先使用可核实的中文档案。技能、觉醒、共鸣和材料有多少显示多少，缺少可靠加点顺序时只列技能说明。剧情登场或资料站提前建页不会单独触发收录。
+
+国服攻略需要维护者先核对原帖、队伍和测算条件。插件同步单个角色时优先读随包攻略，未内置时尝试从本项目 GitHub 主分支读取同名 JSON，联网失败会复核已有缓存。详情见[攻略来源与复核步骤](docs/DATA_SOURCES.md#57-国服攻略补充)。
+
+从 v2.5.1 的妮夏档案升级到 v2.6.0 后，重载插件并发送 `/card 异环 妮夏`。默认设置下，即使刚查过旧档案，也会尝试补齐这一位，无需全量 `/card sync`。觉醒百分比表示指定队伍每次只开启一个节点时相对零觉的模拟变化。弧盘百分比来自另一组配置，以专属弧盘为基准，不能把两列数字相加。
 
 开启巡检后，新增角色会在观察期内继续检查，配装、技能优先级、四人编队和测算就绪后才进入订阅推送。首次建立基线的已有角色不会补推。关闭巡检也可按需查卡，资料仍有缺项时会在缓存期过后重试。
 
@@ -232,5 +237,5 @@ curl -o miyabi.png "http://127.0.0.1:8765/card?game=zzz&name=星见雅"
   - **《鸣潮》**：库街区《鸣潮》官方 WIKI（`wiki.kurobbs.com`）、鸣潮 BWIKI
   - **《绝区零》**：米游社观测枢（`baike.mihoyo.com`）、HoYoWiki（`wiki.hoyolab.com`）、BWIKI 绝区零、`Prydwen.gg`
   - **《明日方舟：终末地》** 采用 BWIKI、[CEP](https://end.canmoe.com/zh-CN/wiki/characters)、[基质工具箱](https://endfield.ooo.run/zh/operators/kay)、[wiki.gg](https://endfield.wiki.gg/) 及 Prydwen。
-  - **《异环》** 采用[国服公告](https://yh.wanmei.com/news/gamebroad/index.html)、[异环信息站](https://www.ntestation.com/妮夏)、[NTE DB](https://nte-db.pages.dev/zh-CN/characters/1036/)、BWIKI、GameKee 和 Prydwen。
+  - **《异环》** 采用[国服公告](https://yh.wanmei.com/news/gamebroad/index.html)、[异环信息站](https://www.ntestation.com/妮夏)、[NTE DB](https://nte-db.pages.dev/zh-CN/characters/1036/)、[Everness](https://everness.info/zh-Hans/espers/1078)、BWIKI、GameKee 和 Prydwen。国服攻略引用的社区作者、视频与模拟工具见[来源说明](docs/DATA_SOURCES.md#57-国服攻略补充)及对应角色知识库。
 - 相关游戏立绘、图标、角色名称及设定知识产权分别归 **库洛游戏（KURO GAMES）**、**米哈游（miHoYo / HoYoverse）**、**鹰角网络（Hypergryph）**、**完美世界 / Hotta Studio** 及各社区原作者所有。攻略数值与配队建议仅供参考，本项目仅限个人学习、技术研究与非商业交流使用，请勿用于高频恶意爬取或侵犯原版权方权益的用途，如有侵权请联系删除。

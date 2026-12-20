@@ -101,6 +101,34 @@
     color: #ffffff;
     margin-top: 3px;
   }
+  .aw-brief { font-size: 11.5px; line-height: 1.45; color: var(--text-sub); margin-top: 3px; }
+  .arc-order { text-transform: none; }
+  .guide-aside { display: flex; flex-direction: column; gap: 16px; }
+  .guide-aside .section { flex: 1 0 auto; height: auto; }
+  .guide-aside .gauge-grid { flex: 1; }
+  .rotation-box { margin-top: 12px; }
+  .bench-head, .bench-member {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    align-items: baseline;
+  }
+  .bench-head { font-size: 13px; font-weight: 700; }
+  .bench-head strong { font-size: 18px; color: var(--accent-2); }
+  .bench-setup, .bench-member { font-size: 12px; line-height: 1.55; color: var(--text-sub); }
+  .bench-setup { margin-top: 6px; }
+  .bench-roster {
+    margin-top: 10px;
+    background: var(--surface-inset);
+    padding: 7px 12px;
+    border-radius: 6px;
+  }
+  .bench-member { padding: 4px 0; }
+  .bench-member + .bench-member { border-top: 1px solid var(--divider); }
+  .bench-member strong { color: var(--text-main); }
+  .build-hint { color: var(--text-sub); font-size: 12px; line-height: 1.56; }
+  .build-hint strong { color: var(--accent-2); margin-right: 6px; }
+  .source-line { color: var(--text-muted); font-size: 11px; margin-top: 8px; }
   .chain-node-icon { width: 22px; height: 22px; }
   .effect-line {
     display: flex;
@@ -117,6 +145,9 @@
   .effect-line .chain-icon-wrap { width: 32px; height: 32px; }
   .effect-line .chain-node-icon { width: 25px; height: 25px; }
   .profile-effects { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .two-col.profile-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .profile-columns .profile-skill { flex: 1 0 auto; align-items: start; align-content: center; }
+  .profile-columns .sec-head + .effect-line { margin-top: 0; border-top: 0; padding-top: 0; }
   .profile-effects .effect-line, .profile-skill {
     margin: 0;
     padding: 12px;
@@ -133,6 +164,7 @@
     line-height: 1.6;
     color: var(--text-sub);
   }
+  .profile-skill-label { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; }
   .profile-skill strong { display: block; color: var(--accent-2); font-size: 13px; }
 
   .resonance-note {
@@ -311,6 +343,8 @@
 {%- endmacro %}
 
 {% block content %}
+  {% set cn = meta.cn_guide or {} %}
+  {% set bench = cn.benchmark %}
   <!-- 1. SPLIT COMMAND HERO + 6-AWAKENING MATRIX -->
   <header class="command-hero">
     <div class="portrait-pane">
@@ -404,6 +438,7 @@
                 {% elif aw.gain_badge %}<span>{{ aw.gain_badge }}</span>{% endif %}
               </div>
               <div class="aw-title">{{ aw.title or aw.summary }}</div>
+              {% if aw.brief %}<div class="aw-brief">{{ aw.brief }}</div>{% endif %}
             </div>
           </div>
           {% endfor %}
@@ -427,7 +462,7 @@
         <div class="sec-bar"></div>
         <h2 class="sec-title">弧盘搭配推荐</h2>
       </div>
-      <span class="sec-code">{{ arcs.order_text }}</span>
+      <span class="sec-code arc-order">{{ arcs.order_text }}</span>
     </div>
 
       {% set top_a = arcs['items'][0] %}
@@ -484,8 +519,10 @@
 
   <!-- 3. TWO-COLUMN: SKILLS (LEFT) & STATS BENCHMARK (RIGHT) -->
   {% set has_skills = skills.priority or skills.priority_text or skills.passives or skills.trait_summary %}
+  {% set split_passives = meta.guide_pending and not skills.priority_text and skills.priority
+                          and skills.passives and graduation_stats['items'] and not bench %}
   {% if has_skills or graduation_stats['items'] %}
-  <section class="two-col">
+  <section class="two-col{% if split_passives %} profile-columns{% endif %}">
     {% if has_skills %}
     <div class="section">
       <div class="sec-head">
@@ -496,10 +533,13 @@
         <span class="sec-code">SKILL {{ 'PRIORITY' if skills.priority_text else 'DETAILS' }}</span>
       </div>
 
-      {% if not skills.priority_text and skills.priority and not graduation_stats['items'] %}
+      {% if not skills.priority_text and skills.priority and (meta.guide_pending or not graduation_stats['items']) %}
       {% for skill in skills.priority %}
       <div class="profile-skill">
-        <div>{{ skill.slot }}<strong>{{ skill.name }}</strong></div>
+        <div class="profile-skill-label">
+          {% if skill.icon_local %}<span class="skill-icon-wrap"><img class="skill-icon" src="{{ skill.icon_local }}" alt="{{ skill.slot }}" /></span>{% endif %}
+          <div>{{ skill.slot }}<strong>{{ skill.name }}</strong></div>
+        </div>
         <div>{{ skill.summary }}</div>
       </div>
       {% endfor %}
@@ -507,7 +547,16 @@
         {{ skill_panel(skills) }}
       {% endif %}
 
-      {% for passive in skills.passives %}{{ effect_line(passive) }}{% endfor %}
+      {% if skills.advice or skills.rotation %}
+      <div class="rotation-box">
+        {% if skills.advice %}<div>{{ skills.advice }}</div>{% endif %}
+        {% if skills.rotation %}<div><strong>推荐手法</strong>{{ skills.rotation }}</div>{% endif %}
+      </div>
+      {% endif %}
+
+      {% if not split_passives %}
+        {% for passive in skills.passives %}{{ effect_line(passive) }}{% endfor %}
+      {% endif %}
       {% if skills.trait_summary %}
       <div class="trait-box"><strong>{% if skills.trait_name %}特性「{{ skills.trait_name }}」{% else %}核心特性{% endif %}：</strong>{{ skills.trait_summary }}</div>
       {% endif %}
@@ -515,7 +564,39 @@
 
     {% endif %}
     {% set base_stats = graduation_stats['items'] and '基础面板' in graduation_stats['items'][0].sub|default('') %}
+    {% if bench or split_passives %}<div class="guide-aside">{% endif %}
     {{ stat_panel(graduation_stats['items'], '基础面板参考' if base_stats else '毕业参考面板', 'BASE STATS' if base_stats else 'ENDGAME BENCHMARK') }}
+    {% if bench %}
+      <div class="section">
+        <div class="sec-head">
+          <div class="sec-title-wrap"><div class="sec-bar"></div><h2 class="sec-title">觉醒测算条件</h2></div>
+          <span class="sec-code">异环战力云 V{{ bench.version }}</span>
+        </div>
+        <div class="bench-head">零觉队伍秒伤<strong>{{ "{:,.2f}".format(bench.baseline) }}</strong></div>
+        <div class="bench-setup">
+          全员 {{ bench.level }} 级，弧盘混频 {{ bench.arc_rank }}，每轮 {{ bench.cycle }} 秒，{{ '计入' if bench.include_collapse else '未计入' }}倾陷估算。
+          {{ character.name }}携带{{ bench.set }}，主词条选{{ bench.main_stat }}。
+        </div>
+        <div class="bench-roster">
+          {% for member in bench.team %}
+          <div class="bench-member">
+            <span><strong>{{ member }}</strong> · {{ bench.roles[loop.index0] }}</span>
+            <span>{{ bench.arcs[loop.index0] }}</span>
+          </div>
+          {% endfor %}
+        </div>
+        <div class="source-line">每次只启用一个自选觉醒。数值反映输出变化，未计入生存收益。</div>
+      </div>
+    {% elif split_passives %}
+      <div class="section">
+        <div class="sec-head">
+          <div class="sec-title-wrap"><div class="sec-bar"></div><h2 class="sec-title">被动技能</h2></div>
+          <span class="sec-code">PASSIVES</span>
+        </div>
+        {% for passive in skills.passives %}{{ effect_line(passive) }}{% endfor %}
+      </div>
+    {% endif %}
+    {% if bench or split_passives %}</div>{% endif %}
   </section>
   {% endif %}
 
@@ -585,6 +666,7 @@
             {% endfor %}
           </div>
         </div>
+        {% if cartridges.note %}<div class="build-hint"><strong>选套建议</strong>{{ cartridges.note }}</div>{% endif %}
       </div>
     </div>
   </section>
@@ -637,6 +719,9 @@
       </div>
       {% endfor %}
     </div>
+    {% if cn.authors %}
+    <div class="source-line">国服 {{ cn.version }} 攻略参考 · TapTap {{ cn.authors|join('、') }}　复核于 {{ cn.checked }}</div>
+    {% endif %}
     {% endif %}
   </section>
   {% endif %}

@@ -161,6 +161,13 @@ def parse_station_profile(page: str, name: str) -> dict:
         elif heading == "被动技能":
             profile["passives"].extend({"name": k, "summary": v} for k, v in _pairs(section)
                                        if _zh(k) and _zh(v))
+        elif heading == "空幕特性":
+            # 只取本角色的短句，不把后续形状示意、攻略或其他等级的词条当作驱动特化。
+            paragraph = re.search(r"<p>(.*?)</p>", section, re.S)
+            effect = _plain(paragraph[1]) if paragraph else ""
+            drive = re.fullmatch(r"每装配一个([ⅠⅡⅢⅣ])型驱动，使[\u4e00-\u9fff]{2,12}\d+(?:\.\d+)?%[。]?", effect)
+            if drive:
+                profile["console_spec"] = {"title": f"{drive[1]}型驱动特化", "effect": effect}
         elif heading in ("觉醒效果", "共鸣效果"):
             resonance = heading == "共鸣效果"
             profile["resonances" if resonance else "awakenings"] = _nodes(section, name, resonance=resonance)
