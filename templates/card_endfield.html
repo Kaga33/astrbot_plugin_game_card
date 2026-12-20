@@ -43,20 +43,35 @@
     border-bottom: none;
   }
 
-  .hero-stand-wrap {
-    inset: 28px -14px 0;
-  }
-
-  .hero-stand {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    object-position: center bottom;
-  }
-
   .dossier-pane {
     justify-content: space-between;
   }
+  .command-hero.compact { min-height: 300px; }
+  .gallery-section {
+    padding-top: 10px;
+    border-top: 1px solid var(--divider);
+  }
+  .potential-gallery { display: flex; gap: 8px; }
+  .potential-scene {
+    position: relative;
+    overflow: hidden;
+    flex: 1;
+    max-width: 49%;
+    border-radius: 5px;
+  }
+  .potential-scene img { display: block; width: 100%; aspect-ratio: 2; object-fit: cover; }
+  .potential-scene span {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    padding: 2px 6px;
+    background: rgba(8, 11, 18, .85);
+    color: white;
+    font: 700 11px var(--font-mono);
+    border-radius: 0 4px 0 0;
+  }
+  .stage-mark { display: flex; align-items: center; gap: 6px; }
+  .stage-mark img { width: 23px; height: 23px; object-fit: contain; }
 
   .rarity-pill {
     display: inline-flex;
@@ -88,7 +103,8 @@
     height: 16px;
     display: block;
     object-fit: contain;
-    filter: brightness(0) invert(1) drop-shadow(0 0 4px rgba(var(--accent-rgb), 0.75));
+    filter: grayscale(1) brightness(.56) contrast(900%) drop-shadow(0 0 4px rgba(var(--accent-rgb), .75));
+    mix-blend-mode: screen;
   }
 
   .meta-pill.neutral-pill {
@@ -112,7 +128,7 @@
 
   .pot-nodes {
     display: grid;
-    grid-template-columns: repeat(5, 1fr);
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 9px;
   }
 
@@ -186,7 +202,6 @@
   }
 
   .combo-box {
-    margin-top: auto;
     background: var(--surface-inset);
     border-left: 3px solid var(--accent);
     border-radius: 0 6px 6px 0;
@@ -335,10 +350,6 @@
     font-weight: 700;
   }
 
-  .affix-arrow {
-    color: var(--text-muted);
-    font-weight: 700;
-  }
 
   .talent-list {
     display: flex;
@@ -412,7 +423,8 @@
 {% block content %}
   <!-- 1. SPLIT COMMAND HERO + FULL-WIDTH 5-POTENTIAL STRIP -->
   <header>
-    <div class="command-hero">
+    {% set scenes = character.potentials|default([], true)|selectattr('icon_local')|list %}
+    <div class="command-hero{% if not scenes %} compact{% endif %}">
       <div class="portrait-pane">
         <div class="portrait-scrim"></div>
         <div class="portrait-top-bar">
@@ -422,26 +434,23 @@
           {% endif %}
         </div>
 
-        {% if character.portrait_local %}
-        <div class="hero-stand-wrap">
-          <img class="hero-stand" src="{{ character.portrait_local }}" alt="{{ character.name }}立绘" />
-        </div>
-        {% endif %}
+        {{ portrait_figure(character, character.portrait_local) }}
 
+        {% if character.title and (character.faction or character.title != '终末地工业') %}
         <div class="portrait-bottom-cap">
           <span>{{ character.title }}</span>
         </div>
+        {% endif %}
       </div>
 
       <div class="dossier-pane">
         <div>
           <div class="dossier-kicker">
             <span>ARKNIGHTS: ENDFIELD // OPERATOR GUIDE</span>
-            {% if character.version %}<span>{{ character.version }}</span>{% endif %}
           </div>
 
           <div class="hero-badges">
-            <span class="rarity-pill {% if character.rarity == 5 %}r5{% elif character.rarity <= 4 %}r4{% endif %}">{{ character.rarity }}★</span>
+            {% if character.rarity %}<span class="rarity-pill {% if character.rarity == 5 %}r5{% elif character.rarity <= 4 %}r4{% endif %}">{{ character.rarity }}★</span>{% endif %}
             <span class="meta-pill">
               {% if character.element_icon_local %}
               <img class="attr-icon" src="{{ character.element_icon_local }}" alt="" />
@@ -458,6 +467,7 @@
             {% endif %}
             {% if character.weapon_type %}
             <span class="meta-pill neutral-pill">
+              {% if character.weapon_type_icon_local %}<img class="class-icon" src="{{ character.weapon_type_icon_local }}" alt="" />{% endif %}
               <span>{{ character.weapon_type }}</span>
             </span>
             {% endif %}
@@ -471,7 +481,7 @@
           </div>
 
           <div class="hero-tags">
-            {% for tag in character.role_tags %}
+            {% for tag in character.role_tags if tag not in [character.element, character.op_class, character.weapon_type] %}
             <span class="role-tag">{{ tag }}</span>
             {% endfor %}
           </div>
@@ -479,21 +489,41 @@
 
         {% if character.role_comment %}
         <div class="hero-quote">{{ character.role_comment }}</div>
+        {% elif skills.priority_text %}
+        <div class="hero-quote">技能优先级　{{ skills.priority_text }}</div>
+        {% endif %}
+        {% if scenes %}
+        <div class="gallery-section">
+          <div class="chain-header"><span class="chain-title">潜能插画</span></div>
+          <div class="potential-gallery">
+            {% for p in scenes %}
+            <figure class="potential-scene"><img src="{{ p.icon_local }}" alt="{{ p.title }}" /><span>{{ p.node }}</span></figure>
+            {% endfor %}
+          </div>
+        </div>
         {% endif %}
       </div>
     </div>
 
+    {% set nodes = [] %}
+    {% for p in character.potentials %}
+      {% if p.summary or (p.title and p.title|replace(' ', '') != '潜能' ~ (p.node_num or loop.index)) %}
+        {% set _ = nodes.append(p) %}
+      {% endif %}
+    {% endfor %}
+    {% if nodes %}
     <div class="chain-strip">
       <div class="chain-header">
         <span class="chain-title">干员潜能解析</span>
         <span class="sec-code">POTENTIAL // P1 - P5</span>
       </div>
-      <div class="chain-summary-text">{{ character.potential_summary }}</div>
+      {% if character.potential_summary %}<div class="chain-summary-text">{{ character.potential_summary }}</div>{% endif %}
       <div class="pot-nodes">
-        {% for p in character.potentials %}
+        {% for p in nodes %}
         <div class="chain-node {% if p.recommended %}rec{% endif %}">
           <div class="chain-node-label">
-            <span>{{ p.node }}</span>
+            <span class="stage-mark">{% if p.stage_icon_local %}<img src="{{ p.stage_icon_local }}" alt="" />{% endif %}{{ p.node }}</span>
+            {% if p.gain_text %}<span>{{ p.gain_text }}</span>{% endif %}
             {% if p.recommended %}<span class="chain-badge">推荐</span>{% endif %}
           </div>
           <div class="pot-title">{{ p.title }}</div>
@@ -504,9 +534,11 @@
         {% endfor %}
       </div>
     </div>
+    {% endif %}
   </header>
 
   <!-- 2. FULL-WIDTH WEAPONS & ESSENCE SHOWCASE -->
+  {% if weapons['items'] or weapons.essence_guide %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -518,7 +550,7 @@
 
     {% if weapons['items'] %}
       {% set top_w = weapons['items'][0] %}
-      <div class="weapon-primary r{{ top_w.rarity if top_w.rarity in (4, 5, 6) else 5 }}">
+      <div class="weapon-primary r{{ top_w.rarity if top_w.rarity in (4, 5, 6) else 0 }}">
         <div class="weapon-icon-box">
           {% if top_w.icon_local %}<img src="{{ top_w.icon_local }}" alt="{{ top_w.name }}" />{% endif %}
           <div class="weapon-rarity-bar"></div>
@@ -540,7 +572,7 @@
       {% if alt_weapons %}
       <div class="weapon-alts-grid cols-{{ 1 if alt_weapons|length == 1 else (2 if alt_weapons|length == 2 else 3) }}">
         {% for w in alt_weapons %}
-        <div class="weapon-alt r{{ w.rarity if w.rarity in (4, 5, 6) else 5 }}">
+        <div class="weapon-alt r{{ w.rarity if w.rarity in (4, 5, 6) else 0 }}">
           <div class="weapon-alt-head">
             <div class="weapon-icon-box">
               {% if w.icon_local %}<img src="{{ w.icon_local }}" alt="{{ w.name }}" />{% endif %}
@@ -562,17 +594,19 @@
         {% endfor %}
       </div>
       {% endif %}
-    {% else %}
-    <div class="empty-hint">攻略收集中：暂无武器推荐数据</div>
     {% endif %}
 
     {% if weapons.essence_guide %}
     <div class="weapon-footnote">{{ weapons.essence_guide }}</div>
     {% endif %}
   </section>
+  {% endif %}
 
   <!-- 3. TWO-COLUMN: SKILLS (LEFT) & LV.90 STATS (RIGHT) -->
+  {% set has_skills = skills.priority or skills.priority_text or skills.combo_trigger %}
+  {% if has_skills or graduation_stats['items'] %}
   <section class="two-col">
+    {% if has_skills %}
     <div class="section">
       <div class="sec-head">
         <div class="sec-title-wrap">
@@ -582,62 +616,20 @@
         <span class="sec-code">SKILL PRIORITY</span>
       </div>
 
-      <div class="skill-prio-banner">{{ skills.priority_text }}</div>
-
-      <div class="skill-grid">
-        {% for sk in skills.priority %}
-        <div class="skill-item {% if sk.rank <= 2 %}top{% endif %}">
-          <span class="skill-icon-wrap">
-            {% if sk.icon_local %}
-            <img class="skill-icon" src="{{ sk.icon_local }}" alt="{{ sk.name }}" />
-            {% else %}
-            <span class="skill-fallback">#{{ sk.rank }}</span>
-            {% endif %}
-          </span>
-          <div class="skill-meta">
-            <div class="skill-name">
-              <span class="skill-rank">#{{ sk.rank }}</span>
-              <span>{{ sk.slot }} · {{ sk.name }}</span>
-            </div>
-            <div class="skill-lvl">推荐：{{ sk.level_target }}</div>
-          </div>
-        </div>
-        {% endfor %}
-      </div>
+      {{ skill_panel(skills) }}
 
       {% if skills.combo_trigger %}
       <div class="combo-box"><strong>连携触发条件：</strong>{{ skills.combo_trigger }}</div>
       {% endif %}
     </div>
 
-    <div class="section">
-      <div class="sec-head">
-        <div class="sec-title-wrap">
-          <div class="sec-bar"></div>
-          <h2 class="sec-title">满级面板参考</h2>
-        </div>
-        <span class="sec-code">LV.90 BASE</span>
-      </div>
-
-      {% if graduation_stats['items'] %}
-      <div class="gauge-grid">
-        {% for g in graduation_stats['items'] %}
-        <div class="gauge-card {% if g.highlight %}hi{% endif %}">
-          <div class="gauge-top">
-            <span class="gauge-label">{{ g.label }}</span>
-            <span class="gauge-val">{{ g.value }}</span>
-          </div>
-          <div class="gauge-sub">{{ g.sub }}</div>
-        </div>
-        {% endfor %}
-      </div>
-      {% else %}
-      <div class="empty-hint">暂无满级属性参考数据</div>
-      {% endif %}
-    </div>
+    {% endif %}
+    {{ stat_panel(graduation_stats['items'], '满级面板参考', 'LV.90 BASE') }}
   </section>
+  {% endif %}
 
   <!-- 4. GEAR SETS, PIECES & TALENTS -->
+  {% if gear.sets or gear.pieces or gear.stat_focus or skills.talents %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -647,7 +639,6 @@
       <span class="sec-code">GEAR SETS // AFFIXES</span>
     </div>
 
-    {% if gear.sets or gear.pieces or gear.stat_focus %}
     <div class="gear-grid">
       <div class="gear-left">
         {% for gs in gear.sets %}
@@ -681,11 +672,10 @@
 
       <div class="gear-right">
         <div>
-          <div class="affix-label">装备与基质词条优先级</div>
+          <div class="affix-label">首选装备与武器词条</div>
           <div class="affix-chain">
             {% for sf in gear.stat_focus %}
               <span class="affix-pill">{{ sf }}</span>
-              {% if not loop.last %}<span class="affix-arrow">&gt;</span>{% endif %}
             {% endfor %}
           </div>
         </div>
@@ -700,12 +690,11 @@
         {% endif %}
       </div>
     </div>
-    {% else %}
-    <div class="empty-hint">攻略收集中：暂无装备套装推荐</div>
-    {% endif %}
   </section>
+  {% endif %}
 
   <!-- 5. RECOMMENDED 4-OPERATOR TEAMS -->
+  {% if teams['items'] or teams.general_note %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -754,13 +743,12 @@
       </div>
       {% endfor %}
     </div>
-    {% else %}
-    <div class="empty-hint">攻略收集中：暂无 4 人配队方案</div>
     {% endif %}
   </section>
+  {% endif %}
 
   <!-- 6. INVENTORY MATERIALS -->
-  {% if materials.elite_materials or materials.mastery_materials %}
+  {% if materials.elite_materials or materials.skill_materials or materials.mastery_materials %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -770,64 +758,17 @@
       <span class="sec-code">ELITE &amp; MASTERY MATS</span>
     </div>
 
-    {% if materials.elite_materials %}
-    <div class="mat-group">
-      <div class="mat-group-head">
-        <span class="mat-group-title">干员精英化突破材料</span>
-        <span class="mat-group-hint">地图采集 + 协议空间副本素材</span>
-      </div>
-      <div class="bag-grid">
-        {% for mat in materials.elite_materials %}
-        <div class="bag-slot">
-          <div class="bag-box r{{ mat.rarity }}">
-            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
-            {% if mat.count and mat.count > 0 %}
-            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
-            {% else %}
-            <span class="bag-tag-pill">{{ mat.tag }}</span>
-            {% endif %}
-            <div class="bag-rarity-line"></div>
-          </div>
-          <div class="bag-name">{{ mat.name }}</div>
-        </div>
-        {% endfor %}
-      </div>
-    </div>
-    {% endif %}
-
-    {% if materials.mastery_materials %}
-    <div class="mat-group">
-      <div class="mat-group-head">
-        <span class="mat-group-title">技能专精核心材料</span>
-        <span class="mat-group-hint">按主力输出/辅助技能优先专精</span>
-      </div>
-      <div class="bag-grid">
-        {% for mat in materials.mastery_materials %}
-        <div class="bag-slot">
-          <div class="bag-box r{{ mat.rarity }}">
-            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
-            {% if mat.count and mat.count > 0 %}
-            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
-            {% else %}
-            <span class="bag-tag-pill">{{ mat.tag }}</span>
-            {% endif %}
-            <div class="bag-rarity-line"></div>
-          </div>
-          <div class="bag-name">{{ mat.name }}</div>
-        </div>
-        {% endfor %}
-      </div>
-    </div>
-    {% endif %}
-
-    <div class="mat-footnote">{{ materials.summary_note }}</div>
+    {{ material_group(materials.elite_materials, '干员精英化突破材料', '精英化 1 至 4 阶' if materials.skill_materials else '') }}
+    {{ material_group(materials.skill_materials, '技能升级材料', '4 项技能 · Lv.1 → Lv.9') }}
+    {{ material_group(materials.mastery_materials, '技能专精材料', '4 项技能 · Lv.9 → 专精三' if materials.skill_materials else '') }}
+    {% if materials.summary_note %}<div class="mat-footnote">{{ materials.summary_note }}</div>{% endif %}
   </section>
   {% endif %}
 {% endblock %}
 
 {% block footer %}
   <footer class="footer">
-    <span>SOURCE: BWIKI ENDFIELD // PRYDWEN</span>
+    <span>SOURCE // {{ meta.profile_sources|join(' · ') if meta.profile_sources else 'BWIKI ENDFIELD · PRYDWEN' }}</span>
     <span>UPDATED {{ meta.fetched_at }} // 900PX @ 2X</span>
   </footer>
 {% endblock %}

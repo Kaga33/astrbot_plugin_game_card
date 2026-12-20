@@ -28,7 +28,7 @@ from .paths import (
 from .registry import discover_adapters
 from .renderer import create_jinja_env
 
-_YAML_VERSION_RE = re.compile(r"(?m)^version:\s*['\"]?([^'\"\r\n#]+)['\"]?")
+_YAML_VERSION_RE = re.compile(r"(?m)^version:[ \t]*['\"]?([^'\"\r\n#]+)['\"]?")
 
 _SAMPLE_CHARACTER_BY_GAME: dict[str, str] = {
     "wuthering_waves": "鸣潮 长离 一图流",
@@ -52,16 +52,16 @@ _FALLBACK_LOGO_SVG = (
 
 
 def get_project_version(metadata_path: Path = ROOT_DIR / "metadata.yaml") -> str:
-    """读取 metadata.yaml 中的版本号，缺失时安全回退 v2.1.3。"""
+    """Help 和 HTTP API 统一读取插件元数据。缺失时不冒用历史版本。"""
     if metadata_path.is_file():
         try:
             text = metadata_path.read_text(encoding="utf-8")
             m = _YAML_VERSION_RE.search(text)
             if m and m.group(1).strip():
                 return m.group(1).strip()
-        except OSError:
+        except (OSError, UnicodeError):
             pass
-    return "v2.1.3"
+    return "unknown"
 
 
 def _encode_data_uri(raw: bytes, mime: str) -> str:
@@ -183,8 +183,8 @@ def _build_command_groups() -> list[dict[str, Any]]:
             "perm_label": "Bot 管理员",
             "items": [
                 {
-                    "usage": "/card sync [游戏 / all] [force]",
-                    "desc": "手动触发后台增量同步或强制重抓，完成后自动汇总同步统计结果。",
+                    "usage": "/card sync [游戏] [fix|force]",
+                    "desc": "默认增量同步，省略游戏则同步全部已启用游戏。fix 修复资料缺项，force 强制重抓。",
                 },
                 {
                     "usage": "/一图流 <子指令>",
@@ -255,6 +255,7 @@ def build_help_context(
     return {
         "plugin_name": PLUGIN_NAME,
         "version": version,
+        "upgrade_hint": "样式更新后照常查卡，本地资料和素材齐全时自动离线重绘，无需全量同步。",
         "logo_uri": logo_uri,
         "enable_auto_sync": bool(enable_auto_sync),
         "sync_interval_minutes": int(sync_interval_minutes),
@@ -294,6 +295,8 @@ def compute_help_cache_key(
     payload = {
         "plugin_name": context.get("plugin_name", PLUGIN_NAME),
         "version": context.get("version", ""),
+        "upgrade_hint": context.get("upgrade_hint", ""),
+        "command_groups": context.get("command_groups", []),
         "logo_hash": logo_hash,
         "game_stats": game_stats,
         "enable_auto_sync": context.get("enable_auto_sync", True),
@@ -356,6 +359,7 @@ def build_help_text(
         f"【多游戏角色高清一图流 ({ctx['plugin_name']} {ctx['version']})】",
         f"自动巡检：{'开启（每 ' + str(ctx['sync_interval_minutes']) + ' 分钟）' if ctx['enable_auto_sync'] else '关闭'}｜"
         f"就绪推送：{'开启' if ctx['enable_push'] else '关闭'}",
+        ctx["upgrade_hint"],
         "",
         "支持游戏：",
     ]

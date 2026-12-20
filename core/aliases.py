@@ -119,7 +119,7 @@ def _load_en_names_from_chars_dir(chars_dir: Path, stems: Sequence[str]) -> dict
     out: dict[str, str] = {}
     for stem in stems:
         jp = chars_dir / f"{stem}.json"
-        if not jp.is_file() or jp.stat().st_size == 0:
+        if not _is_public_file(jp, ".json"):
             continue
         try:
             data = json.loads(jp.read_text(encoding="utf-8"))
@@ -130,6 +130,16 @@ def _load_en_names_from_chars_dir(chars_dir: Path, stems: Sequence[str]) -> dict
             if en_name:
                 out[stem] = en_name
     return out
+
+
+def _is_public_file(path: Path, suffix: str) -> bool:
+    """只允许完整落盘的同目录普通文件。渲染中的隐藏临时图不能参与前缀匹配。"""
+    if path.name.startswith(".") or path.suffix.lower() != suffix:
+        return False
+    try:
+        return not path.is_symlink() and path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -291,6 +301,7 @@ class AliasResolver:
         allow_prefix: bool = True,
         allow_substring: bool = False,
         en_names: Mapping[str, str] | None = None,
+        fallback_chars_dir: Path | None = None,
     ) -> tuple[str, Path | None, list[str]]:
         query = (raw_name or "").strip()
         if not query or any(ch in query for ch in ("/", "\\", "..")):
@@ -302,29 +313,28 @@ class AliasResolver:
         if not safe_name:
             return canonical, None, []
 
-        candidate = (base_dir / f"{safe_name}{suffix}").resolve()
-        if candidate.parent == base_dir and candidate.is_file() and candidate.stat().st_size > 0:
-            return canonical, candidate, []
-
-        if not base_dir.is_dir():
-            return canonical, None, []
+        locations = [(base_dir, suffix)]
+        if fallback_chars_dir is not None:
+            locations.append((Path(fallback_chars_dir).resolve(), ".json"))
+        for directory, ext in locations:
+            candidate = directory / f"{safe_name}{ext}"
+            if _is_public_file(candidate, ext):
+                return canonical, candidate, []
 
         file_by_stem: dict[str, Path] = {}
-        for p in sorted(base_dir.iterdir()):
-            if not p.is_file() or p.suffix.lower() != suffix.lower():
+        for directory, ext in locations:
+            if not directory.is_dir():
                 continue
-            if p.stat().st_size <= 0:
-                continue
-            matched = p.resolve()
-            if matched.parent == base_dir:
-                file_by_stem[p.stem] = matched
+            for p in sorted(directory.iterdir()):
+                if _is_public_file(p, ext):
+                    file_by_stem.setdefault(p.stem, p)
 
         if not file_by_stem:
             return canonical, None, []
 
         stems = list(file_by_stem.keys())
         resolved_en = en_names
-        if resolved_en is None:
+        if resolved_en is None and re.search(r"[A-Za-z]", query):
             if suffix.lower() == ".json":
                 resolved_en = _load_en_names_from_chars_dir(base_dir, stems)
             elif suffix.lower() == ".png" and base_dir.name == "cards":
@@ -348,13 +358,15 @@ class AliasResolver:
         *,
         allow_prefix: bool = True,
         allow_substring: bool = False,
+        fallback_chars_dir: Path | None = None,
     ) -> tuple[str, Path | None, list[str]]:
-        """定位已渲染本地 PNG 卡片，返回 (标准名, 文件路径或None, 歧义候选列表)。"""
+        """默认只匹配 PNG。提供资料目录时合并候选，让同名 JSON 优先于模糊 PNG。"""
         target_dir = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
         return self._resolve_in_dir(
             raw_name,
             target_dir,
             ".png",
+            fallback_chars_dir=fallback_chars_dir,
             allow_prefix=allow_prefix,
             allow_substring=allow_substring,
         )
@@ -401,7 +413,7 @@ class AliasResolver:
         d = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
         if not d.is_dir():
             return []
-        return sorted(p.stem for p in d.glob("*.png") if p.is_file() and p.stat().st_size > 0)
+        return sorted(p.stem for p in d.glob("*.png") if _is_public_file(p, ".png"))
 
     @staticmethod
     def list_available_chars(data_chars_dir: Path | None = None) -> list[str]:
@@ -409,7 +421,7 @@ class AliasResolver:
         d = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
         if not d.is_dir():
             return []
-        return sorted(p.stem for p in d.glob("*.json") if p.is_file() and p.stat().st_size > 0)
+        return sorted(p.stem for p in d.glob("*.json") if _is_public_file(p, ".json"))
 
 
 class MultiGameAliasResolver:
@@ -456,12 +468,14 @@ class MultiGameAliasResolver:
         *,
         allow_prefix: bool = True,
         allow_substring: bool = False,
+        include_json: bool = False,
     ) -> tuple[str, Path | None, list[str]]:
         paths = runtime_paths or get_runtime_paths()
         game_paths = paths.for_game(game_id)
         return self.get_resolver(game_id).resolve_card_match(
             raw_name,
             game_paths.cards_dir,
+            fallback_chars_dir=game_paths.chars_dir if include_json else None,
             allow_prefix=allow_prefix,
             allow_substring=allow_substring,
         )
@@ -483,6 +497,7 @@ class MultiGameAliasResolver:
         enabled_games: Sequence[str] | None = None,
         allow_prefix: bool = True,
         allow_substring: bool = False,
+        include_json: bool = False,
     ) -> tuple[list[tuple[str, str, Path]], dict[str, list[str]]]:
         """跨游戏搜索匹配卡片：优先返回精确(L1/L2)命中，无精确命中时返回前缀/包含(L3/L4)唯一命中与歧义表。"""
         paths = runtime_paths or get_runtime_paths()
@@ -496,6 +511,7 @@ class MultiGameAliasResolver:
                 gid,
                 raw_name,
                 paths,
+                include_json=include_json,
                 allow_prefix=False,
                 allow_substring=False,
             )
@@ -511,6 +527,7 @@ class MultiGameAliasResolver:
                     gid,
                     raw_name,
                     paths,
+                    include_json=include_json,
                     allow_prefix=allow_prefix,
                     allow_substring=allow_substring,
                 )

@@ -10,16 +10,20 @@
    - **属性标签**沿用属性主题强调色（图标反色白加微光晕，不套实心圆底）；**武器类型标签**固定为中性冷灰风格。
    - **共鸣链与技能图标**保持深底圆圈与亮显反色，确保深色背景下清晰可辨。
    - **立绘去重影与透明裁剪**：透明全身立绘下载及渲染前须经 `core.dict_cache.trim_transparent_image` / `BaseGameAdapter.prepare_render_context` 自动裁去四周多余透明留白并贴底渐隐（`bottom: 0` + `object-position: center bottom`），禁止 1:1 透明画布悬空缩成小图；严禁同张立绘同时渲染 `.hero-bg-splash` 与 `.hero-stand` 产生背景重影（无独立背景图时必须置 `show_bg_splash: false` 或不渲染背景 `<img>`）。
+   - **新游戏验收**按 `DESIGN.md` 检查首屏主体、档案、徽章、节点、技能、配队和养成。按槽位区分专属图、通用阶标和无图三种情况，缺图保留真名，缺资料收起空块，禁止重复编号、伪造推荐或星级。取景不确定时完整贴底展示。
+   - **视觉更新**统一复用 `BaseGameAdapter` 的本地单卡重绘。模板使用静态引用，模板之外的公共构图规则变化须更新 `get_template_hash` 中的布局版本。查询只处理命中项，禁止因样式变化启动联网同步、改抓取时间或触发新角色推送。失败保留可用旧图和旧指纹。
 3. **免登录零 Token 数据源避坑红线**：
+   - **身份与来源**须核对目录、详情和素材所属角色（含数字、形态、语言及 ID），多义、未完成页或已知串角不参与拼装、重绘和发送。资料缺项与样式过期分别判断，备用素材记录实际成功 URL 指纹，同一组测算口径一致，分组校验材料完整性，完整旧卡不得被残缺资料覆盖。
    - **阶段一与按需同步门控**：阶段一 `probe_catalog` 须走纯 HTTP 公开接口，严禁启动 Playwright 或调用付费 LLM；入口层按需单角色同步（`enable_on_demand_sync`）须先过噪音词过滤与阶段一目录缓存命中门控，未命中官方目录严禁拉起 Playwright 子进程；
    - **巡检基线与防刷屏熔断**：各适配器 `probe_catalog` 返回空目录须显式抛异常禁止覆盖或完成基线；`PushStateStore` 禁止空目录置 `baseline_seeded=true`、支持按归一化角色名平滑迁移 `entry_id`（兼容 `pageid`/`prydwen:` 切换），并对单轮超阈值的异常增量与残余积压自动折叠为 `seeded` 防止群聊刷屏；老角色静默更新每轮设上限且与推送候选批隔离执行，结合退出码与产物更新校验后再推进状态；所有子进程须设超时并在 `terminate()` 时 `terminate/kill/wait` 清理，`_sync_lock` 仅锁阶段二同步（严禁锁阶段一探测或消息推送）。
    - **BWIKI** 须经共享线程安全 `core.bwiki.wait_bwiki_slot`（间隔 **≥1.5s**）与 `is_bwiki_retryable_error`（优先判定 `HTTPError.code` 567/429/503）退避请求，单干员页合并 `prop=wikitext|text` 一次拉取；
    - **Prydwen & 终末地滞后回退**：Prydwen 须解析 `self.__next_f` RSC 载荷（勿用已 `410` 的 `page-data.json`）；ZZZ/终末地/异环拉取 Prydwen 目录与详情须经 `core.dict_cache.is_retryable_http_error` 对瞬态 HTTP 异常及空 RSC 载荷退避重试（404 快速失败），避免无 BWIKI 建档角色单次抖动失败；新角色 `analytics` 为空时绝区零须回退解析 `teams` 编辑推荐配队；终末地 BWIKI 目录滞后时须合并 Prydwen 目录并消费 `fullImageUrl`（占位星级置 `0` 以免覆盖 Prydwen 真实星级）；
    - **HoYoWiki 新角色双语回退**：`zh-cn` 技能材料须按 `ep_id` 反查简体中文并过滤假名；详情接口须校验 `retcode` 与非空 `data.page` 并退避重试；新角色 `zh-cn` 列表/详情为空占位时须从 `en-us` 补查 `entry_page_id` 并仅提取立绘、图标与中文化材料，严禁英文文案泄漏到中文卡片；仅当双语均返回有效页面且均未录入材料时方可标记 `hoyowiki_materials_pending` 放行 `missing_materials`（保留 `--fix-missing` 自动补齐，且 `should_preserve_existing_card` 仍禁止无材料新版覆盖已有材料旧卡）。
    - **词典持久缓存、资产指纹与质量门控**：外部词典须经 `core.dict_cache` 持久化并支持分项回退，在线与缓存全缺失须 Fail-Fast 中止；图片资产须经 `.url_manifest.json` 校验 URL 指纹变更自动覆盖刷新；全部卡片须过 `core.quality.evaluate_card_quality`（禁英文泄漏与残缺占位）及 `should_preserve_existing_card` 防降级覆盖保护，落盘须经 `render_and_commit_character` 先渲染临时 PNG 再依次原子替换 `PNG -> MD -> JSON`。
-4. **样式调整先离线预览**：修改模板或渲染逻辑时优先用本地 JSON 离线重渲染 1~2 个样本角色验证，**严禁无故全量重爬**。
+4. **样式调整先离线预览**：修改模板或渲染逻辑时优先用本地 JSON 离线重渲染 1~2 个样本角色，验证新旧资料、缺图回退、实际导出和重复查询。**严禁无故全量重爬**。
 5. **控制单次读取量**：**严禁一次性批量读取 `chars/` 下的全部角色 JSON**；排查数据最多抽查 1~2 个样本或用单行统计脚本。
-6. **发布前检查**：每次 `git push` 前须递增 `metadata.yaml` 版本号，并确认全库无写死本机路径、Cookie、Token、API Key 泄露。
+6. **版本与发布**：每次 `git push` 前须递增 `metadata.yaml` 版本号，并确认全库无写死本机路径、Cookie、Token、API Key 泄露。运行时版本只读 `metadata.yaml`，`CHANGELOG.md` 按版本倒序，以 `## vX.Y.Z - YYYY-MM-DD` 记录功能、依赖变动和升级方法。发版时更新交接文档并跑完整离线测试。
+   - 获得发布授权后，让正式版标签、默认分支发布提交和 GitHub Release 版本一致。安装 ZIP 从该提交导出，顶层为 `astrbot_plugin_game_card/`，不得混入运行数据和本机工具目录。发布后核对远端提交、标签、附件下载与 SHA-256。已发布的标签禁止挪用，修复另升版本。
 
 ## 2. 常用验证命令
 

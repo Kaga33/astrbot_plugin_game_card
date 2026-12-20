@@ -113,7 +113,7 @@
   .help-title {
     font-size: 30px;
     font-weight: 800;
-    line-height: 1.15;
+    line-height: 1.35;
     letter-spacing: 1px;
     color: #ffffff;
   }
@@ -258,7 +258,7 @@
 
   .game-id {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11px;
     line-height: 1.2;
     color: rgb(var(--g-rgb));
     margin-top: 2px;
@@ -300,7 +300,7 @@
     height: 22px;
     padding: 0 8px;
     line-height: 1;
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 700;
     white-space: nowrap;
     border-radius: 3px;
@@ -336,7 +336,7 @@
     padding: 0 7px;
     line-height: 1;
     font-family: var(--font-sans);
-    font-size: 10.5px;
+    font-size: 11px;
     white-space: nowrap;
     border-radius: 3px;
     background: rgba(var(--g-rgb), 0.10);
@@ -398,7 +398,7 @@
     height: 20px;
     padding: 0 7px;
     line-height: 1;
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 700;
     white-space: nowrap;
     flex-shrink: 0;
@@ -446,7 +446,7 @@
   /* ==================== TIPS STRIP ==================== */
   .tips-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 12px;
   }
 
@@ -466,7 +466,7 @@
 
   .tip-box code {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: 11px;
     padding: 1px 4px;
     border-radius: 3px;
     background: rgba(255, 255, 255, 0.08);
@@ -604,10 +604,13 @@
 
     <div class="tips-grid">
       <div class="tip-box">
-        <strong>智能外号与快捷查图：</strong>支持各游戏常用简称（如「鲨鱼妹」「光主」「42姐」）。不带游戏前缀执行 <code>/card 角色名</code> 时，若全局唯一命中将直接出图；重名时提示补充游戏前缀。
+        <strong>快捷查图</strong><br />输入 <code>/card 角色名</code>，也可以用「鲨鱼妹」「光主」等外号。重名时加上游戏名。
       </div>
       <div class="tip-box">
-        <strong>攻略就绪自动推送：</strong>后台采用纯 HTTP 目录巡检，发现新角色后先确认武器/套装/配队核心字段齐全再推送，首次初始化绝不刷屏补推历史老角色；传入 <code>/card help text</code> 可获取纯文本帮助。
+        <strong>旧卡自动换版</strong><br />{{ upgrade_hint }}
+      </div>
+      <div class="tip-box">
+        <strong>新角色推送</strong><br />首次巡检只记录现有角色。订阅后，默认等新角色的核心资料齐全再推送。
       </div>
     </div>
   </section>
@@ -615,7 +618,7 @@
 
 {% block footer %}
   <footer class="footer">
-    <span>SOURCES: KURO WIKI // MIHOYO OBC &amp; HOYOWIKI // BWIKI // GAMEKEE // PRYDWEN</span>
+    <span>KURO WIKI · OBC · HOYOWIKI · BWIKI · GAMEKEE · CEP · WIKI.GG · NTE DB · PRYDWEN</span>
     <span>REPO: Kaga33/{{ plugin_name | default('astrbot_plugin_game_card') }}</span>
   </footer>
 {% endblock %}

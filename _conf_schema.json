@@ -8,7 +8,7 @@
     "default": ["wuthering_waves", "zzz", "endfield", "nte"]
   },
   "enable_auto_sync": {
-    "description": "是否开启后台两阶段零 Token 自动巡检（阶段一纯 HTTP 探测目录，仅在发现新角色或更新时按需同步）",
+    "description": "开启后台巡检，按需处理新角色、角色更新和查卡发现的资料缺项。仅样式更新时会自动离线重绘，不受本开关影响。",
     "type": "bool",
     "default": true
   },
@@ -31,7 +31,7 @@
     "default": ["wuthering_waves", "zzz", "endfield", "nte"]
   },
   "push_readiness_required": {
-    "description": "是否严格要求武器/套装/配队核心攻略齐备（ready）后再自动推送（建议开启）",
+    "description": "角色档案、技能、配装和配队等核心资料符合对应游戏的就绪条件后才推送。建议开启。已确认错配的卡片始终暂停发送。",
     "type": "bool",
     "default": true
   },
@@ -41,7 +41,7 @@
     "default": ""
   },
   "enable_on_demand_sync": {
-    "description": "当查询的角色本地尚未缓存但存在于官方图鉴目录时，是否自动按需联网抓取并生成一图流卡片",
+    "description": "本地没有卡片或已确认角色资料错配时，是否在命中公开角色目录后按需联网同步该角色。关闭后仍可用本地资料离线换版。",
     "type": "bool",
     "default": true
   },

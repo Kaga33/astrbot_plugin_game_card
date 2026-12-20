@@ -1,6 +1,6 @@
 # 多游戏角色一图流（astrbot_plugin_game_card）设计规范
 
-更新：2026-12-08
+更新于 2026-12-20
 
 ## 方向
 
@@ -19,26 +19,38 @@
 
 - **表面与分隔**：`--bg-canvas` 作最底层画布底，`--surface-1` 作一级区块面层，`--surface-2` 作二级卡片与条目面层，`--surface-inset` 作内嵌手法/词条条块底；`--divider` 与 `--divider-strong` 仅作发丝分隔线与头像外圈，不用四边重框包裹模块（Agent 推断）。
 - **文字与强调**：`--text-main` 用于标题与核心数值，`--text-sub` 用于正文说明，`--text-muted` 用于注脚与短编码；`--accent`、`--accent-2`、`--accent-rgb` 只用于首选标、推荐节点、核心阈值与首屏光氛（Agent 推断）。
-- **稀有度**：`--r5`（最高稀有度金色，终末地对应 `r6`）、`--r4`（紫色，终末地对应 `r5`）、`--r3`（蓝色，终末地对应 `r4`）、`--r2`（绿色基础材料）（Agent 推断）。
+- **稀有度**沿用 `--r5` 金、`--r4` 紫、`--r3` 蓝和 `--r2` 绿。终末地武器按六、五、四星映射金、紫、蓝。未知等级使用 `r0` 中性色，不显示星数或等级，不从角色等级推测装备等级（Agent 推断）。
 - **字体与形状**：`--font-sans` 用于中文正文（12–13.5px，行高 ≥ 1.48，禁止 `< 11px` 可见文字），`--font-display` 用于数值与英文副标，`--font-mono` 用于规格码与页脚；区块靠表面明暗阶梯分层，移除背景网格与四角装饰角标（用户确认）。
 
 ## 可用组件
 
 以下共享组件样式均已沉淀在 `templates/base.html`：
 
-- `.command-hero`：分栏指挥头，含左侧立绘视窗 `.portrait-pane`（带 `::after` 上下边缘暗角遮罩防浅底文字失真）与右侧档案面板 `.dossier-pane`（Agent 推断）。**立绘构图标准**：仅当角色拥有独立背景图时才渲染 `.hero-bg-splash`（单图或同源回退必须置 `show_bg_splash=false`）；透明全身立绘须先经 `core.dict_cache.trim_transparent_image` 裁去多余透明留白，前景统一采用 `bottom: 0`、`object-fit: contain; object-position: center bottom` 贴底渐隐，避免 1:1 透明画布在视窗内缩小悬空或暴露平切底边。
-- `.chain-block` / `.chain-matrix`（鸣潮与绝区零 2×3 矩阵）与 `.chain-strip`（终末地全宽 5 列潜能解析带 `.pot-nodes`）（Agent 推断）。
+- `.command-hero` 以站姿或半身立绘为主体，和角色档案并排。先裁透明留白，只允许独立背景进入 `.hero-bg-splash`。可复用 `portrait_figure`。头像与立绘能唯一匹配时，以头像位置辅助取景，保留发顶、五官与关键动作。无可靠匹配时用 `object-fit: contain`、`object-position: center bottom` 和 `bottom: 0` 贴底渐隐。
+- `.chain-block` / `.chain-matrix` 适合六节点矩阵，`.chain-strip` 适合全宽潜能解析。节点图标、阶数标识、剧情插画分别绑定。少数节点有插画时单列图库并标阶数，推荐与测算另行展示。
 - `.weapon-primary` + `.weapon-alts-grid`：首推武器全宽大卡配动态列数（`.cols-1` / `.cols-2` / `.cols-3`）替代网格（用户确认）。
-- `.two-col`：左侧 `.skill-grid` 技能加点与手法，右侧 `.gauge-grid` 毕业参考面板（Agent 推断）。
-- `.team-list` / `.team-card`（去内套盒 `.avatar-strip`）与 `.bag-grid`（7 列材料网格）（Agent 推断）。
+- `.two-col` 可复用 `skill_panel` 与 `stat_panel`。同优先级保留等号、相同排名与相同高亮。名称和技能类型重复时合并，只展示有依据的等级。满级基础属性和毕业目标分开标注。
+- `.team-list` 的奇数末队横跨整行。`material_group` 按阶段列出养成材料，`.bag-grid` 在 6 至 8 列间自适应。数量未知时隐藏乘数，缺少图标时保留名称与数量，部分清单标明范围。
 - **分游戏图标滤镜约定**：《鸣潮》`.chain-node-icon` / `.skill-icon` 需 `invert(1)` 反色；《绝区零》、《终末地》与《异环》保持原生亮显滤镜，不加 `invert(1)`（Agent 推断）。
+
+## 新游戏与改版验收
+
+| 检查位置 | 通过条件 |
+| --- | --- |
+| 首屏 | 缩到手机聊天宽度仍能辨认角色。姓名、属性、职业和武器各有明确位置。档案或实战标签提供新增信息，缺一项时布局会收拢。 |
+| 素材与文本 | 逐项记录头像、立绘、独立背景、徽章、技能与节点的来源和缺项原因。检查角色全名、形态、技能槽和节点序号，不能把抓取缺失推断为原作无图。无图标时保留可读真名，不用重复序号或其他角色图补位。 |
+| 攻略 | 对比数值注明基准，同组不混用团队和个人数据。技能、装备、配队和材料保留游戏自己的规则。缺整组资料时隐藏空面板，不能伪造介绍、数值或推荐填满空白。 |
+| 真实导出 | 先用一至两个本地角色检查头部及整张 1800px PNG，再用合成数据覆盖缺图、长名称、并列排名、单组和奇数项。检查图片解码、中文字形、换行、截断和可见字号。 |
+| 旧卡升级 | 旧 JSON 缺新字段时仍能安全展示。验证旧模板首次查询只离线重绘命中项、再次命中不重绘、失败保留原图、错配不发送。共享组件采用静态引用，以便模板摘要追踪。 |
+
+离线回归见 `tests/test_card_visuals.py` 和 `tests/test_card_refresh.py`。资料采集、校验和展示分别测试。新接入游戏保留一张可复核的实际样图。
 
 ## 样板页面
 
-- `templates/card_ww.html`：已按本规范完成（用户确认）。
-- `templates/card_zzz.html`：已按本规范完成（Agent 推断）。
-- `templates/card_endfield.html`：已按本规范完成（Agent 推断）。
-- `templates/card_nte.html`：已按本规范完成（Agent 推断）。
+- [莉莉](docs/preview_ww_lily.jpg) 展示 `templates/card_ww.html` 的人物与档案比例、共鸣链和长名称换行。
+- [知更鸟](docs/preview_zzz_robin.jpg) 展示 `templates/card_zzz.html` 的六档影画、技能与驱动盘。
+- [小刻](docs/preview_endfield_kay.jpg) 展示 `templates/card_endfield.html` 的横幅取景、阶标与独立潜能插画。
+- [残虹](docs/preview_nte_zankou.jpg) 展示 `templates/card_nte.html` 的独立背景、六觉醒、两共鸣与技能图标。
 
 ## 用户取舍
 
@@ -46,7 +58,7 @@
 
 ## 不要做
 
-- 禁止在改动模板时修改后端抓取逻辑、重命名模板变量或删减数据字段（用户确认）。
+- 仅调整样式时不得连带修改后端抓取逻辑、重命名模板变量或删减数据字段（用户确认）。
 - 禁止在《鸣潮》顶部徽章区添加 `damage_type` 标签（用户确认）。
 - 禁止在《绝区零》《终末地》《异环》彩色影画/技能/属性图标上误加 `invert(1)`（Agent 推断）。
 - 禁止新增 `< 11px` 的可见正文或说明文字（用户确认）。

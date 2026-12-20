@@ -1,0 +1,324 @@
+"""异环角色身份、简中资料、加点与换版的离线回归。"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, Mock, patch
+from urllib.error import HTTPError
+
+from core.dict_cache import compute_url_hash
+from core.games.nte import adapter, sources
+from core.games.nte.adapter import NteAdapter, is_nte_char_missing_data
+from core.games.nte.profile import NteProfiles, parse_profile
+from core.paths import GameRuntimePaths
+
+
+def _fixture():
+    locale = {}
+
+    def loc(key, text):
+        locale[f"ST_Player.{key}"] = text
+        return {"$type": "loc", "ns": "ST_Player", "key": key, "fallback": "テスト"}
+
+    def costs(amount, group):
+        return [{"id": "gold", "name": loc("money", "甲硬币"), "amount": amount,
+                 "icon": f"/assets/items/{group}/1036/gold.webp?v=abc"}]
+
+    entry = {"id": "1036", "name": loc("name", "残虹"), "implementationStatusRaw": "implemented"}
+    char = {
+        **entry,
+        "description": {"$type": "richText", "ref": loc("story", "曾是<hot>红字</>成员。")},
+        "tags": [{"label": loc(t, t)} for t in ("输出", "主力输出", "追加攻击")],
+        "portrait": "/assets/characters/portraits/1036.webp?v=a1",
+        "awakeningVisual": {"background": "/assets/characters/awakening-backgrounds/1036.webp?v=b2"},
+        "skills": [],
+        "awakening": [],
+        "growth": {"breakthroughs": [{"stage": i, "costs": costs(i, "breakthrough")} for i in range(1, 7)]},
+    }
+    for i, name in enumerate(("燎原", "绯影闪", "焚天烬灭舞", "饲火"), start=1):
+        char["skills"].insert(0, {
+            "id": f"GA_{i}", "category": {"key": str(i)}, "name": loc(f"s{i}", name),
+            "icon": f"/assets/skills/1036/GA_{i}.webp?v=abc",
+            "levelCosts": [{"fromLevel": j, "toLevel": j + 1, "costs": costs(i, "skills")} for j in range(1, 10)],
+        })
+    for i in range(1, 7):
+        for key in [f"Effect{i}"] + ([f"resonance_{i}"] if i in (3, 6) else []):
+            char["awakening"].insert(0, {
+                "order": i, "id": key, "awakeningLevel": i if key.startswith("resonance") else None,
+                "title": loc(key, f"觉醒{i}" if key.startswith("Effect") else f"共鸣{i}"),
+                "description": loc("effect", "伤害提高<NumGreen>10%</>。"),
+                "icon": f"/assets/awakening/1036/{key}.webp?v=abc",
+            })
+    return locale, entry, char
+
+
+class TestNteProfile(unittest.TestCase):
+    def setUp(self):
+        self.locale, self.entry, self.char = _fixture()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.paths = GameRuntimePaths.from_root(self.tmp.name, "nte")
+        self.paths.ensure_dirs()
+
+    def parse(self):
+        return parse_profile(self.char, self.locale, name="残虹", cid="1036")
+
+    def test_zh_identity_order_and_complete_costs(self):
+        result = self.parse()
+        self.assertEqual(result["description"], "曾是红字成员。")
+        self.assertEqual([w["node_num"] for w in result["awakenings"]], [1, 2, 3, 4, 5, 6])
+        self.assertEqual([r["title"] for r in result["resonances"]], ["共鸣3", "共鸣6"])
+        self.assertEqual(result["skills"]["Ultimate"]["name"], "焚天烬灭舞")
+        self.assertEqual(result["materials"]["ascension"][0]["count"], 21)
+        self.assertEqual(result["materials"]["skill_upgrade"][0]["count"], 90)
+        self.char["growth"]["breakthroughs"].pop()
+        self.char["skills"][0]["levelCosts"].pop()
+        self.char["skills"][0]["icon"] = "/assets/skills/1020/GA_4.webp"
+        self.char["awakeningVisual"]["background"] = "https://other.invalid/art.webp"
+        del self.locale["ST_Player.story"]
+        incomplete = self.parse()
+        self.assertEqual(incomplete["materials"]["ascension"], [])
+        self.assertEqual(incomplete["materials"]["skill_upgrade"], [])
+        self.assertEqual(incomplete["background"], "")
+        self.assertEqual(incomplete["skills"]["Support Skill"]["icon_url"], "")
+        self.assertNotIn("テスト", json.dumps(incomplete, ensure_ascii=False))
+        self.char["id"] = "1020"
+        self.assertFalse(self.parse())
+        self.char["id"] = "1036"
+        self.locale["ST_Player.name"] = "哈尼娅"
+        self.assertFalse(self.parse())
+
+    def test_gamekee_incomplete_or_foreign_character_is_ignored(self):
+        data = {"title": "残虹", "summary": "异能（未完成）", "content_json": []}
+        self.assertEqual(sources.parse_gamekee_char_detail({"data": data}, expected_name="残虹"), {})
+        data["summary"] = ""
+        data["content_json"] = [{"type": "skill-info", "data": {
+            "title": [{"text": "共鸣效果"}],
+            "skillList": [{"desc": [{"text": "名为『哈尼娅』的旋律"}]}],
+        }}]
+        self.assertEqual(sources.parse_gamekee_char_detail({"data": data}, expected_name="残虹"), {})
+        data["title"] = "哈尼娅"
+        self.assertEqual(sources.parse_gamekee_char_detail({"data": data}, expected_name="残虹"), {})
+        self.assertTrue(sources.parse_gamekee_char_detail({"data": data}, expected_name="哈尼娅")["resonances"])
+
+    def test_background_prefers_verified_character_scene_only(self):
+        base = self.parse()["background"]
+        scene = "/assets/characters/costume-banners/Fashion_1036_2/background.webp?v=123"
+        skin = {"id": "Fashion_1036_2", "characterId": "1020", "banner": {
+            "preview": "/assets/characters/costume-banner-previews/Fashion_1036_2.webp",
+            "composition": {"background": {"image": scene}},
+        }}
+        self.char["skins"] = [skin]
+        self.assertEqual(self.parse()["background"], base)
+        skin["characterId"] = "1036"
+        result = self.parse()
+        self.assertTrue(result["background"].endswith(scene))
+        self.assertEqual(result["background_fallback"], base)
+        skin["banner"]["composition"]["background"]["image"] = skin["banner"]["preview"]
+        self.assertEqual(self.parse()["background"], base)
+
+    @patch("core.games.nte.profile.time.sleep")
+    def test_directory_retry_cache_and_ambiguous_name(self, sleep):
+        cache = self.paths.data_dir / "cache"
+        get = Mock(side_effect=[
+            TimeoutError(), json.dumps(self.locale), json.dumps({"characters": [self.entry]}),
+            json.dumps({"character": self.char}),
+        ])
+        profiles = NteProfiles(cache, get)
+        first = profiles.fetch("残虹")
+        self.assertEqual(first["id"], "1036")
+        self.assertTrue(get.call_args.args[0].endswith("/core/characters/1036.json"))
+        self.assertEqual(sleep.call_count, 1)
+        unavailable = Mock(side_effect=HTTPError("url", 404, "not found", {}, None))
+        self.assertEqual(NteProfiles(cache, unavailable).fetch("残虹"), first)
+        self.assertEqual(sleep.call_count, 1)
+        profiles.tables["core/characters"]["characters"].append({**self.entry, "id": "1020"})
+        self.assertEqual(profiles.fetch("残虹"), {})
+        self.assertEqual(get.call_count, 4)
+        with self.assertRaises(RuntimeError):
+            NteProfiles(cache / "empty", unavailable).fetch("残虹")
+
+    def test_arc_level_and_localized_placeholders(self):
+        profiles = NteProfiles(self.paths.data_dir, Mock())
+        ref = {"$type": "loc", "key": "name"}
+        profiles.tables.update({
+            "locales/zh-CN": {"name": "噬心诡刃", "buff": "暴击率提高<lv>{0}</>。"},
+            "core/forks": {"forks": [{"id": "fork_DemonBlade", "name": ref}]},
+            "core/forks/fork_DemonBlade": {"fork": {"starEffects": [{
+                "star": 5, "description": {"$type": "loc", "key": "buff"},
+                "parameters": [{"values": [{"level": 1, "display": "16%"}, {"level": 5, "display": "32%"}]}],
+            }]}},
+        })
+        self.assertEqual(profiles.arc("噬心诡刃", "5")["desc"], "暴击率提高32%。")
+        self.assertNotIn("desc", profiles.arc("噬心诡刃", "1"))
+
+    def test_no_foreign_illustrations_or_assumed_grade(self):
+        html = '<img alt="哈尼娅立绘.png" src="https://patchwiki.biligame.com/images/foreign.png">'
+        self.assertEqual(sources.parse_bwiki_char_images(html, "残虹")["portrait_url"], "")
+        self.assertTrue(sources.parse_bwiki_char_images(html.replace("哈尼娅", "残虹"), "残虹")["portrait_url"])
+        with patch.object(sources, "fetch_bwiki_char_revisions", return_value={"残虹": {"pageid": 12}}), \
+             patch.object(sources, "fetch_bwiki_char_index", return_value=[]):
+            entry = sources.fetch_bwiki_catalog()[0]
+        self.assertEqual((entry["rarity"], entry["rarity_grade"]), (0, ""))
+        for grade, number in [("A", 4), ("", 0)]:
+            card, _ = sources.assemble_nte_character(
+                entry, {}, {}, {"character": {"rarity": grade}}, {}, sources.load_i18n_terms(),
+            )
+            self.assertEqual(card["character"]["rarity"], number)
+            self.assertEqual(card["character"]["rarity_grade"], grade)
+
+    def test_team_and_personal_comparisons_do_not_mix(self):
+        nodes = self.parse()["awakenings"]
+        text = sources._awakening_comparison(nodes, {
+            "dupe_a1": "5.07", "dupe_a1_solo": "9.46", "dupe_a2": "0", "dupe_a2_solo": "14.29",
+        })
+        self.assertIn("团队增益，优先 1觉", text)
+        self.assertIn("个人优先 2觉、1觉", text)
+        self.assertEqual([n["gain_badge"] for n in nodes[:3]], ["+5.1%", "持平", ""])
+        self.assertFalse(nodes[1]["recommended"])
+        self.assertIn("个人增益", sources._awakening_comparison(nodes, {"dupe_a1_solo": "9.46"}))
+        self.assertEqual(nodes[0]["gain_badge"], "+9.5%")
+
+    def test_alternate_image_uses_its_own_fingerprint_and_retries_primary(self):
+        profile = self.parse()
+        entry = {"name": "残虹"}
+        primary = "https://www.prydwen.gg/portrait.webp"
+        p = {"character": {"fullImage": primary}}
+        manifest = {}
+        offline = {primary}
+
+        def download(url, dest, **kw):
+            if url in offline:
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(url, encoding="utf-8")
+            return True
+
+        with patch.object(sources, "_download_image_png", side_effect=download):
+            for i in range(3):
+                if i == 1:
+                    profile["portrait"] += "2"
+                if i == 2:
+                    offline.clear()
+                card, _ = sources.assemble_nte_character(
+                    entry, {}, {}, p, {}, sources.load_i18n_terms(), profile=profile,
+                    game_paths=self.paths, url_manifest=manifest,
+                )
+                rel = card["character"]["portrait_local"]
+                expected = primary if not offline else profile["portrait"]
+                self.assertEqual(manifest[rel], compute_url_hash(expected))
+                self.assertEqual((self.paths.data_dir / rel).read_text(encoding="utf-8"), expected)
+
+    def test_profile_service_unavailable_keeps_verified_fallback_but_no_partial_push(self):
+        entry = {"name": "残虹", "entry_id": "12"}
+        bw = {"name": "残虹", "role_comment": "已核实的档案"}
+        with (
+            patch.dict("sys.modules", {"playwright.sync_api": MagicMock()}),
+            patch.object(adapter, "fetch_bwiki_catalog", return_value=[entry]),
+            patch.object(adapter, "fetch_bwiki_char_detail", return_value=bw) as detail,
+            patch.object(adapter, "fetch_bwiki_dictionaries", return_value=([], {})),
+            patch.object(adapter, "fetch_gamekee_entry_index", return_value={}),
+            patch.object(adapter, "fetch_prydwen_nte_catalog", return_value=[]),
+            patch.object(adapter, "fetch_prydwen_nte_arcs", return_value=[]),
+            patch.object(adapter, "resolve_prydwen_slug", return_value=""),
+            patch.object(NteProfiles, "fetch", side_effect=RuntimeError("断网")) as fetch,
+            patch.object(sources, "_download_image_png", return_value=False),
+            patch.object(adapter, "render_and_commit_character", return_value=(1800, 3200)) as commit,
+        ):
+            game = NteAdapter()
+            self.assertEqual(game.sync_all(chars=["残虹"], data_dir=self.tmp.name)["updated"], 1)
+            card = commit.call_args.args[2]
+            self.assertEqual(card["character"]["role_comment"], bw["role_comment"])
+            self.assertIn("missing_awakenings", card["meta"]["quality_issues"])
+            self.assertTrue(card["meta"]["degraded"])
+            self.assertFalse(game.check_guide_readiness(card).ready)
+            detail.return_value = {}
+            fetch.side_effect = None
+            fetch.return_value = self.parse()
+            self.assertEqual(game.sync_all(chars=["残虹"], data_dir=self.tmp.name)["updated"], 1)
+            self.assertEqual(len(commit.call_args.args[2]["character"]["awakenings"]), 6)
+
+    def test_arc_service_failure_does_not_remove_known_arcs(self):
+        terms = sources.load_i18n_terms()
+        cat = {"name": "残虹"}
+        card, _ = sources.assemble_nte_character(
+            cat, {}, {}, {"arcRecs": [{"arc": "Contemplative Cat", "dupes": "5"}]},
+            sources.build_nte_dictionaries([cat], [], {}, terms=terms), terms,
+            lookup_arc=Mock(side_effect=RuntimeError("断网")),
+        )
+        self.assertEqual(card["arcs"]["items"][0]["name"], "思考喵")
+
+    def test_incomplete_legacy_awakening_is_not_ready_to_push(self):
+        old = {
+            "character": {"name": "残虹", "awakenings": [{"node_num": 1, "title": "瞳中深渊"}]},
+            "arcs": {"items": [{"name": "思考喵"}]}, "cartridges": {"main_stats": ["暴击率"]},
+            "teams": {"items": [{"name": "示例配队"}]},
+        }
+        state = NteAdapter().check_guide_readiness(old)
+        self.assertFalse(state.ready)
+        self.assertIn("missing_awakenings", state.missing_fields)
+        self.assertIn("missing_esper_skills", state.missing_fields)
+
+    def test_assembly_real_slots_rank_manifest_and_repair(self):
+        profile = self.parse()
+        terms = sources.load_i18n_terms()
+        catalog = {"entry_id": "prydwen:zankou", "name": "残虹"}
+        p = {
+            "character": {"slug": "zankou", "unitId": 21, "element": "Incantation", "role": "Damage"},
+            "skillPriority": [{"priority": "Ultimate > Basic = Skill > Support Skill"}],
+            "arcRecs": [{"arc": "Fluff of Finesse", "percentage": "75", "dupes": "1"},
+                        {"arc": "Contemplative Cat", "percentage": "85", "dupes": "5"}],
+            "statsRecs": [{"name": "SubDPS", "console_main": "ATK %"},
+                          {"name": "Default", "console_main": "Crit Rate = Crit DMG > ATK %"}],
+            "teams": [{"slot_1": "zankou", "slot_2": "haniel", "slot_3": "iroi", "slot_4": "sakiri"}],
+        }
+        dicts = sources.build_nte_dictionaries([catalog], [], {}, terms=terms)
+
+        def write(url, dest, **kwargs):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(url, encoding="utf-8")
+            return True
+
+        def assemble():
+            return sources.assemble_nte_character(
+                catalog, {}, {"resonances": ["错误文案"]}, p, dicts, terms, game_paths=self.paths,
+                template_hash="current", profile=profile,
+            )
+
+        with patch.object(sources, "_download_image_png", side_effect=write) as download:
+            card, md = assemble()
+            download.reset_mock()
+            assemble()
+            download.assert_not_called()
+            profile["skills"]["Ultimate"]["icon_url"] += "1"
+            assemble()
+            self.assertEqual(download.call_count, 1)
+        ch = card["character"]
+        self.assertEqual(card["meta"]["profile_name"], "残虹")
+        self.assertEqual(card["meta"]["quality_issues"], [])
+        self.assertTrue(ch["show_bg_splash"])
+        self.assertNotEqual(ch["portrait_bg_local"], ch["portrait_local"])
+        self.assertTrue(all(a["icon_local"] for a in ch["awakenings"] + ch["resonances"] + card["skills"]["priority"]))
+        self.assertEqual(card["skills"]["priority_text"], "极轨终结 > 普通攻击 = 变轨技能 > 援护技")
+        self.assertEqual([s["rank"] for s in card["skills"]["priority"]], [1, 2, 2, 3])
+        self.assertEqual(card["arcs"]["items"][0]["name"], "思考喵")
+        self.assertEqual(card["cartridges"]["main_stats"], ["暴击率 = 暴击伤害", "攻击力%"])
+        self.assertIn("甲硬币 × 90", md)
+        self.assertIn("焚天烬灭舞", md)
+        self.assertNotIn("错误文案", md)
+        self.assertIn("哈尼娅", card["teams"]["items"][0]["name"])
+        path = self.paths.chars_dir / "残虹.json"
+        ch["awakenings"][0]["icon_local"] = ""
+        path.write_text(json.dumps(card), encoding="utf-8")
+        self.assertFalse(is_nte_char_missing_data(path, "current"))
+        self.assertFalse(NteAdapter().needs_profile_update(card))
+        card["meta"]["schema_version"] = 1
+        path.write_text(json.dumps(card), encoding="utf-8")
+        self.assertTrue(is_nte_char_missing_data(path, "current"))
+        self.assertTrue(NteAdapter().needs_profile_update(card))
+        profile["name"] = "哈尼娅"
+        with self.assertRaises(ValueError):
+            assemble()

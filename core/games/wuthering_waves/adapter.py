@@ -25,7 +25,6 @@ from ...renderer import (
     load_weapon_type_icon_uri,
     render_and_commit_character,
     render_local_cards,
-    render_single_json,
 )
 from ..base import BaseGameAdapter
 from .parser import (
@@ -393,69 +392,3 @@ class WutheringWavesAdapter(BaseGameAdapter):
             f"skipped={stats['skipped']}, failed={stats['failed']}"
         )
         return stats
-
-    def ensure_character_card(
-        self,
-        raw_name: str,
-        *,
-        force_render: bool = False,
-        force_sync: bool = False,
-        allow_online_sync: bool = True,
-        data_dir: Path | str | None = None,
-    ) -> tuple[str, Path]:
-        """根据角色名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取生成。"""
-        root_paths = get_runtime_paths(data_dir)
-        game_paths = root_paths.for_game(self.game_id)
-        resolver = self.get_resolver(runtime_paths=root_paths)
-        canonical, card_path, ambiguous = resolver.resolve_card_match(
-            raw_name,
-            cards_dir=game_paths.cards_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if not canonical:
-            raise ValueError("角色名不能为空")
-        if ambiguous:
-            raise ValueError(f"匹配到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。")
-
-        if force_sync:
-            if not allow_online_sync:
-                raise PermissionError("当前未允许在线抓取同步")
-            self.sync_all(chars=[canonical], force=True, data_dir=root_paths.data_dir)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-            raise FileNotFoundError(f"在线同步完成，但未找到角色「{canonical}」的数据，请检查名称是否正确。")
-
-        if not force_render and card_path is not None:
-            return canonical, card_path
-
-        json_name, json_path, j_amb = resolver.resolve_json_match(
-            canonical,
-            data_chars_dir=game_paths.chars_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if j_amb:
-            raise ValueError(f"匹配到多个相似角色：{'、'.join(j_amb)}，请补充更完整的角色名。")
-        if json_path is not None:
-            target_png = game_paths.cards_dir / f"{json_path.stem}.png"
-            render_single_json(
-                json_path,
-                target_png,
-                data_dir=root_paths.data_dir,
-                game_id=self.game_id,
-                template_name=self.template_name,
-            )
-            return json_name, target_png
-
-        if allow_online_sync:
-            self.sync_all(chars=[canonical], data_dir=root_paths.data_dir)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-
-        raise FileNotFoundError(
-            f"未找到角色「{raw_name}」（归一化：{canonical}）的本地数据或卡片；"
-            "请先执行全量/单角色同步，或确认角色名称。"
-        )

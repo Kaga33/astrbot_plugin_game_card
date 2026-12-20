@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -21,14 +22,40 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         meta_text = meta_path.read_text(encoding="utf-8")
         self.assertIn("name: astrbot_plugin_game_card", meta_text)
         self.assertIn("https://github.com/Kaga33/astrbot_plugin_game_card", meta_text)
-        self.assertIn("version: v2.4.3", meta_text)
-        self.assertEqual(get_project_version(), "v2.4.3")
+        versions = re.findall(r"^version:[ \t]*(v\d+\.\d+\.\d+)[ \t]*$", meta_text, re.MULTILINE)
+        self.assertEqual(len(versions), 1)
+        self.assertEqual(get_project_version(), versions[0])
 
         req_path = ROOT_DIR / "requirements.txt"
         req_text = req_path.read_text(encoding="utf-8").lower()
         self.assertNotIn("astrbot", req_text)
         for pkg in ("playwright", "jinja2", "pillow"):
             self.assertIn(pkg, req_text)
+
+    def test_changelog_latest_matches_metadata(self) -> None:
+        text = (ROOT_DIR / "CHANGELOG.md").read_text(encoding="utf-8")
+        sections = re.split(r"(?m)^## ", text)[1:]
+        self.assertTrue(sections, "缺少版本更新记录")
+        versions = []
+        for section in sections:
+            header, _, body = section.partition("\n")
+            self.assertRegex(header, r"^v\d+\.\d+\.\d+ - \d{4}-\d{2}-\d{2}$")
+            self.assertTrue(body.strip(), f"缺少 {header} 的更新说明")
+            versions.append(header.split()[0])
+        self.assertEqual(versions[0], get_project_version())
+        numbers = [tuple(map(int, v[1:].split("."))) for v in versions]
+        self.assertEqual(numbers, sorted(set(numbers), reverse=True))
+        self.assertIn("](CHANGELOG.md)", (ROOT_DIR / "README.md").read_text(encoding="utf-8"))
+
+    def test_missing_metadata_does_not_report_an_old_release(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metadata.yaml"
+            self.assertEqual(get_project_version(path), "unknown")
+            for content in (b"version:\nauthor: example\n", b"\xff"):
+                path.write_bytes(content)
+                self.assertEqual(get_project_version(path), "unknown")
+            path.write_text("version: 'v1.2.3' # example\n", encoding="utf-8")
+            self.assertEqual(get_project_version(path), "v1.2.3")
 
     def test_no_hardcoded_local_paths_secrets_or_runtime_pollution(self) -> None:
         abs_path_pat = re.compile(r"[A-Za-z]:\\\\Users\\\\|[A-Za-z]:/Users/|astrbot_launcher", re.I)
@@ -63,6 +90,10 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             "docs/preview_zzz_miyabi.jpg",
             "docs/preview_endfield_laevatain.jpg",
             "docs/preview_nte_nanally.jpg",
+            "docs/preview_ww_lily.jpg",
+            "docs/preview_zzz_robin.jpg",
+            "docs/preview_endfield_kay.jpg",
+            "docs/preview_nte_zankou.jpg",
             "docs/preview_help.jpg",
         ):
             self.assertIn(img_rel, readme_text)

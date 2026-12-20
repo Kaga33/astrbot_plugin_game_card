@@ -415,6 +415,9 @@ class GameCardPlugin(Star):
         self._multi_query_pattern = _build_multi_query_pattern(self.adapters)
 
         self._sync_lock = asyncio.Lock()
+        self._render_lock = asyncio.Lock()
+        self._render_backoff: dict[tuple[str, str], float] = {}
+        self._profile_repairs: dict[str, dict[str, None]] = {}
         self._sync_task: asyncio.Task[Any] | None = None
         self._patrol_task: asyncio.Task[Any] | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
@@ -472,11 +475,12 @@ class GameCardPlugin(Star):
         allow_prefix: bool = True,
         allow_substring: bool = False,
     ) -> tuple[str, str | None, list[str]]:
-        """将输入角色名/外号多级匹配并定位本地卡片 PNG 绝对路径，返回 (标准名, 路径或None, 歧义列表)。"""
+        """合并本地 PNG 与 JSON 名单，先消歧再决定是否补绘。"""
         canonical, path, ambiguous = self.multi_resolver.resolve_card_match(
             game_id,
             raw_name,
             self.paths,
+            include_json=True,
             allow_prefix=allow_prefix,
             allow_substring=allow_substring,
         )
@@ -488,8 +492,8 @@ class GameCardPlugin(Star):
         game_id: str = DEFAULT_GAME_ID,
     ) -> tuple[str, str | None]:
         """将输入角色名/外号归一化并定位本地卡片 PNG 绝对路径。"""
-        canonical, path, _ = self._resolve_card_match(raw_name, game_id=game_id)
-        return canonical, path
+        canonical, path = self.multi_resolver.resolve_card_path(game_id, raw_name, self.paths)
+        return canonical, str(path) if path else None
 
     def _get_adapter(self, game_id: str) -> Any | None:
         for adapter in self.adapters:
@@ -604,44 +608,65 @@ class GameCardPlugin(Star):
         matched, _ = await self._lookup_catalog_entry_match(game_id, canonical)
         return matched
 
-    async def _try_render_local_json(
-        self,
-        game_id: str,
-        raw_or_canonical: str,
-        *,
-        allow_prefix: bool = True,
-        allow_substring: bool = False,
-    ) -> tuple[str, str | None, list[str]]:
-        """若本地已有结构化 JSON 但缺失 PNG 卡片，直接离线单卡渲染。"""
-        game_paths = self.paths.for_game(game_id)
-        resolver = self.multi_resolver.get_resolver(game_id)
-        json_name, json_path, ambiguous = resolver.resolve_json_match(
-            raw_or_canonical,
-            data_chars_dir=game_paths.chars_dir,
-            allow_prefix=allow_prefix,
-            allow_substring=allow_substring,
-        )
-        if ambiguous:
-            return json_name, None, ambiguous
-        if json_path is None:
-            return json_name, None, []
+    async def _refresh_cached_card(self, game_id: str, card: Path) -> bool:
+        """按需升级已命中的单张旧图。返回 False 表示有明确错配，禁止发送。"""
         adapter = self._get_adapter(game_id)
-        template_name = getattr(adapter, "template_name", "card_ww.html") if adapter else "card_ww.html"
-        target_png = game_paths.cards_dir / f"{json_path.stem}.png"
+        if adapter is None:
+            return True
+        gp = self.paths.for_game(game_id)
+        key = (game_id, card.stem)
+        state = adapter.cached_card_state(gp, card)
+        if state.needs_profile and self.enable_auto_sync and game_id in self.enabled_games:
+            pending = self._profile_repairs.setdefault(game_id, {})
+            if len(pending) < 32:
+                pending[card.stem] = None
+        if state.mismatched:
+            return False
+        if ((not state.needs_render and card.is_file() and card.stat().st_size)
+                or self._render_backoff.get(key, 0) > time.monotonic()):
+            return True
+
+        # 一次只启动一个离线浏览器。排队过久时先发旧图，下一次命中仍可升级。
         try:
-            await asyncio.to_thread(
-                render_single_json,
-                json_path,
-                target_png,
-                data_dir=self.paths.data_dir,
-                game_id=game_id,
-                template_name=template_name,
-            )
-            if target_png.is_file() and target_png.stat().st_size > 0:
-                return json_name, str(target_png), []
-        except Exception as exc:
-            logger.warning(f"[game_card] 本地 JSON 离线补绘失败 ({game_id}/{raw_or_canonical}): {exc}")
-        return json_name, None, []
+            if self._render_lock.locked():
+                await asyncio.wait_for(self._render_lock.acquire(), timeout=8)
+            else:
+                await self._render_lock.acquire()
+        except asyncio.TimeoutError:
+            return True
+        try:
+            state = await asyncio.to_thread(adapter.cached_card_state, gp, card)
+            if state.mismatched:
+                return False
+            missing = not card.is_file() or not card.stat().st_size
+            if (not missing and not state.needs_render) or self._render_backoff.get(key, 0) > time.monotonic():
+                return True
+            try:
+                # 单独安装的渲染解释器也负责缺图补绘。兼容原来宿主可直接渲染的安装。
+                if missing and not (self.sync_python_path or os.environ.get(ENV_PYTHON) or os.environ.get(LEGACY_ENV_PYTHON)):
+                    try:
+                        await asyncio.to_thread(
+                            render_single_json, gp.chars_dir / f"{card.stem}.json", card,
+                            data_dir=self.paths.data_dir, game_id=game_id, template_name=adapter.template_name,
+                        )
+                        ok, detail = True, ""
+                    except (ImportError, OSError):
+                        ok, detail = await self._run_card_subprocess(game_id, card.stem, offline=True)
+                else:
+                    ok, detail = await self._run_card_subprocess(game_id, card.stem, offline=True)
+            except Exception as exc:
+                ok, detail = False, str(exc)
+            current = await asyncio.to_thread(adapter.cached_card_state, gp, card)
+            if not ok or current.needs_render or not card.is_file() or not card.stat().st_size:
+                now = time.monotonic()
+                self._render_backoff = {k: t for k, t in self._render_backoff.items() if t > now}
+                self._render_backoff[key] = now + 300
+                logger.warning(f"[game_card] 离线渲染未完成，保留现有文件 ({game_id}/{card.stem}) {detail}")
+            else:
+                self._render_backoff.pop(key, None)
+            return not current.mismatched
+        finally:
+            self._render_lock.release()
 
     def _is_sync_lock_busy(self) -> bool:
         return bool(self._sync_lock.locked()) if hasattr(self._sync_lock, "locked") else False
@@ -718,20 +743,31 @@ class GameCardPlugin(Star):
 
     async def _sync_single_char_subprocess(self, game_id: str, char_name: str) -> tuple[bool, str]:
         """在外部 Playwright Python 子进程中同步并渲染指定单个角色。"""
+        acquired = await self._acquire_sync_lock_with_timeout(self._on_demand_lock_wait)
+        if not acquired:
+            return False, "后台正在执行同步任务，请稍后再试"
+        try:
+            return await self._run_card_subprocess(game_id, char_name, offline=False)
+        finally:
+            await self._release_sync_lock()
+
+    async def _run_card_subprocess(
+        self, game_id: str, char_name: str, *, offline: bool,
+    ) -> tuple[bool, str]:
         self.paths.ensure_dirs()
         py_exe = await asyncio.to_thread(_select_sync_python, self.sync_python_path)
-        cmd = [py_exe, "cli.py", "--game", game_id, "--sync", "--char", char_name]
-        if self.http_proxy:
+        cmd = [py_exe, "cli.py", "--game", game_id]
+        if offline:
+            cmd.extend(["--offline", f"--render-cached={char_name}"])
+        else:
+            cmd.extend(["--sync", "--char", char_name])
+        if not offline and self.http_proxy:
             cmd.extend(["--proxy", self.http_proxy])
 
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
         env[ENV_DATA_DIR] = str(self.paths.data_dir)
-
-        acquired = await self._acquire_sync_lock_with_timeout(self._on_demand_lock_wait)
-        if not acquired:
-            return False, "后台正在执行同步任务，请稍后再试"
 
         proc: asyncio.subprocess.Process | None = None
         try:
@@ -744,30 +780,30 @@ class GameCardPlugin(Star):
             )
             self._active_async_procs.add(proc)
             stdout_b, stderr_b = await asyncio.wait_for(
-                proc.communicate(), timeout=self._on_demand_sync_timeout
+                proc.communicate(), timeout=45.0 if offline else self._on_demand_sync_timeout
             )
         except asyncio.TimeoutError:
             await self._terminate_async_proc(proc)
-            return False, "同步超时"
+            return False, "离线渲染超时" if offline else "同步超时"
         except asyncio.CancelledError:
             await self._terminate_async_proc(proc)
             raise
         except Exception as exc:
             await self._terminate_async_proc(proc)
-            logger.warning(f"[game_card] 按需同步子进程异常 ({game_id}/{char_name}): {exc}")
+            logger.warning(f"[game_card] 单卡子进程异常 ({game_id}/{char_name}): {exc}")
             return False, str(exc)
         finally:
             if proc is not None:
                 self._active_async_procs.discard(proc)
-            await self._release_sync_lock()
 
         stdout_text = stdout_b.decode("utf-8", errors="replace")
         stderr_text = stderr_b.decode("utf-8", errors="replace")
         if proc.returncode == 0:
-            self._load_aliases()
+            if not offline:
+                self._load_aliases()
             return True, ""
         err_tail = self._extract_sync_error_summary(stdout_text, stderr_text)
-        logger.warning(f"[game_card] 按需同步 {game_id}/{char_name} 返回 {proc.returncode}: {err_tail}")
+        logger.warning(f"[game_card] 单卡任务 {game_id}/{char_name} 返回 {proc.returncode}: {err_tail}")
         return False, err_tail
 
     async def _reply_card_with_on_demand(
@@ -778,20 +814,28 @@ class GameCardPlugin(Star):
         *,
         not_found_text: str,
         allow_substring: bool = False,
+        hit: tuple[str, str] | None = None,
     ) -> Any:
         """统一查图管线：本地卡片 -> 本地 JSON 补绘 -> 阶段一目录命中按需单角色同步 -> 未找到/歧义提示。"""
         gname = self._adapter_display_map().get(game_id, game_id)
-        canonical, card_path, ambiguous = self._resolve_card_match(
-            raw_name,
-            game_id=game_id,
-            allow_prefix=True,
-            allow_substring=allow_substring,
-        )
+        if hit is not None:
+            canonical, card_path = hit
+            ambiguous = []
+        else:
+            canonical, card_path, ambiguous = self._resolve_card_match(
+                raw_name, game_id=game_id, allow_prefix=True, allow_substring=allow_substring,
+            )
         if card_path:
-            logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
-            event.stop_event()
-            yield event.image_result(card_path)
-            return
+            local = Path(card_path)
+            png = self.paths.for_game(game_id).cards_dir / f"{local.stem}.png" if local.suffix.lower() == ".json" else local
+            if await self._refresh_cached_card(game_id, png):
+                event.stop_event()
+                if png.is_file() and png.stat().st_size and not png.is_symlink():
+                    logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({png})")
+                    yield event.image_result(str(png))
+                else:
+                    yield event.plain_result(f"「{canonical}」已有本地资料，暂时无法生成卡片，请稍后再试或检查渲染环境。")
+                return
         if ambiguous:
             event.stop_event()
             yield event.plain_result(
@@ -799,26 +843,16 @@ class GameCardPlugin(Star):
             )
             return
 
-        r_name, r_path, j_amb = await self._try_render_local_json(
-            game_id,
-            raw_name,
-            allow_prefix=True,
-            allow_substring=allow_substring,
-        )
-        if r_path:
-            logger.info(f"[game_card] 离线补绘命中({game_id}): {raw_name} -> {r_name} ({r_path})")
-            event.stop_event()
-            yield event.image_result(r_path)
-            return
-        if j_amb:
-            event.stop_event()
-            yield event.plain_result(
-                f"在《{gname}》中找到多个相似角色：{'、'.join(j_amb)}，请补充更完整的角色名。"
-            )
-            return
+        if card_path:
+            # 确认串角后不再用这份 JSON 补绘，仍走下方启用、噪音和阶段一目录门控。
+            raw_name = canonical
+            not_found_text = f"「{canonical}」的本地资料与角色不符，已暂停发送。管理员可执行 /card sync {game_id} fix 补齐。"
 
         if game_id not in self.enabled_games:
             event.stop_event()
+            if card_path:
+                yield event.plain_result(f"《{gname}》当前未启用，「{canonical}」原卡存在资料错配，已暂停发送。")
+                return
             yield event.plain_result(
                 f"《{gname}》({game_id}) 当前未启用，且本地尚无角色「{raw_name}」的缓存卡片。\n"
                 f"请在 AstrBot 插件配置 enabled_games 中加入 {game_id} 并重载插件后再试。"
@@ -829,9 +863,11 @@ class GameCardPlugin(Star):
             matched_name, cat_amb = await self._lookup_catalog_entry_match(
                 game_id,
                 raw_name,
-                allow_prefix=True,
-                allow_substring=allow_substring,
+                allow_prefix=not card_path,
+                allow_substring=allow_substring and not card_path,
             )
+            if card_path and matched_name and normalize_key(matched_name) != normalize_key(canonical):
+                matched_name = None
             if cat_amb:
                 event.stop_event()
                 yield event.plain_result(
@@ -856,16 +892,15 @@ class GameCardPlugin(Star):
 
                 self._in_flight_chars.add(key)
                 event.stop_event()
-                yield event.plain_result(
-                    f"本地尚未缓存《{gname}》角色「{matched_name}」，正在按需联网同步并生成一图流，请稍候…"
-                )
+                reason = "本地资料需要校正" if card_path else "本地尚未缓存"
+                yield event.plain_result(f"{reason}，正在按需联网同步《{gname}》角色「{matched_name}」并生成一图流，请稍候…")
                 try:
                     _, err_tail = await self._sync_single_char_subprocess(game_id, matched_name)
                 finally:
                     self._in_flight_chars.discard(key)
 
                 _, new_card_path = self._resolve_card_path(matched_name, game_id=game_id)
-                if new_card_path:
+                if new_card_path and await self._refresh_cached_card(game_id, Path(new_card_path)):
                     logger.info(
                         f"[game_card] 按需同步成功({game_id}): {raw_name} -> {matched_name} ({new_card_path})"
                     )
@@ -959,6 +994,9 @@ class GameCardPlugin(Star):
                 self.push_state.mark_pushed(item.game_id, item.entry_id)
                 continue
 
+            if not await self._refresh_cached_card(item.game_id, Path(item.card_path)):
+                logger.warning(f"[game_card] 角色资料不符，跳过推送 {item.game_id}/{item.char_name}")
+                continue
             chain = _build_push_message_chain(item.summary_text, item.card_path)
             item_sent = 0
             for umo in subscribers:
@@ -996,11 +1034,14 @@ class GameCardPlugin(Star):
         scheduler: UpdateScheduler | None = None,
     ) -> dict[str, Any]:
         """执行一轮全游戏两阶段巡检（仅阶段二同步持锁），并在就绪时自动触发推送。"""
+        repairs = {gid: next(iter(names)) for gid, names in self._profile_repairs.items()
+                   if names and self.enable_auto_sync and scheduler is None}
         sched = scheduler or UpdateScheduler(
             runtime_paths=self.paths,
             push_state=self.push_state,
             adapters=self.adapters,
             sync_executor=self._subprocess_sync_executor,
+            profile_repairs=repairs,
         )
         if hasattr(sched, "probe_game") and hasattr(sched, "execute_game_sync"):
             started_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -1037,6 +1078,11 @@ class GameCardPlugin(Star):
                             )
                 else:
                     rep = plan_or_rep
+                stem = repairs.get(adapter.game_id)
+                if (stem and not rep.error and not rep.baseline_seeded_count
+                        and adapter.game_id not in sched.deferred_profile_repairs):
+                    # 一次命中至多补一次。目录缺席或补齐失败时等下次查询，避免常驻重试。
+                    self._profile_repairs[adapter.game_id].pop(stem, None)
                 game_reports.append(rep)
                 all_ready.extend(rep.ready_items)
             finished_at = datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -1112,9 +1158,10 @@ class GameCardPlugin(Star):
         )
 
         if card_path:
-            logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({card_path})")
-            event.stop_event()
-            yield event.image_result(card_path)
+            async for res in self._reply_card_with_on_demand(
+                event, game_id, raw_name, not_found_text="", hit=(canonical, str(card_path)),
+            ):
+                yield res
             return
 
         if len(raw_name) > 20 or any(w in raw_name for w in CHAT_NOISE_WORDS):
@@ -1175,13 +1222,16 @@ class GameCardPlugin(Star):
             query,
             self.paths,
             enabled_games=self.enabled_games,
+            include_json=True,
             allow_prefix=True,
             allow_substring=True,
         )
         if len(hits) == 1:
-            _, _, hit_path = hits[0]
-            event.stop_event()
-            yield event.image_result(str(hit_path))
+            gid, cname, hit_path = hits[0]
+            async for res in self._reply_card_with_on_demand(
+                event, gid, query, not_found_text="", hit=(cname, str(hit_path)),
+            ):
+                yield res
             return
         if len(hits) > 1:
             choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname, _ in hits)

@@ -18,9 +18,9 @@ from ...renderer import (
     get_template_hash,
     render_and_commit_character,
     render_local_cards,
-    render_single_json,
 )
 from ..base import BaseGameAdapter
+from .profile import fetch_cep_index, supplement_operator
 from .sources import (
     SCHEMA_VERSION,
     assemble_endfield_character,
@@ -28,15 +28,38 @@ from .sources import (
     build_endfield_kb_markdown,
     fetch_bwiki_catalog,
     fetch_bwiki_dictionaries,
-    fetch_bwiki_gear_index,
     fetch_bwiki_operator_detail,
-    fetch_bwiki_weapons_index,
     fetch_prydwen_endfield_character,
     fetch_prydwen_endfield_slugs,
     load_i18n_terms,
     merge_prydwen_catalog_entries,
     resolve_prydwen_slug,
 )
+
+
+def _profile_gaps(data: dict[str, Any]) -> list[str]:
+    """仅判断资料本身，不把某个补充来源当作推送的必要条件。"""
+    ch = data.get("character") or {}
+    skills = [s for s in (data.get("skills") or {}).get("priority") or [] if isinstance(s, dict)]
+    pots = [p for p in ch.get("potentials") or [] if isinstance(p, dict)]
+    gaps = []
+    if not ch.get("role_comment") or not ch.get("faction"):
+        gaps.append("missing_operator_profile")
+    if len({s.get("slot") for s in skills if s.get("name") and s["name"] != s.get("slot")}) != 4:
+        gaps.append("missing_operator_skills")
+    if {p.get("node_num") for p in pots if p.get("title") and p.get("summary")} != {1, 2, 3, 4, 5}:
+        gaps.append("missing_operator_potentials")
+    return gaps
+
+
+def _needs_profile_update(data: dict[str, Any]) -> bool:
+    """资料升级和缺项修复共用，缺单张可选图标不触发在线更新。"""
+    ch = data.get("character") or {}
+    materials = data.get("materials") or {}
+    return (
+        bool(_profile_gaps(data)) or not ch.get("main_stat") or not ch.get("sub_stat")
+        or not all(materials.get(k) for k in ("elite_materials", "skill_materials", "mastery_materials"))
+    )
 
 
 def is_endfield_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
@@ -47,8 +70,10 @@ def is_endfield_char_missing_data(json_path: Path, expected_template_hash: str) 
         data = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception:
         return True
+    if not isinstance(data, dict):
+        return True
     meta = data.get("meta") or {}
-    if meta.get("template_hash") != expected_template_hash:
+    if meta.get("template_hash") != expected_template_hash or _needs_profile_update(data):
         return True
     if not (data.get("weapons") or {}).get("items"):
         return True
@@ -80,6 +105,9 @@ class EndfieldAdapter(BaseGameAdapter):
     default_theme_rgb: ClassVar[str] = "245, 224, 66"
     schema_version: ClassVar[int] = SCHEMA_VERSION
 
+    def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
+        return _needs_profile_update(char_json)
+
     def probe_catalog(
         self,
         *,
@@ -102,7 +130,7 @@ class EndfieldAdapter(BaseGameAdapter):
                     entry_id=str(op.get("entry_id") or op.get("name") or ""),
                     name=str(op.get("name") or ""),
                     update_at=str(op.get("update_at") or ""),
-                    rarity=int(op.get("rarity") or 5),
+                    rarity=int(op.get("rarity") or 0),
                     element=str(op.get("element") or ""),
                     icon_url=str(op.get("icon_url") or ""),
                     raw=op,
@@ -217,6 +245,8 @@ class EndfieldAdapter(BaseGameAdapter):
         if not targets:
             return stats
 
+        profile_cache = game_paths.data_dir / "cache" / "profiles"
+        profile_index: dict[str, str] | None = None
         jinja_env = create_jinja_env(TEMPLATES_DIR)
         launch_kwargs: dict[str, Any] = {"headless": True}
         if proxy:
@@ -253,6 +283,7 @@ class EndfieldAdapter(BaseGameAdapter):
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
                                     and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not self.needs_profile_update(old)
                                     and not self.evaluate_quality(old)
                                 ):
                                     print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
@@ -281,9 +312,14 @@ class EndfieldAdapter(BaseGameAdapter):
                         if not bwiki_detail and not prydwen_data:
                             raise RuntimeError(f"BWIKI 与 Prydwen 均未能获取 {name} 详情数据")
 
+                        if profile_index is None:
+                            profile_index = fetch_cep_index(profile_cache, proxy)
+                        detail = supplement_operator(
+                            name, bwiki_detail, p_slug, profile_index, terms, profile_cache, proxy,
+                        )
                         char_json, kb_md = assemble_endfield_character(
                             op,
-                            bwiki_detail,
+                            detail,
                             prydwen_data,
                             dicts,
                             terms,
@@ -302,9 +338,12 @@ class EndfieldAdapter(BaseGameAdapter):
                         )
                         if (char_json.get("meta") or {}).get("overrides_applied"):
                             kb_md = build_endfield_kb_markdown(char_json)
-                            issues = self.evaluate_quality(char_json)
-                            char_json.setdefault("meta", {})["quality_issues"] = issues
-                            char_json["meta"]["degraded"] = bool(issues)
+                        # 各来源及人工覆盖均已尝试。首次缺资料仍可生成真实内容，禁止以残卡推送或覆盖良品。
+                        meta = char_json.setdefault("meta", {})
+                        meta["degraded"] = False
+                        issues = self.evaluate_quality(char_json) + _profile_gaps(char_json)
+                        meta["quality_issues"] = issues
+                        meta["degraded"] = bool(issues)
 
                         old_json: dict[str, Any] | None = None
                         if json_path.is_file() and json_path.stat().st_size > 0:
@@ -351,70 +390,3 @@ class EndfieldAdapter(BaseGameAdapter):
             f"skipped={stats['skipped']}, failed={stats['failed']}"
         )
         return stats
-
-    def ensure_character_card(
-        self,
-        raw_name: str,
-        *,
-        force_render: bool = False,
-        force_sync: bool = False,
-        allow_online_sync: bool = True,
-        data_dir: Path | str | None = None,
-        proxy: str | None = None,
-    ) -> tuple[str, Path]:
-        """根据终末地干员名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取。"""
-        root_paths = get_runtime_paths(data_dir)
-        game_paths = root_paths.for_game(self.game_id)
-        resolver = self.get_resolver(runtime_paths=root_paths)
-        canonical, card_path, ambiguous = resolver.resolve_card_match(
-            raw_name,
-            cards_dir=game_paths.cards_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if not canonical:
-            raise ValueError("角色名不能为空")
-        if ambiguous:
-            raise ValueError(f"匹配到多个相似干员：{'、'.join(ambiguous)}，请补充更完整的干员名。")
-
-        if force_sync:
-            if not allow_online_sync:
-                raise PermissionError("当前未允许在线抓取同步")
-            self.sync_all(chars=[canonical], force=True, data_dir=root_paths.data_dir, proxy=proxy)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-            raise FileNotFoundError(f"在线同步完成，但未找到干员「{canonical}」的数据，请检查名称是否正确。")
-
-        if not force_render and card_path is not None:
-            return canonical, card_path
-
-        json_name, json_path, j_amb = resolver.resolve_json_match(
-            canonical,
-            data_chars_dir=game_paths.chars_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if j_amb:
-            raise ValueError(f"匹配到多个相似干员：{'、'.join(j_amb)}，请补充更完整的干员名。")
-        if json_path is not None:
-            target_png = game_paths.cards_dir / f"{json_path.stem}.png"
-            render_single_json(
-                json_path,
-                target_png,
-                data_dir=root_paths.data_dir,
-                game_id=self.game_id,
-                template_name=self.template_name,
-            )
-            return json_name, target_png
-
-        if allow_online_sync:
-            self.sync_all(chars=[canonical], data_dir=root_paths.data_dir, proxy=proxy)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-
-        raise FileNotFoundError(
-            f"未找到干员「{raw_name}」（归一化：{canonical}）的本地数据或卡片；"
-            "请先执行全量/单角色同步，或确认干员名称。"
-        )

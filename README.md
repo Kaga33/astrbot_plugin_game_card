@@ -3,6 +3,7 @@
   <h1>多游戏角色高清一图流 (astrbot_plugin_game_card)</h1>
   <p>支持 <b>《鸣潮》</b> · <b>《绝区零》</b> · <b>《明日方舟：终末地》</b> · <b>《异环》</b> 的插件化全角色高清一图流攻略工具</p>
   <p>三层零 LLM Token 混合管线 · 两阶段自动巡检 · 会话订阅就绪推送 · 暗色工业风 Help 卡片</p>
+  <p><a href="https://github.com/Kaga33/astrbot_plugin_game_card/releases/latest">下载最新正式版</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="#效果预览">卡片预览</a></p>
 </div>
 
 ---
@@ -17,15 +18,16 @@
 | :--- | :--- | :--- | :--- | :--- |
 | **鸣潮** | `wuthering_waves` | `鸣潮`、`mc`、`ww` | 库街区《鸣潮》官方 WIKI | 共鸣链 (6)、武器推荐、声骸套装 + COST (`43311`)、轮切配队 |
 | **绝区零** | `zzz` | `绝区零`、`zzz`、`绝` | 米游社 OBC + HoYoWiki + BWIKI + Prydwen | 影画 (6)、音擎推荐、驱动盘 `4+2` & `4/5/6` 主词条、邦布协同 |
-| **明日方舟：终末地** | `endfield` | `终末地`、`zmd`、`endfield` | BWIKI 终末地 + Prydwen Endfield | 干员潜能 (5)、武器与基质方向、装备 3 件套、4 人连携配队 |
-| **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | BWIKI 异环 + GameKee + Prydwen NTE | 自选觉醒 (6)、弧盘推荐、空幕卡带与驱动特化、4 人异能环合配队 |
+| **明日方舟：终末地** | `endfield` | `终末地`、`zmd`、`endfield` | BWIKI + CEP + 基质工具箱 + wiki.gg + Prydwen | 干员档案、五档潜能、连携条件、武器与基质、精英化及专精材料 |
+| **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | NTE DB + BWIKI + GameKee + Prydwen | 六档觉醒与两次共鸣、弧盘、空幕卡带、驱动特化、异能环合配队、突破及技能材料 |
 
-> 新增游戏只需在 `core/games/<game_id>/` 下继承 `BaseGameAdapter` 实现适配器，系统会自动扫描发现并接入 `/card`、CLI 与 HTTP API。
+> 新游戏在 `core/games/<game_id>/` 中继承 `BaseGameAdapter` 即可接入查询。开发时请核对[设计与验收标准](DESIGN.md)和[数据源规范](docs/DATA_SOURCES.md)。
 
 ---
 
 ## 功能特性
 
+- **卡片按需换版**。更新并重载插件后照常查卡即可，无需为视觉变化执行全量 `/card sync`。CLI 和 HTTP API 也支持这项功能。
 - **高清 2x 精密战术板长图**：统一 `900px` 逻辑宽度（`1800px` 导出），按角色属性自动切换主题强调色，完整呈现养成优先级、面板参考、装备套装、配队方案与材料清单。
 - **三层零 LLM Token 混合管线**：
   - **Layer A（中文官方/社区图鉴）**：精准中文名、立绘、技能/材料/头像图标与自动双语词典构建；
@@ -33,7 +35,7 @@
   - **Layer C（本地手动覆盖 `overrides/`）**：支持仓库内置 `data/overrides/<game_id>/` 与运行期 `data_dir/overrides/<game_id>/` 热修正，优先级最高且永不被爬虫覆盖。
 - **两阶段零 Token 自动巡检 & 就绪推送**：
   - **阶段一**：纯 HTTP 轻量探测各游戏目录，首次初始化静默建立基线（绝不向群聊补推历史老角色）；
-  - **阶段二**：仅当发现新角色或已有角色更新时，按需调起单次 Playwright 抓取渲染；若新角色攻略尚未齐备则进入 `watching` 观察队列，待武器/套装/配队核心字段就绪后再向订阅会话节流推送。
+  - **阶段二**按需处理新角色、已有角色更新及查询发现的旧资料缺项。新角色攻略尚未齐备时进入 `watching` 观察队列，待核心资料就绪后再向订阅会话节流推送。
 - **暗色工业风 Help 帮助卡片**：`/card help` 动态读取 `metadata.yaml` 版本号，展示支持游戏矩阵、本地卡片统计、当前会话订阅状态与全量指令速查（支持缓存命中、`html_render` 降级与 `/card help text` 纯文本兜底）。
 - **规范数据隔离与无损迁移**：所有持久化数据（`games/<game_id>/{chars,cards,kb_docs,assets}`、`subscriptions.json`、`push_state.json`、`config_state.json`、`help_cache/`、`overrides/`）统一存储于 `data/plugin_data/astrbot_plugin_game_card`，插件源码目录只保留代码与静态资源；支持从旧目录 `data/plugin_data/astrbot_plugin_ww_card` 及旧版鸣潮存量目录启动时自动无损迁移至新目录与 `games/wuthering_waves/`（亦可通过环境变量 `GAME_CARD_DATA_DIR` 自定义数据目录，兼容旧变量 `WW_CARD_DATA_DIR`）。
 
@@ -41,11 +43,13 @@
 
 ## 效果预览
 
-> 实际渲染分辨率为 `1800px` 宽 2x 高清 PNG（下表为压缩预览图）：
+实际输出为 `1800px` 宽的 PNG，点击下方预览可查看完整攻略。
 
-| 鸣潮 · 长离（热熔） | 鸣潮 · 菲比（衍射） | 绝区零 · 星见雅（烈霜） | 终末地 · 莱万汀（灼热） | 异环 · 娜娜莉（灵系） |
-| :---: | :---: | :---: | :---: | :---: |
-| <img src="docs/preview_changli.jpg" alt="长离一图流预览" width="180" /> | <img src="docs/preview_phoebe.jpg" alt="菲比一图流预览" width="180" /> | <img src="docs/preview_zzz_miyabi.jpg" alt="星见雅一图流预览" width="180" /> | <img src="docs/preview_endfield_laevatain.jpg" alt="莱万汀一图流预览" width="180" /> | <img src="docs/preview_nte_nanally.jpg" alt="娜娜莉一图流预览" width="180" /> |
+| 鸣潮 · 莉莉 | 绝区零 · 知更鸟 | 终末地 · 小刻 | 异环 · 残虹 |
+| :---: | :---: | :---: | :---: |
+| [![莉莉](docs/preview_ww_lily.jpg)](docs/preview_ww_lily.jpg) | [![知更鸟](docs/preview_zzz_robin.jpg)](docs/preview_zzz_robin.jpg) | [![小刻](docs/preview_endfield_kay.jpg)](docs/preview_endfield_kay.jpg) | [![残虹](docs/preview_nte_zankou.jpg)](docs/preview_nte_zankou.jpg) |
+
+早期版本样图可查看 [长离](docs/preview_changli.jpg)、[菲比](docs/preview_phoebe.jpg)、[星见雅](docs/preview_zzz_miyabi.jpg)、[莱万汀](docs/preview_endfield_laevatain.jpg) 和 [娜娜莉](docs/preview_nte_nanally.jpg)。
 
 <details>
 <summary>点击展开 Help 帮助卡片效果预览</summary>
@@ -95,13 +99,26 @@ astrbot_plugin_game_card/
 ## 方式一：AstrBot 用户安装与使用
 
 ### 1. 安装插件与依赖
-1. 在 AstrBot 后台 **插件市场 / 从 GitHub 安装** 填写仓库地址直接安装，或克隆至 `data/plugins/astrbot_plugin_game_card`。
+1. 在 AstrBot 后台选择从 GitHub 安装，填写 `https://github.com/Kaga33/astrbot_plugin_game_card`。也可下载[正式版 ZIP](https://github.com/Kaga33/astrbot_plugin_game_card/releases/latest)，解压到 `data/plugins/` 后检查 `astrbot_plugin_game_card/main.py` 是否存在。
 2. 确保运行环境中已安装运行时依赖与 Chromium 浏览器：
    ```bash
-   pip install -r requirements.txt
-   playwright install chromium
+   python -m pip install -r requirements.txt
+   python -m playwright install chromium
    ```
    > **提示**：若 AstrBot 运行环境未内置 Chromium，可在插件配置项 `sync_python_path` 或环境变量 `GAME_CARD_PYTHON`（兼容旧变量 `WW_CARD_PYTHON`）中指定已就绪 Playwright Chromium 的 Python 解释器路径；如需自定义持久化数据目录，可设置环境变量 `GAME_CARD_DATA_DIR`（兼容旧变量 `WW_CARD_DATA_DIR`）。
+
+### 插件升级后，旧卡怎样更新
+
+先看[更新日志](CHANGELOG.md)中的依赖变更。使用外部 Python 时，依赖和浏览器也要安装到该解释器环境。升级保留原数据目录。
+
+直接发送 `/card 终末地 小刻` 或 `异环残虹一图流`。第一次查询某张旧卡时，插件比较游戏模板和共享组件的版本。若本地有同名角色资料及所需素材，会离线重绘这一张图，之后直接复用。单纯的换版不会联网抓取资料、重置抓取时间或补推历史角色。
+
+| 本地情况 | 处理方式 |
+| --- | --- |
+| 只有 PNG、资料不可读或暂时无法渲染 | 有可用旧图时继续发送。AstrBot 渲染失败后冷却 5 分钟，下一次查询再尝试。请确保渲染解释器已按 `requirements.txt` 安装依赖及 Chromium，部分图鉴资源需要支持 AVIF 的 Pillow。 |
+| 本地已有 JSON，缺少原图 | 先尝试使用本地素材生成图片。缺少原始资料时，离线重绘无法凭空补出图标和材料。 |
+| 查询发现资料缺项 | 开启 `enable_auto_sync` 时，已启用游戏随常规巡检静默补齐，每游戏每轮最多追加一个，计入既有静默更新上限。待补记录暂存在内存，重启后再次查询会重新识别。管理员也可使用 `/card sync nte fix` 立即发起异环修缺。 |
+| 确认角色资料错配 | 暂停发送错卡。启用 `enable_on_demand_sync` 且命中目录时尝试单角色校正。关闭按需同步不影响正常离线换版。 |
 
 ### 2. 聊天指令速查（`/card` 与 `/一图流` 互通）
 
@@ -114,7 +131,7 @@ astrbot_plugin_game_card/
 | `/card subs` | 所有人 | 查看当前会话已订阅游戏、自动巡检状态与各游戏基线/观察队列进度 |
 | `/card sub [游戏列表 / all]` | 群管 / Bot管 / 私聊 | 订阅指定、多个（支持空格/逗号/连写如 `鸣潮绝区零`）或全部游戏的新角色自动推送 |
 | `/card unsub [游戏 / all]` | 群管 / Bot管 / 私聊 | 退订指定游戏或清空当前会话的自动推送订阅 |
-| `/card sync [游戏 / all] [force]` | Bot 管理员 | 手动触发指定或全部游戏后台增量同步（`force` 为强制重刷） |
+| `/card sync [游戏 / all] [force / fix]` | Bot 管理员 | 手动后台增量同步。`force` 强制重刷，`fix` 检查缺项和过期模板并联网修复 |
 | `/一图流 <子指令或角色>` | 对应权限 | `/card` 指令组的中文别名，如 `/一图流 sub zzz`、`/一图流 终末地 佩丽卡` |
 | `/更新鸣潮一图流 [force]` | Bot 管理员 | **向后兼容保留**：等价于 `/card sync wuthering_waves [force]` |
 
@@ -123,13 +140,13 @@ astrbot_plugin_game_card/
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `enabled_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | 全局启用的游戏 ID 列表（版本新增游戏时自动合入一次，手动禁用会保留） |
-| `enable_auto_sync` | `bool` | `true` | 是否开启后台两阶段零 Token 自动巡检 |
+| `enable_auto_sync` | `bool` | `true` | 是否开启后台巡检及资料缺项的静默补齐。离线换版不依赖此项 |
 | `sync_interval_minutes` | `int` | `240` | 自动巡检周期（分钟，最低限制 `30`） |
 | `enable_push` | `bool` | `true` | 是否向已订阅会话自动推送新就绪角色一图流 |
 | `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | `/card sub` 不传参数时默认订阅的游戏列表（升级新增游戏自动对齐） |
 | `push_readiness_required` | `bool` | `true` | 是否严格等待攻略核心字段齐备后再推送 |
 | `http_proxy` | `string` | `""` | 可选代理地址（访问海外结构化源时使用） |
-| `enable_on_demand_sync` | `bool` | `true` | 本地未缓存但官方图鉴存在时是否自动按需联网同步并生成卡片 |
+| `enable_on_demand_sync` | `bool` | `true` | 本地未缓存或资料确认错配时，命中公开角色目录后是否按需联网同步 |
 | `sync_python_path` | `string` | `""` | 可选覆盖外部 Playwright Python 解释器路径 |
 
 ---
@@ -154,6 +171,7 @@ python cli.py --game endfield --probe
 python cli.py --game zzz --sync --limit 2
 python cli.py --game endfield --sync --char 佩丽卡 莱万汀
 python cli.py --game wuthering_waves --sync --render-only   # 仅离线重渲染本地 JSON
+python cli.py --game endfield --sync --render-only --char 小刻   # 仅离线重绘单张
 
 # 3) 单角色查图 / 按需生成（支持外号）
 python cli.py 今汐
@@ -201,6 +219,6 @@ curl -o miyabi.png "http://127.0.0.1:8765/card?game=zzz&name=星见雅"
 - 本项目采集的公开免登录资料来源于以下站点（详见 [docs/DATA_SOURCES.md](docs/DATA_SOURCES.md)）：
   - **《鸣潮》**：库街区《鸣潮》官方 WIKI（`wiki.kurobbs.com`）、鸣潮 BWIKI
   - **《绝区零》**：米游社观测枢（`baike.mihoyo.com`）、HoYoWiki（`wiki.hoyolab.com`）、BWIKI 绝区零、`Prydwen.gg`
-  - **《明日方舟：终末地》**：BWIKI 终末地（`wiki.biligame.com/zmd`）、`Prydwen.gg`
-  - **《异环》**：BWIKI 异环（`wiki.biligame.com/yh`）、GameKee 异环、`Prydwen.gg`
+  - **《明日方舟：终末地》** 采用 BWIKI、[CEP](https://end.canmoe.com/zh-CN/wiki/characters)、[基质工具箱](https://endfield.ooo.run/zh/operators/kay)、[wiki.gg](https://endfield.wiki.gg/) 及 Prydwen。
+  - **《异环》** 采用 [NTE DB](https://nte-db.pages.dev/zh-CN/characters/1036/)、BWIKI、GameKee 和 Prydwen。
 - 相关游戏立绘、图标、角色名称及设定知识产权分别归 **库洛游戏（KURO GAMES）**、**米哈游（miHoYo / HoYoverse）**、**鹰角网络（Hypergryph）**、**完美世界 / Hotta Studio** 及各社区原作者所有。攻略数值与配队建议仅供参考，本项目仅限个人学习、技术研究与非商业交流使用，请勿用于高频恶意爬取或侵犯原版权方权益的用途，如有侵权请联系删除。

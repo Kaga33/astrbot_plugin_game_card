@@ -31,6 +31,7 @@
     "Anomaly": "异常",
     "Support": "支援",
     "Defense": "防护",
+    "Defence": "防护",
     "Rupture": "命破",
     "Armorer": "锋御",
     "Vanguard": "锋御"
@@ -104,6 +105,7 @@
     "Health": "生命值",
     "Defense%": "防御力%",
     "Defense": "防御力",
+    "Defence": "防御力",
     "ATK%": "攻击力%",
     "HP%": "生命值%",
     "DEF%": "防御力%",
@@ -113,6 +115,7 @@
     "DEF": "防御力"
   },
   "stat_phrases": {
+    "Initial": "初始",
     "top priorities until ability cap": "优先达机制上限",
     "top priority until ability cap": "优先达机制上限",
     "in statscreen": "面板",
@@ -144,6 +147,7 @@
     "Ellen": "艾莲·乔",
     "anby-demara": "安比·德玛拉",
     "anby-demara-soldier-0": "零号·安比",
+    "Soldier 0 - Anby": "零号·安比",
     "soldier-11": "「11号」",
     "Soldier 11": "「11号」",
     "trigger": "「扳机」",

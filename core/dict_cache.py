@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .quality import evaluate_card_quality
+from .aliases import safe_filename
+from .quality import evaluate_card_quality, has_profile_mismatch
 
 
 def is_retryable_http_error(exc: Exception) -> bool:
@@ -136,6 +137,38 @@ def update_url_manifest_entry(
         save_url_manifest(manifest_path, manifest)
 
 
+def _profile_coverage(data: dict[str, Any], *, compare_counts: bool = True) -> dict[str, int]:
+    """比较同一类资料的完整性，防止一类新增掩盖另一类丢失。"""
+    ch = data.get("character") or {}
+    fields = ("portrait_local", "portrait_stand_local", "portrait_bg_local", "element_icon_local",
+              "class_icon_local", "specialty_icon_local", "role_icon_local", "weapon_type_icon_local",
+              "arc_icon_local")
+    counts = {key: 1 for key in fields if ch.get(key)}
+    for section, group in data.items():
+        if isinstance(group, dict):
+            for field in ("items", "sets", "priority", "four_pc", "main_stats"):
+                if group.get(field):
+                    counts[f"{section}:{field}"] = 1
+    partial = (data.get("meta") or {}).get("hoyowiki_materials_partial") or []
+    for name, group in (data.get("materials") or {}).items():
+        if isinstance(group, list) and group:
+            # 跨版本可能合并材料。同版本缺项或来源明确标注为不完整时不能覆盖旧清单。
+            counts[f"materials:{name}"] = len(group) if compare_counts else 1
+            if name not in partial:
+                counts[f"materials_complete:{name}"] = 1
+            if all(isinstance(mat, dict) and mat.get("icon_local") for mat in group):
+                counts[f"material_icons:{name}"] = 1
+    for key in ("potentials", "awakenings", "mindscapes", "resonances", "skills"):
+        group = (data.get("skills") or {}).get("priority") if key == "skills" else ch.get(key)
+        items = [item for item in group or [] if isinstance(item, dict)]
+        counts[f"icons:{key}"] = sum(bool(item.get("icon_local")) for item in items)
+        if key == "potentials":
+            counts["potential_stages"] = sum(bool(item.get("stage_icon_local")) for item in items)
+        if key != "skills":
+            counts[f"text:{key}"] = sum(bool(item.get("summary")) for item in items)
+    return counts
+
+
 def should_preserve_existing_card(
     old_json: dict[str, Any] | None,
     new_json: dict[str, Any],
@@ -143,31 +176,31 @@ def should_preserve_existing_card(
     game_id: str = "",
 ) -> bool:
     """防回退覆盖保护：实时评估新旧卡片质量，仅当新版出现质量倒退时拒绝覆盖。"""
+    if has_profile_mismatch(game_id, new_json):
+        return True
     if not isinstance(old_json, dict) or not old_json:
         return False
-    old_meta = old_json.get("meta") or {}
+    old_meta = old_json.get("meta") if isinstance(old_json.get("meta"), dict) else {}
     new_meta = new_json.get("meta") or {}
     gid = (
         game_id
         or str(new_meta.get("game_id") or "")
         or str(old_meta.get("game_id") or "")
     )
-    old_issues = evaluate_card_quality(gid, old_json)
     new_issues = evaluate_card_quality(gid, new_json)
+    if "profile_mismatch" in new_issues:
+        return True
+    intended_name = str((new_json.get("character") or {}).get("name") or "")
+    if has_profile_mismatch(gid, old_json, file_stem=safe_filename(intended_name)):
+        return bool(new_issues)
+    old_issues = evaluate_card_quality(gid, old_json)
     if len(new_issues) > len(old_issues):
         return True
-    if gid == "zzz":
-        old_mats = old_json.get("materials") or {}
-        new_mats = new_json.get("materials") or {}
-        old_has_mats = isinstance(old_mats, dict) and bool(
-            old_mats.get("ascension_60") or old_mats.get("skill_upgrade")
-        )
-        new_has_mats = isinstance(new_mats, dict) and bool(
-            new_mats.get("ascension_60") or new_mats.get("skill_upgrade")
-        )
-        if old_has_mats and not new_has_mats:
-            return True
-    return False
+    old_rev, new_rev = old_meta.get("catalog_update_at"), new_meta.get("catalog_update_at")
+    compare_counts = not (old_rev and new_rev and old_rev != new_rev)
+    old_coverage = _profile_coverage(old_json, compare_counts=compare_counts)
+    new_coverage = _profile_coverage(new_json, compare_counts=compare_counts)
+    return any(new_coverage.get(k, 0) < n for k, n in old_coverage.items())
 
 
 def resolve_rsc_value(
@@ -406,8 +439,9 @@ def are_same_portrait_assets(portrait_path: Path, stand_path: Path) -> bool:
             if not has_alpha:
                 return False
             trimmed_p = trim_transparent_image(im_p)
-            if trimmed_p.size != im_s.size:
+            trimmed_s = trim_transparent_image(im_s)
+            if trimmed_p.size != trimmed_s.size:
                 return False
-            return trimmed_p.convert("RGBA").tobytes() == im_s.convert("RGBA").tobytes()
+            return trimmed_p.convert("RGBA").tobytes() == trimmed_s.convert("RGBA").tobytes()
     except Exception:
         return False

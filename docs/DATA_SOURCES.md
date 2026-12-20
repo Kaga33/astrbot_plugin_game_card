@@ -1,7 +1,7 @@
 # 公开免登录数据源规范 (`docs/DATA_SOURCES.md`)
 
-> 本文档记录经过真实网络实测（2026-12-02）验证的各游戏**完全免登录、零 Cookie、零 LLM Token** 公开数据源端点、字段结构、请求头约定、防风控策略与已淘汰接口记录。  
-> 所有阶段一目录探测接口均采用纯 HTTP 请求，严禁启动浏览器；阶段二仅在存在新增或变动角色时按需采集。
+> 接口初测于 2026-12-02，角色补充资料抽验于 2026-12-20。公开页面的字段和可用性可能随版本变化。以下资料免登录，不需要 Cookie 或付费模型。
+> 阶段一仅用 HTTP 探测目录。阶段二在有新角色、资料更新或确认缺项时按需采集。样式变化只读本地资料。
 
 ---
 
@@ -23,11 +23,18 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 ### 1.3 单源异常隔离与覆盖兜底
 
 - **单源故障不中断**：同一款游戏的 Layer A（图鉴）与 Layer B（攻略）若某一个辅助源超时或结构变动，仅记录告警并保留已抓取的可用字段，不得阻断其他源或其他游戏的巡检。
-- **全源均失败才报异常**：仅当该角色所有可用图鉴源均失败时，才将该角色记入 `failed` 队列等待下轮重试。
+- **必要词典与补充来源**分别处理。关键中文映射在线和缓存均缺时中止，不能猜译。补充来源失败时仍可保留其他已核实资料。所有图鉴均失败、身份冲突无法排除、渲染失败或将覆盖更完整的旧卡时，该项计入 `failed`。
 - **Layer C 手动覆盖最高优先级**：`data_dir/overrides/<game_id>/<char>.json`（运行期）与 `data/overrides/<game_id>/<char>.json`（仓库内置）永不被自动爬虫覆盖，用于第一时间补齐或修正特殊新角色。
 - **瞬态异常与空载荷退避重试**：Prydwen（ZZZ/终末地/异环）与 HoYoWiki 详情请求须经 `core.dict_cache.is_retryable_http_error` 对 `408`/`429`/`5xx`/超时/网络异常及空 RSC 或空 `page` 载荷做指数退避重试（`404` 等非瞬态错误直接快速失败）。
 
 ---
+
+### 1.4 新游戏资料核验
+
+- 先建一份样本记录，列出角色 ID、简中名、不同形态、数据版本，以及立绘、头像、独立背景、属性、职业、武器、技能、节点和材料分别由哪个字段提供。分清有图未采集、通用标识、仅部分阶有插画、尚无可靠资料。社区资料缺图不能证明游戏客户端没有该图。
+- 目录、详情和图片必须能归到同一角色。英文短词、数字、前缀、同星同类、网页中第一张带“立绘”的图均不足以单独认定身份。目录无星级时保留未知值。备用图成功后记录实际 URL 的指纹，后续可以重试主图。
+- 相同技能按槽位合并，节点按实际序号合并，保留并列优先级。每组测算统一角色配置、增益基准及团队或个人口径。没有实测来源时不补推测性数值、默认目标等级或推荐位。
+- 模板摘要与数据修缺分开。`meta.template_hash` 覆盖共享底板、游戏模板、静态引用及布局版本。`needs_profile_update` 只判断资料缺口。旧 JSON 在新模板上安全重绘不代表新字段已经采集完成。
 
 ## 2. 《鸣潮》(`wuthering_waves`)
 
@@ -94,7 +101,13 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
   - 实测页面包含：`Kit`、`Review`、`Build`（音擎推荐、驱动盘 4+2 套装、4/5/6 号位主词条与副词条优先级 `substats`）、`SD/DA Analytics`、`Teams & Synergy`（配队与 `bangboo` 推荐）、`mindscapes`、`Calculations`，图像来自 `cdn.prydwen.gg`。
 - **已验证迁移说明**：Prydwen 已从旧 Gatsby 架构迁移为 Next.js App Router，旧 `/page-data/zenless/characters/page-data.json` 返回 `410 Gone`；解析器须直接解析 SSR HTML DOM / `self.__next_f` RSC 载荷，不再依赖 `page-data.json` 或 `__NEXT_DATA__`。
 
-### 3.4 已淘汰不可用源记录
+### 3.4 双语角色与材料核对
+
+中文目录优先。英文补查要保留姓名数字、核对角色页类别和 ID，已有中文名时与当前角色全名或已核实简称交叉检查。例如“11 号”与“零号·安比”不能凭共同英文单词合并。英文资料只能提供同一角色的素材和可反查简中的物品。
+
+晋升、核心技与主动技能按组逐项补缺，已有物品不重复加算。同组解析不全时用 `meta.hoyowiki_materials_partial` 标记受影响的显示组，并纳入修缺。双语均返回合格页面且尚无资料时才能使用 `hoyowiki_materials_pending`。不能以缺项版本覆盖完整清单。
+
+### 3.5 已淘汰不可用源记录
 
 - `https://api.hakush.in/zzz/data/*.json`（`character.json`、`weapon.json`、`equipment.json`、`bangboo.json`）：2026-12-02 实测 TLS 握手失败（`SSL: UNEXPECTED_EOF_WHILE_READING`），已移出主链路。
 
@@ -125,7 +138,13 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
   - 实测页面包含：`Kit`、`Review`、`Build`、`Best Weapons`、`Gear`、`Best Teams`、`Attributes (level 90)`、`Skills`、`Talents`、`Potential (dupes)`，资源来自 `cdn.prydwen.gg`。
 - **中英映射**：通过 Layer A（BWIKI 干员/武器/装备/材料中文条目）+ `core/games/endfield/i18n_terms.json` 确定性翻译映射回精准中文，零 LLM Token 消耗。
 
-### 4.3 已验证受限源记录（暂不接入主链路）
+### 4.3 干员档案、图标和材料
+
+- [CEP 简中干员目录](https://end.canmoe.com/zh-CN/wiki/characters) 提供中文名与干员 ID 的对应关系。详情核对标题及立绘 ID 后，补充技能、潜能、图标与材料。部分图像使用 AVIF，渲染环境需具备对应的 Pillow 解码支持。BWIKI 缺人事档案时，可按代号核对[基质工具箱人事页](https://endfield.ooo.run/zh/operators/kay)。
+- [小刻的中文图鉴](https://end.canmoe.com/zh-CN/wiki/characters/chr_0040_sweetpie)可核实五档潜能及第 1、3、5 潜的独立插画。五个通用阶标来自 [wiki.gg](https://endfield.wiki.gg/images/Potential_1.png) 的 `Potential_{n}.png`。两类媒体独立绑定，不将有插画的节点自动列为推荐。
+- [Prydwen 小刻](https://www.prydwen.gg/arknights-endfield/characters/kay) 的同一组测算相对零潜标注，团队和个人分开。技能顺序缺目标等级时只列排序。精英化 1 至 4 阶、四项技能升至 9 级、专精三分别汇总，范围不包含未核实的经验和天赋支出。
+
+### 4.4 已验证受限源记录（暂不接入主链路）
 
 - **森空岛 (`zonai.skland.com`)**：`https://zonai.skland.com/web/v1/wiki/item/catalog` 直接免登录访问返回 `401 Unauthorized`（`https://wiki.skland.com/endfield` 为需要鉴权参数的 SPA），违反“公开免登录”原则，阶段一不依赖森空岛。
 - **灰机 Wiki (`endfield.huijiwiki.com/api.php`)**：直接 API 请求返回 `403 Forbidden`，暂不接入。
@@ -150,7 +169,7 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 - **目录树**：`GET https://www.gamekee.com/v1/wiki/entry`（Header `game-alias: yh`、`game-id: 50442`、`Referer: https://www.gamekee.com/yh/`），映射自机角色与卡带 `content_id`（`零（女主）`/`零（男主）` 归并至 `异能者·零`）。
 - **详情文本**：`GET https://www.gamekee.com/v1/content/detail/{content_id}`，解析 `content_json` 中的 `skill-info`（`常规技能`中文名、`觉醒效果` 1~6 觉中文标题与描述、`共鸣效果` 3/6 觉加成），并补齐 BWIKI 缺失的 `迪亚波罗斯` 卡带效果。
-- **已知避坑**：`cdnimg-v2.gamekee.com` 图片直链对非浏览器请求返回 `HTTP 567`，故仅消费 GameKee JSON 文本字段，图片资产统一从 `cdn.prydwen.gg` 与 `patchwiki.biligame.com` 本地化。
+- **已知避坑**。`cdnimg-v2.gamekee.com` 图片直链曾返回 `HTTP 567`，只消费已核实的文本。未完成的角色页可能借用其他人物的招式。详情名称、页面状态与技能归属需要同时核对。残虹旧缓存中出现哈尼娅专属技能或共鸣时停止发图，正常队友名不参与该判断。
 
 ### 5.3 Layer B 结构化攻略主力：Prydwen NTE（已验证 `200 OK`）
 
@@ -160,7 +179,13 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 ---
 
-## 6. 实测验证汇总表（2026-12-07）
+### 5.4 NTE DB 简中档案与专属素材
+
+以 [残虹](https://nte-db.pages.dev/zh-CN/characters/1036/) 为例，先从 `/data/locales/zh-CN.json` 与 `/data/core/characters.json` 按实装状态和唯一中文名查 ID。`/data/core/characters/1036.json` 的 ID 与姓名再次通过后，才合并立绘、独立背景、技能、被动、六档觉醒和 3、6 觉共鸣。弧盘按中文全名与混频等级取效果。补充接口不可用时可回退其他已验证来源。
+
+突破按六阶段汇总，技能按四项各 1 至 10 级汇总。缺少阶段时不展示为完整总量。未知物品星级用中性色。[Prydwen 残虹](https://www.prydwen.gg/neverness-to-everness/characters/zankou) 的 `dupe_aN` 与 `dupe_aN_solo` 分组排序，节点不混用两个系列的较大值。
+
+## 6. 历史实测汇总表（2026-12-07）
 
 | 游戏 | 数据源 | 角色/层级 | HTTP 状态 | 关键限制 / 备注 |
 | :--- | :--- | :--- | :--- | :--- |

@@ -5,15 +5,18 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import re
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime
+from functools import lru_cache
 from html import unescape
 from pathlib import Path
 from typing import Any
 
+from ...aliases import AliasResolver
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
@@ -46,13 +49,14 @@ DEFAULT_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 I18N_TERMS_PATH = Path(__file__).resolve().parent / "i18n_terms.json"
 
 _PERCENT_STATS = frozenset(
     {
         "Attack",
         "Attack%",
+        "ATK",
         "ATK%",
         "Crit Rate",
         "Crit Rate%",
@@ -66,7 +70,11 @@ _PERCENT_STATS = frozenset(
         "CRIT DMG%",
         "CRIT Damage",
         "CRIT Damage%",
+        "HP",
         "HP%",
+        "Defense",
+        "Defence",
+        "DEF",
         "DEF%",
         "PEN Ratio",
         "PEN Ratio%",
@@ -119,6 +127,30 @@ def clean_cjk_name(text: str) -> str:
 def norm_token(text: str) -> str:
     """将中英文名称归一化为仅包含小写字母、数字与汉字的键。"""
     return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", clean_cjk_name(text).lower())
+
+
+@lru_cache(maxsize=1)
+def _agent_aliases() -> AliasResolver:
+    """来源身份只信任随包发布的别名，用户查询别名不参与跨站条目关联。"""
+    return AliasResolver(I18N_TERMS_PATH.with_name("aliases.json"))
+
+
+def _same_agent_title(canonical: str, title: str) -> bool:
+    """接受已知简称及完整分段前缀（如星徽·比利），不以目录的错误 ID 自证。"""
+    expected = _agent_aliases().resolve_name(clean_cjk_name(canonical))
+    actual = _agent_aliases().resolve_name(clean_cjk_name(title))
+    return bool(actual) and (
+        norm_token(actual) == norm_token(expected)
+        or expected.startswith((actual + "·", actual + "&"))
+    )
+
+
+def _agent_words_match(short: str, full: str) -> bool:
+    """保留完整单词和全部数字，避免 Soldier 11、Soldier 0 - Anby 互相命中。"""
+    tokens = set(re.findall(r"[a-z]+|\d+", short.lower()))
+    return bool(tokens) and tokens <= set(re.findall(r"[a-z]+|\d+", full.lower())) and (
+        re.findall(r"\d+", short) == re.findall(r"\d+", full)
+    )
 
 
 def clean_html_text(raw_html: str) -> str:
@@ -531,7 +563,9 @@ def fetch_hoyowiki_dictionaries(
                     )
                     page = (detail.get("data") or {}).get("page") or {}
                     p_name = str(page.get("name") or "").strip()
-                    if not p_name:
+                    if (not p_name or detail.get("retcode") not in (None, 0)
+                            or any(str(page.get(k) or ep_id) != ep_id for k in ("id", "entry_page_id"))
+                            or str(page.get("menu_id") or menus[key]) != menus[key]):
                         continue
                     target_list.append(
                         {
@@ -588,15 +622,10 @@ def build_en_zh_dictionaries(
             return direct
         if not allow_prefix:
             return None
-        zn = norm_token(zh_name)
-        if len(zn) < 2:
-            return None
         cands = [
             obj
             for obj in obc_by_norm.values()
-            if clean_cjk_name(obj.get("name") or "").startswith(f"{zh_name}·")
-            or clean_cjk_name(obj.get("name") or "").startswith(f"{zh_name}&")
-            or norm_token(obj.get("name") or "").startswith(zn)
+            if _same_agent_title(obj.get("name") or "", zh_name)
         ]
         return cands[0] if len(cands) == 1 else None
 
@@ -633,50 +662,47 @@ def build_en_zh_dictionaries(
         return mapping
 
     agents_map = _pair_category("agents", obc_agents_by_norm, allow_prefix=True)
-    hoyo_en_agents_by_norm = {
-        norm_token(x.get("name") or ""): x
-        for x in (hoyo_lists.get("agents") or {}).get("en") or []
-        if x.get("entry_page_id") and x.get("name")
+    agent_lists = hoyo_lists.get("agents") or {}
+    agent_titles_by_ep = {
+        str(item["entry_page_id"]): clean_cjk_name(item.get("name") or "")
+        for item in agent_lists.get("zh") or [] if item.get("entry_page_id")
     }
+    en_agents = [item for item in agent_lists.get("en") or [] if item.get("entry_page_id") and item.get("name")]
+    known_names = {norm_token(k): v for k, v in (terms.get("character_overrides") or {}).items()}
+    # 两页标题明确指向不同角色时，不能因 entry_page_id 相同就直接采信其中一页。
+    conflicts = set()
+    for row in en_agents:
+        ep = str(row["entry_page_id"])
+        expected = known_names.get(norm_token(row["name"]))
+        title = agent_titles_by_ep.get(ep, "")
+        if expected and _has_cjk(title) and not _same_agent_title(expected, title):
+            conflicts.add(ep)
+    en_only = [a for a in en_agents if not _has_cjk(agent_titles_by_ep.get(str(a["entry_page_id"]), ""))]
+    ids_by_name: dict[str, set[str]] = {}
+    for ep, title in agent_titles_by_ep.items():
+        if ep in conflicts or not _has_cjk(title):
+            continue
+        hit = _match_obc_by_zh(title, obc_agents_by_norm, allow_prefix=True)
+        name = (hit or {}).get("name") or _agent_aliases().resolve_name(title)
+        if name:
+            ids_by_name.setdefault(norm_token(name), set()).add(ep)
     # 补充 character_overrides 静态映射与单语 HoYoWiki 条目对齐
     for k, zh_target in (terms.get("character_overrides") or {}).items():
         nk = norm_token(k)
         canonical_zh = clean_cjk_name(zh_target)
         obc_hit = obc_agents_by_name.get(canonical_zh) or obc_agents_by_norm.get(norm_token(canonical_zh))
-        existing = dict(agents_map.get(nk) or {})
-        if not existing or not existing.get("entry_page_id"):
-            # 反查 HoYoWiki ep_id（含前缀匹配如 星徽·比利 -> 星徽·比利·奇德 / 卢西娅 -> 卢西娅·艾洛温）
-            for v in list(agents_map.values()):
-                v_zh = v.get("zh_name") or ""
-                if v_zh and (v_zh == canonical_zh or canonical_zh.startswith(v_zh)):
-                    if not existing:
-                        existing = dict(v)
-                    else:
-                        existing.setdefault("entry_page_id", v.get("entry_page_id") or "")
-                        if not existing.get("entry_page_id"):
-                            existing["entry_page_id"] = v.get("entry_page_id") or ""
-                        if not existing.get("icon_url"):
-                            existing["icon_url"] = v.get("icon_url") or ""
-                        if not existing.get("en_name"):
-                            existing["en_name"] = v.get("en_name") or ""
-                    break
-        if not existing.get("entry_page_id"):
-            en_hit = hoyo_en_agents_by_norm.get(nk)
-            if not en_hit:
-                tokens = [t for t in re.split(r"[^a-z0-9]+", str(k or "").lower()) if len(t) >= 3]
-                for en_k, en_item in hoyo_en_agents_by_norm.items():
-                    if tokens and all(t in en_k for t in tokens):
-                        en_hit = en_item
-                        break
-            if en_hit:
-                existing["entry_page_id"] = str(en_hit.get("entry_page_id") or "")
-                existing.setdefault("en_name", str(en_hit.get("name") or k))
-                if not existing.get("icon_url"):
-                    existing["icon_url"] = str(en_hit.get("icon_url") or "")
+        ids = ids_by_name.get(norm_token(canonical_zh))
+        if not ids:
+            # 简中列表尚未收录时才用英文反查，已明确属于其他人的条目不可用。
+            exact = [a for a in en_only if norm_token(a["name"]) == nk]
+            matches = exact or [a for a in en_only if _agent_words_match(k, a["name"])]
+            ids = {str(a["entry_page_id"]) for a in matches}
+        ep = next(iter(ids)) if len(ids) == 1 else ""
+        existing = next((a for a in en_agents if str(a["entry_page_id"]) == ep), {})
         agents_map[nk] = {
             "zh_name": canonical_zh,
-            "en_name": existing.get("en_name") or k,
-            "entry_page_id": existing.get("entry_page_id") or "",
+            "en_name": existing.get("name") or k,
+            "entry_page_id": ep,
             "icon_url": (obc_hit or {}).get("icon_url") or existing.get("icon_url") or "",
             **({"obc": obc_hit} if obc_hit else {}),
         }
@@ -739,17 +765,19 @@ def build_en_zh_dictionaries(
                 **({"obc": obc_hit} if obc_hit else {}),
             }
 
-    agents_zh_to_ep: dict[str, str] = {}
+    # 同一角色的多个词典拼法若落到不同 ID，不以列表顺序决定详情归属。
     for v in agents_map.values():
-        zh_n = v.get("zh_name")
-        ep = v.get("entry_page_id")
-        if zh_n and ep:
-            agents_zh_to_ep[zh_n] = ep
-            agents_zh_to_ep.setdefault(norm_token(zh_n), ep)
+        if v.get("zh_name") and v.get("entry_page_id") and v["entry_page_id"] not in conflicts:
+            ids_by_name.setdefault(norm_token(v["zh_name"]), set()).add(v["entry_page_id"])
+    agents_zh_to_ep = {name: next(iter(ids)) for name, ids in ids_by_name.items() if len(ids) == 1}
+    for name in [*obc_agents_by_name, *(v["zh_name"] for v in agents_map.values())]:
+        if norm_token(name) in agents_zh_to_ep:
+            agents_zh_to_ep[name] = agents_zh_to_ep[norm_token(name)]
 
     return {
         "agents_en_norm": agents_map,
         "agents_zh_to_ep": agents_zh_to_ep,
+        "agent_titles_by_ep": agent_titles_by_ep,
         "engines_en_norm": engines_map,
         "discs_en_norm": discs_map,
         "bangboos_en_norm": bangboos_map,
@@ -763,7 +791,7 @@ def build_en_zh_dictionaries(
 
 
 def _parse_dollar_material_list(raw_item: Any) -> list[dict[str, Any]]:
-    """解析 HoYoWiki '$[{...}]$' 格式材料条目。"""
+    """解析 HoYoWiki 材料。空槽可忽略，非空损坏项以空字典保留缺项信号。"""
     if isinstance(raw_item, dict):
         return [raw_item]
     if isinstance(raw_item, list):
@@ -772,7 +800,7 @@ def _parse_dollar_material_list(raw_item: Any) -> list[dict[str, Any]]:
             out.extend(_parse_dollar_material_list(sub))
         return out
     if not isinstance(raw_item, str):
-        return []
+        return [{}] if raw_item else []
     s = raw_item.strip()
     if s.startswith("$") and s.endswith("$"):
         s = s[1:-1].strip()
@@ -781,12 +809,12 @@ def _parse_dollar_material_list(raw_item: Any) -> list[dict[str, Any]]:
     try:
         parsed = json.loads(s)
         if isinstance(parsed, list):
-            return [x for x in parsed if isinstance(x, dict)]
+            return [x if isinstance(x, dict) else {} for x in parsed if x]
         if isinstance(parsed, dict):
             return [parsed]
     except Exception:
         pass
-    return []
+    return [{}]
 
 
 def infer_material_rarity(name: str, obc_mats_by_norm: dict[str, dict[str, Any]] | None = None) -> int:
@@ -822,18 +850,19 @@ def _accumulate_material(
     multiplier: int = 1,
     materials_by_ep_id: dict[str, dict[str, Any]] | None = None,
     obc_mats_by_norm: dict[str, dict[str, Any]] | None = None,
-) -> None:
+) -> bool:
     ep_id = str(entry.get("ep_id") or "").strip()
-    amount = int(entry.get("amount") or 0) * multiplier
-    if amount <= 0:
-        return
+    raw_amount = str(entry.get("amount") or "").strip()
+    if not re.fullmatch(r"[0-9]+", raw_amount) or int(raw_amount) <= 0:
+        return False
+    amount = int(raw_amount) * multiplier
 
     resolved = (materials_by_ep_id or {}).get(ep_id) if ep_id else None
     raw_name = _normalize_zzz_material_name(entry.get("nickname") or entry.get("name") or "")
     resolved_name = _normalize_zzz_material_name((resolved or {}).get("name") or "")
     name = resolved_name or raw_name
-    if not name or has_japanese_kana(name):
-        return
+    if not _has_cjk(name) or has_japanese_kana(name):
+        return False
 
     obc_hit = (obc_mats_by_norm or {}).get(norm_token(name))
     canonical_name = _normalize_zzz_material_name((obc_hit or {}).get("name") or name) or name
@@ -853,12 +882,49 @@ def _accumulate_material(
     bucket[canonical_name]["count"] += amount
     if not bucket[canonical_name]["icon_url"] and icon_url:
         bucket[canonical_name]["icon_url"] = icon_url
+    return True
 
 
 def _sort_material_list(bucket: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     items = list(bucket.values())
     items.sort(key=lambda x: (x["name"] == "丁尼", -int(x.get("rarity") or 3), -int(x.get("count") or 0), x["name"]))
     return items
+
+
+def _combine_skill_materials(groups: dict[str, dict[str, dict[str, Any]]]) -> list[dict[str, Any]]:
+    """核心技与主动技能可能分属不同语言页，先分组补缺，再合并共用的丁尼。"""
+    combined: dict[str, dict[str, Any]] = {}
+    for group in groups.values():
+        for name, material in group.items():
+            if name not in combined:
+                combined[name] = dict(material)
+            else:
+                combined[name]["count"] += material["count"]
+    return _sort_material_list(combined)
+
+
+def _merge_bilingual_materials(zh: dict[str, Any], en: dict[str, Any]) -> None:
+    """同一用途内只补缺失的中文物品和图标，跨用途才累加数量。"""
+    partial = dict(zh["incomplete_material_groups"])
+    ascension = {m["name"]: m for m in zh["ascension_materials"]}
+    groups = {"ascension": ascension, **zh["skill_material_groups"]}
+    fallback = {"ascension": {m["name"]: m for m in en["ascension_materials"]}, **en["skill_material_groups"]}
+    for key, group in groups.items():
+        before = len(group)
+        for name, material in fallback[key].items():
+            if name not in group:
+                group[name] = material
+            elif not group[name].get("icon_url") and material.get("icon_url"):
+                group[name]["icon_url"] = material["icon_url"]
+        if key in en["incomplete_material_groups"]:
+            if not before:
+                partial[key] = en["incomplete_material_groups"][key]
+        elif len(group) - before >= partial.get(key, 0):
+            # 对端只补齐了一部分损坏项时，仍保留修缺标记。
+            partial.pop(key, None)
+    zh["incomplete_material_groups"] = partial
+    zh["ascension_materials"] = _sort_material_list(ascension)
+    zh["skill_materials"] = _combine_skill_materials(zh["skill_material_groups"])
 
 
 def parse_hoyowiki_agent_detail(
@@ -876,14 +942,14 @@ def parse_hoyowiki_agent_detail(
 
     def _first_filter_icon(key: str) -> str:
         vtypes = (filter_vals.get(key) or {}).get("value_types") or []
-        return str((vtypes[0] or {}).get("icon") or "") if vtypes else ""
+        return str((vtypes[0] or {}).get("icon") or "").strip() if vtypes else ""
 
     def _first_filter_val(key: str) -> str:
         vals = (filter_vals.get(key) or {}).get("values") or []
         return str(vals[0] or "") if vals else ""
 
     desc_text = clean_html_text(page.get("desc") or "")
-    quote_lines = [ln for ln in desc_text.splitlines() if ln and not ln.startswith("——")]
+    quote_lines = [ln for ln in desc_text.splitlines() if _has_cjk(ln) and not ln.startswith("——")]
     quote = quote_lines[0] if quote_lines else ""
     if len(quote) > 80:
         quote = quote[:78] + "…"
@@ -892,10 +958,15 @@ def parse_hoyowiki_agent_detail(
     mindscapes: list[dict[str, Any]] = []
     skills_info: dict[str, dict[str, Any]] = {}
     portrait_stand_url = ""
-    portrait_url = str(page.get("header_img_url") or "")
+    portrait_url = str(page.get("header_img_url") or "").strip()
+    mindscape_banner_url = ""
+    team_condition = ""
+    # 有材料但名称无法中文化、或组件损坏，不等同于上游确认未录入。
+    material_data_present = False
+    incomplete: dict[str, int] = {}
     base_stats_60: dict[str, str] = {}
     ascension_bucket: dict[str, dict[str, Any]] = {}
-    skill_bucket: dict[str, dict[str, Any]] = {}
+    skill_groups: dict[str, dict[str, dict[str, Any]]] = {"active": {}, "core": {}}
 
     for mod in page.get("modules") or []:
         mod_name = str(mod.get("name") or "")
@@ -906,9 +977,13 @@ def parse_hoyowiki_agent_detail(
                 continue
             try:
                 cdata = json.loads(raw_d) if isinstance(raw_d, str) else raw_d
-            except Exception:
-                continue
+            except (ValueError, TypeError):
+                cdata = None
             if not isinstance(cdata, dict):
+                if cid in ("ascension", "agent_talent"):
+                    material_data_present = True
+                    for key in (("ascension",) if cid == "ascension" else ("core", "active")):
+                        incomplete[key] = 1
                 continue
 
             if cid == "baseInfo":
@@ -919,6 +994,7 @@ def parse_hoyowiki_agent_detail(
                         base_info[k] = clean_html_text(str(vals[0]))
 
             elif cid == "gallery_character":
+                # pic 可能是带文字的整张海报，不能优先于透明 header 当作立绘。
                 if not portrait_url and cdata.get("pic"):
                     portrait_url = str(cdata["pic"])
                 for g in cdata.get("list") or []:
@@ -930,13 +1006,32 @@ def parse_hoyowiki_agent_detail(
                         portrait_stand_url = g_img
                     elif "代理人档案" in g_key and not portrait_url:
                         portrait_url = g_img
-                if not portrait_stand_url and cdata.get("pic"):
-                    portrait_stand_url = str(cdata["pic"])
 
-            elif cid == "summaryList" and ("影画" in mod_name or len(cdata.get("list") or []) == 6):
+            elif cid == "story" and not quote:
+                for row in cdata.get("list") or []:
+                    if row.get("title") == "详情":
+                        line = clean_html_text(row.get("desc") or "").partition("\n")[0]
+                        if _has_cjk(line):
+                            quote = line if len(line) <= 80 else line[:78] + "…"
+                            break
+
+            elif cid == "summaryList" and (
+                "影画" in mod_name or "mindscape" in mod_name.lower()
+                or (not mod_name and len(cdata.get("list") or []) == 6)
+            ):
+                # 影画横幅是独立插画，画廊角色海报和透明立绘则可能是同一姿势。
+                for row in cdata.get("img_list") or []:
+                    banner = str(row.get("icon_url") or "").strip()
+                    if banner and not urllib.parse.urlsplit(banner).path.lower().endswith(".gif"):
+                        mindscape_banner_url = banner
+                        break
                 for idx, ms in enumerate(cdata.get("list") or [], start=1):
                     ms_name = clean_cjk_name(ms.get("name") or f"{idx}画")
-                    ms_desc = clean_html_text(ms.get("desc") or "").replace("\n", " ")
+                    # 影画的效果段后通常紧跟双换行分隔的剧情文案。
+                    effect = re.split(
+                        r"(?:<br\s*/?>\s*){2,}|\n\s*\n", ms.get("desc") or "", maxsplit=1, flags=re.I,
+                    )[0]
+                    ms_desc = clean_html_text(effect).replace("\n", " ")
                     if len(ms_desc) > 90:
                         ms_desc = ms_desc[:88] + "…"
                     mindscapes.append(
@@ -946,7 +1041,7 @@ def parse_hoyowiki_agent_detail(
                             "title": ms_name,
                             "summary": ms_desc,
                             "recommended": False,
-                            "icon_url": str(ms.get("icon_url") or ""),
+                            "icon_url": str(ms.get("icon_url") or "").strip(),
                         }
                     )
 
@@ -958,46 +1053,53 @@ def parse_hoyowiki_agent_detail(
                             cvals = c_item.get("values") or []
                             if ck and len(cvals) >= 2 and str(cvals[-1]) not in ("", "-"):
                                 base_stats_60[ck] = str(cvals[-1])
-                    for mat_raw in row.get("materials") or []:
-                        for entry in _parse_dollar_material_list(mat_raw):
-                            _accumulate_material(
-                                ascension_bucket,
-                                entry,
-                                materials_by_ep_id=materials_by_ep_id,
-                                obc_mats_by_norm=obc_mats_by_norm,
-                            )
+                    for entry in _parse_dollar_material_list(row.get("materials")):
+                        material_data_present = True
+                        if not _accumulate_material(
+                            ascension_bucket, entry,
+                            materials_by_ep_id=materials_by_ep_id,
+                            obc_mats_by_norm=obc_mats_by_norm,
+                        ):
+                            incomplete["ascension"] = incomplete.get("ascension", 0) + 1
 
             elif cid == "agent_talent":
-                active_skill_count = 0
                 for sk in cdata.get("list") or []:
+                    entries = _parse_dollar_material_list(sk.get("materials"))
+                    material_data_present |= bool(entries)
                     sk_title = clean_cjk_name(sk.get("title") or "")
                     if not sk_title:
                         continue
                     skills_info[sk_title] = {
                         "name": sk_title,
-                        "icon_url": str(sk.get("icon_url") or ""),
+                        "icon_url": str(sk.get("icon_url") or "").strip(),
                     }
-                    mats = sk.get("materials") or []
-                    is_core = "核心" in sk_title
+                    is_core = "核心" in sk_title or norm_token(sk_title) == "coreskill"
                     if is_core:
-                        for entry in _parse_dollar_material_list(mats):
-                            _accumulate_material(
-                                skill_bucket,
-                                entry,
-                                materials_by_ep_id=materials_by_ep_id,
-                                obc_mats_by_norm=obc_mats_by_norm,
-                            )
-                    elif active_skill_count == 0 and mats:
-                        # 5 个主动技能消耗相同，按常用 3 项核心主动技能升满（×3）汇总参考用量
-                        active_skill_count += 1
-                        for entry in _parse_dollar_material_list(mats):
-                            _accumulate_material(
-                                skill_bucket,
-                                entry,
-                                multiplier=3,
-                                materials_by_ep_id=materials_by_ep_id,
-                                obc_mats_by_norm=obc_mats_by_norm,
-                            )
+                        for child in sk.get("children") or []:
+                            if str(child.get("title") or "").startswith("额外能力"):
+                                first = clean_html_text(child.get("desc") or "").partition("\n")[0]
+                                if "队伍" in first and "触发" in first:
+                                    team_condition = first.split("触发", 1)[0].strip() + "触发额外能力。"
+                                    break
+                    # 主动技能消耗相同，取一份较完整的记录，不能把多个技能再乘 3。
+                    key = "core" if is_core else "active"
+                    group: dict[str, dict[str, Any]] = {}
+                    dropped = 0
+                    for entry in entries:
+                        if not _accumulate_material(
+                            group, entry,
+                            multiplier=1 if is_core else 3,
+                            materials_by_ep_id=materials_by_ep_id,
+                            obc_mats_by_norm=obc_mats_by_norm,
+                        ):
+                            dropped += 1
+                    current = skill_groups[key]
+                    if entries and (not current or (len(group), -dropped) > (len(current), -incomplete.get(key, 0))):
+                        skill_groups[key] = group
+                        if dropped:
+                            incomplete[key] = dropped
+                        else:
+                            incomplete.pop(key, None)
 
     if not portrait_stand_url:
         portrait_stand_url = portrait_url
@@ -1005,20 +1107,30 @@ def parse_hoyowiki_agent_detail(
         portrait_url = portrait_stand_url
 
     return {
+        "entry_page_id": str(page.get("entry_page_id") or page.get("id") or ""),
         "name": clean_cjk_name(page.get("name") or ""),
         "icon_url": str(page.get("icon_url") or ""),
         "portrait_url": portrait_url,
         "portrait_stand_url": portrait_stand_url,
+        "mindscape_banner_url": mindscape_banner_url,
         "element_icon_url": _first_filter_icon("agent_stats"),
         "specialty_icon_url": _first_filter_icon("agent_specialties"),
         "faction_icon_url": _first_filter_icon("agent_faction"),
         "faction": base_info.get("阵营") or _first_filter_val("agent_faction"),
         "quote": quote,
+        "attack_types": [
+            str(value).strip() for value in (filter_vals.get("agent_attack_type") or {}).get("values") or []
+            if _has_cjk(str(value))
+        ],
+        "team_condition": team_condition,
         "mindscapes": mindscapes[:6],
         "skills_info": skills_info,
         "base_stats_60": base_stats_60,
-        "ascension_materials": _sort_material_list(ascension_bucket)[:7],
-        "skill_materials": _sort_material_list(skill_bucket)[:7],
+        "material_data_present": material_data_present,
+        "incomplete_material_groups": incomplete,
+        "ascension_materials": _sort_material_list(ascension_bucket),
+        "skill_material_groups": skill_groups,
+        "skill_materials": _combine_skill_materials(skill_groups),
     }
 
 
@@ -1030,6 +1142,7 @@ def _fetch_hoyowiki_page_payload(
     url: str,
     headers: dict[str, str],
     *,
+    entry_page_id: str,
     proxy: str | None = None,
     timeout: float = 15.0,
     max_attempts: int = 4,
@@ -1051,8 +1164,11 @@ def _fetch_hoyowiki_page_payload(
                     f"HoYoWiki API error retcode={retcode}: {payload.get('message') or ''}"
                 )
             page = (payload.get("data") or {}).get("page")
-            if not isinstance(page, dict) or not page:
+            if not isinstance(page, dict) or not (page.get("name") or page.get("modules")):
                 raise _RetryableHoYoWikiError("HoYoWiki returned empty page payload")
+            if (any(str(page.get(k) or entry_page_id) != str(entry_page_id) for k in ("id", "entry_page_id"))
+                    or str(page.get("menu_id") or "8") != "8"):
+                raise ValueError(f"HoYoWiki 代理人详情与请求条目 {entry_page_id} 不匹配")
             return payload
         except Exception as exc:
             last_exc = exc
@@ -1088,6 +1204,7 @@ def fetch_hoyowiki_agent_detail(
     payload = _fetch_hoyowiki_page_payload(
         url,
         zh_headers,
+        entry_page_id=entry_page_id,
         proxy=proxy,
         timeout=timeout,
         max_attempts=4,
@@ -1097,13 +1214,18 @@ def fetch_hoyowiki_agent_detail(
         materials_by_ep_id=materials_by_ep_id,
         obc_mats_by_norm=obc_mats_by_norm,
     )
-    zh_page_ok = bool(parsed)
-    en_page_ok = False
+    skills = parsed["skills_info"]
+    mindscapes = parsed["mindscapes"]
     needs_en_fallback = (
         not parsed.get("portrait_url")
-        or not parsed.get("skills_info")
-        or not parsed.get("mindscapes")
-        or (not parsed.get("ascension_materials") and not parsed.get("skill_materials"))
+        or not parsed.get("element_icon_url")
+        or not parsed.get("specialty_icon_url")
+        or not parsed.get("mindscape_banner_url")
+        or len(skills) < 6 or any(not sk["icon_url"] for sk in skills.values())
+        or len(mindscapes) < 6 or any(not ms["icon_url"] for ms in mindscapes)
+        or parsed["incomplete_material_groups"]
+        or not parsed.get("ascension_materials")
+        or not all(parsed["skill_material_groups"].values())
     )
     if not needs_en_fallback:
         return parsed
@@ -1118,6 +1240,7 @@ def fetch_hoyowiki_agent_detail(
         en_payload = _fetch_hoyowiki_page_payload(
             url,
             en_headers,
+            entry_page_id=entry_page_id,
             proxy=proxy,
             timeout=timeout,
             max_attempts=3,
@@ -1127,7 +1250,6 @@ def fetch_hoyowiki_agent_detail(
             materials_by_ep_id=materials_by_ep_id,
             obc_mats_by_norm=obc_mats_by_norm,
         )
-        en_page_ok = bool(en_parsed)
     except Exception:
         return parsed
 
@@ -1138,6 +1260,7 @@ def fetch_hoyowiki_agent_detail(
         "icon_url",
         "portrait_url",
         "portrait_stand_url",
+        "mindscape_banner_url",
         "element_icon_url",
         "specialty_icon_url",
         "faction_icon_url",
@@ -1145,29 +1268,26 @@ def fetch_hoyowiki_agent_detail(
         if not parsed.get(field) and en_parsed.get(field):
             parsed[field] = en_parsed[field]
 
-    if not parsed.get("ascension_materials"):
-        parsed["ascension_materials"] = [
-            m for m in en_parsed.get("ascension_materials") or [] if _has_cjk(m.get("name", ""))
-        ]
-    if not parsed.get("skill_materials"):
-        parsed["skill_materials"] = [
-            m for m in en_parsed.get("skill_materials") or [] if _has_cjk(m.get("name", ""))
-        ]
+    _merge_bilingual_materials(parsed, en_parsed)
 
-    if not parsed.get("skills_info") and en_parsed.get("skills_info"):
+    if en_parsed.get("skills_info"):
         skill_map = (terms if terms is not None else load_i18n_terms()).get("skills") or {}
         skill_norm_map = {norm_token(k): v for k, v in skill_map.items()}
-        mapped_skills: dict[str, dict[str, Any]] = {}
         for raw_sk, sk_obj in en_parsed["skills_info"].items():
             zh_sk = skill_map.get(raw_sk) or skill_norm_map.get(norm_token(raw_sk))
-            if zh_sk and zh_sk not in mapped_skills:
-                mapped_skills[zh_sk] = {
+            if zh_sk and sk_obj.get("icon_url") and not skills.get(zh_sk, {}).get("icon_url"):
+                skills[zh_sk] = {
                     "name": zh_sk,
-                    "icon_url": sk_obj.get("icon_url") or "",
+                    "icon_url": sk_obj["icon_url"],
                 }
-        parsed["skills_info"] = mapped_skills
 
-    if not parsed.get("mindscapes") and en_parsed.get("mindscapes"):
+    en_mindscapes = en_parsed.get("mindscapes") or []
+    if len(mindscapes) == len(en_mindscapes) == 6:
+        # 只有两页节点齐全才能按序号安全补图，避免缺一个中间节点时其余全部错位。
+        for zh_ms, en_ms in zip(mindscapes, en_mindscapes):
+            if not zh_ms["icon_url"]:
+                zh_ms["icon_url"] = en_ms["icon_url"]
+    elif not mindscapes and len(en_mindscapes) == 6:
         parsed["mindscapes"] = [
             {
                 "node": f"{idx}画",
@@ -1177,12 +1297,12 @@ def fetch_hoyowiki_agent_detail(
                 "recommended": False,
                 "icon_url": str(ms.get("icon_url") or ""),
             }
-            for idx, ms in enumerate(en_parsed["mindscapes"][:6], start=1)
+            for idx, ms in enumerate(en_mindscapes, start=1)
         ]
 
     if (
-        zh_page_ok
-        and en_page_ok
+        not parsed["material_data_present"]
+        and not en_parsed["material_data_present"]
         and not parsed.get("ascension_materials")
         and not parsed.get("skill_materials")
         and bool(
@@ -1408,6 +1528,9 @@ def fetch_prydwen_character(slug: str, *, proxy: str | None = None, timeout: flo
             )
             parsed = parse_prydwen_rsc(html)
             if parsed:
+                returned_slug = (parsed.get("character") or {}).get("slug")
+                if returned_slug and returned_slug != slug:
+                    raise ValueError(f"Prydwen 代理人详情与请求条目 {slug} 不匹配")
                 return parsed
             raise RuntimeError(f"Prydwen ZZZ RSC payload empty for {slug}")
         except Exception as exc:
@@ -1446,6 +1569,10 @@ def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
     text = re.sub(r"\s*>\s*", " > ", text)
     text = re.sub(r"\s*=\s*", " = ", text)
     text = re.sub(r"\s*\bif\s+using\b[^)]*", "", text, flags=re.I)
+    text = re.sub(
+        r"\(\s*(?:until\s+|达\s*)([\d,.]+%?)\s+initial\s+([^)]+?)\s*\)",
+        r"(初始\2达\1)", text, flags=re.I,
+    )
     text = re.sub(r"\(\s*Until\s+([^)]+?)\s*\)", r"(达\1)", text, flags=re.I)
     text = re.sub(r"\baim\s+for\s+([0-9.+%]+)", r"目标 \1", text, flags=re.I)
     text = re.sub(r"\bFlat\s+(?=[\u4e00-\u9fff])", "小", text, flags=re.I)
@@ -1461,6 +1588,7 @@ def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
         text = pattern.sub(zh_val, text)
 
     text = re.sub(r"\bFlat\s+(?=[\u4e00-\u9fff])", "小", text, flags=re.I)
+    text = re.sub(r"初始\s+(?=[\u4e00-\u9fff])", "初始", text)
     text = re.sub(r"\b(?:and|or)\b", "/", text, flags=re.I)
     text = re.sub(r"\s+\)", ")", text)
     text = re.sub(r"\s+", " ", text).strip()
@@ -1515,11 +1643,9 @@ def _resolve_prydwen_slug(
             if en_norm in slug_by_norm:
                 return slug_by_norm[en_norm]
             # token 子集匹配（例如 Hoshimi Miyabi -> miyabi）
-            en_tokens = [t for t in re.split(r"[^a-z0-9]+", str(info.get("en_name") or "").lower()) if len(t) >= 3]
-            for s in prydwen_slugs:
-                s_parts = s.split("-")
-                if any(tok in s_parts for tok in en_tokens):
-                    return s
+            candidates = [s for s in prydwen_slugs if _agent_words_match(s, str(info.get("en_name") or ""))]
+            if len(candidates) == 1 and len(candidates[0]) >= 3:
+                return candidates[0]
 
     return ""
 
@@ -1581,8 +1707,16 @@ def _download_image_png(
     )
     opener = build_opener(proxy)
     try:
-        with opener.open(req, timeout=timeout) as resp:
-            raw = resp.read()
+        # 单次限流不能把本轮其余同 URL 图标都写入失败缓存。
+        for attempt in range(2):
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                break
+            except Exception as exc:
+                if attempt or not is_retryable_http_error(exc):
+                    raise
+                time.sleep(1.0)
         tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
         from PIL import Image
 
@@ -1665,6 +1799,27 @@ def _parse_pct_float(val: Any) -> float:
     return float(m.group(1)) if m else 0.0
 
 
+def _mindscape_gains(character: dict[str, Any]) -> tuple[str, dict[int, float]]:
+    """仅在同一模拟有完整 0～6 画数据时计算逐画增幅，持有率不能当作收益。"""
+    data = character.get("data")
+    calcs = data.get("calcs_data") if isinstance(data, dict) else None
+    if not isinstance(calcs, dict):
+        return "", {}
+    scope = {"Full Team": "全队", "Solo": "个人"}.get(str(calcs.get("calcs_type")))
+    if not scope:
+        return "", {}
+    try:
+        damage = [float(calcs[f"dps_e{i}"]) for i in range(7)]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return "", {}
+    if not all(math.isfinite(n) and n > 0 for n in damage):
+        return "", {}
+    gains = {i: (damage[i] / damage[i - 1] - 1) * 100 for i in range(1, 7)}
+    if not all(math.isfinite(n) for n in gains.values()):
+        return "", {}
+    return scope, gains
+
+
 def assemble_zzz_character(
     obc_agent: dict[str, Any],
     hoyo_detail: dict[str, Any] | None,
@@ -1702,6 +1857,19 @@ def assemble_zzz_character(
     p_char: dict[str, Any] = p_char_raw if isinstance(p_char_raw, dict) else {}
 
     char_name = clean_cjk_name(obc_agent.get("name") or hoyo_detail.get("name") or "")
+    zh_to_ep = dicts.get("agents_zh_to_ep") or {}
+    hoyo_id = str(zh_to_ep.get(char_name) or zh_to_ep.get(norm_token(char_name)) or "")
+    # 目录标题、详情标题与条目号独立校验。目录误配时同一个错误 ID 不能为详情背书。
+    if hoyo_id and hoyo_detail.get("entry_page_id") and str(hoyo_detail["entry_page_id"]) != hoyo_id:
+        raise ValueError(f"HoYoWiki 代理人详情与目录条目 {hoyo_id} 不匹配")
+    for title in ((dicts.get("agent_titles_by_ep") or {}).get(hoyo_id), hoyo_detail.get("name")):
+        if _has_cjk(title) and not _same_agent_title(char_name, title):
+            raise ValueError(f"HoYoWiki 代理人「{title}」与目标「{char_name}」不匹配")
+    slug = p_char.get("slug") or ""
+    mapped_agent = (dicts.get("agents_en_norm") or {}).get(norm_token(slug)) or {}
+    mapped_name = (terms.get("character_overrides") or {}).get(slug) or mapped_agent.get("zh_name")
+    if mapped_name and norm_token(mapped_name) != norm_token(char_name):
+        raise ValueError(f"Prydwen 代理人「{mapped_name}」与目标「{char_name}」不匹配")
     sname = re.sub(r'[\\/:*?"<>|]+', "_", char_name).strip()
     rarity_grade = str(obc_agent.get("rarity_grade") or p_char.get("rarity") or "S").upper()
     rarity = 5 if rarity_grade == "S" else 4
@@ -1736,7 +1904,7 @@ def assemble_zzz_character(
         zh_cat = (terms.get("categories") or {}).get(cat)
         if zh_cat and zh_cat not in role_tags:
             role_tags.append(zh_cat)
-    for tag in (specialty, element):
+    for tag in hoyo_detail.get("attack_types") or []:
         if tag and tag not in role_tags:
             role_tags.append(tag)
     role_tags = role_tags[:3]
@@ -1746,35 +1914,31 @@ def assemble_zzz_character(
         role_comment = role_comment[:93] + "…"
 
     # 资产下载与本地化（统一收集，末尾并发下载）
-    portrait_url = hoyo_detail.get("portrait_url") or str(p_char.get("fullImage") or "") or obc_agent.get("icon_url", "")
-    portrait_stand_url = hoyo_detail.get("portrait_stand_url") or str(p_char.get("fullImage") or "") or portrait_url
+    portrait_stand_url = (
+        hoyo_detail.get("portrait_stand_url") or str(p_char.get("fullImage") or "")
+        or hoyo_detail.get("portrait_url") or obc_agent.get("icon_url", "")
+    )
     if portrait_stand_url.lower().endswith(".gif") and p_char.get("fullImage"):
         portrait_stand_url = str(p_char["fullImage"])
+    banner = hoyo_detail.get("mindscape_banner_url") or ""
+    use_banner = bool(banner and portrait_stand_url and banner != portrait_stand_url)
     avatar_url = obc_agent.get("icon_url") or hoyo_detail.get("icon_url") or str(p_char.get("thumbnailUrl") or "")
 
     el_hash = hashlib.md5(element.encode("utf-8")).hexdigest()[:8] if element else "none"
     sp_hash = hashlib.md5(specialty.encode("utf-8")).hexdigest()[:8] if specialty else "none"
     char_assets: dict[str, str] = {}
-    localizer.bind(char_assets, "portrait_local", portrait_url, f"assets/chars/{sname}/portrait.png", redownload_if_untracked=True)
+    if use_banner:
+        localizer.bind(char_assets, "portrait_local", banner, f"assets/chars/{sname}/mindscape.png", redownload_if_untracked=True)
     localizer.bind(char_assets, "portrait_stand_local", portrait_stand_url, f"assets/chars/{sname}/stand.png", redownload_if_untracked=True)
     localizer.bind(char_assets, "avatar_local", avatar_url, f"assets/chars/{sname}/avatar.png", redownload_if_untracked=False)
     localizer.bind(char_assets, "element_icon_local", hoyo_detail.get("element_icon_url", ""), f"assets/shared/elem_{el_hash}.png", redownload_if_untracked=False)
     localizer.bind(char_assets, "specialty_icon_local", hoyo_detail.get("specialty_icon_url", ""), f"assets/shared/spec_{sp_hash}.png", redownload_if_untracked=False)
 
-    # 影画 1~6 与推荐节点（基于 Prydwen 持有率或默认关键节点）
+    # 从同一角色的模拟数据标出提升最大的节点，不按稀有度预填推荐。
     analytics_raw = prydwen_data.get("analytics")
     analytics: dict[str, Any] = analytics_raw if isinstance(analytics_raw, dict) else {}
-    an_builds_raw = analytics.get("builds")
-    an_builds: dict[str, Any] = an_builds_raw if isinstance(an_builds_raw, dict) else {}
-    rec_nodes: set[int] = set()
-    if an_builds:
-        app_vals = [(n, float(an_builds.get(f"app_{n}") or 0.0)) for n in (1, 2, 4, 6)]
-        app_vals.sort(key=lambda x: x[1], reverse=True)
-        for n, val in app_vals[:2]:
-            if val >= 4.0:
-                rec_nodes.add(n)
-    if not rec_nodes:
-        rec_nodes = {1, 2, 6} if rarity_grade == "S" else {2, 4, 6}
+    scope, gains = _mindscape_gains(p_char)
+    rec_nodes = [n for n in sorted(gains, key=gains.get, reverse=True) if gains[n] > 0][:2]
 
     mindscapes: list[dict[str, Any]] = []
     raw_ms = hoyo_detail.get("mindscapes") or []
@@ -1787,6 +1951,7 @@ def assemble_zzz_character(
             "title": src.get("title") or f"意象影画 {idx}",
             "summary": src.get("summary") or "",
             "recommended": idx in rec_nodes,
+            "gain_text": f"{gains[idx]:+.1f}%" if idx in gains else "",
             "icon_local": "",
         }
         localizer.bind(
@@ -1798,10 +1963,18 @@ def assemble_zzz_character(
         )
         mindscapes.append(ms_item)
 
-    rec_str = " / ".join(f"{n}画" for n in sorted(rec_nodes))
-    mindscape_summary = (
-        f"推荐关键影画：{rec_str}（{'0画机制完整，按预算补强' if rarity_grade == 'S' else 'A级推荐逐步补高影画'}）。"
-    )
+    mindscape_summary = ""
+    if gains:
+        mindscape_summary = f"各画增幅按 Prydwen 模拟的{scope}每秒伤害与上一画对比。"
+        if rec_nodes:
+            mindscape_summary += "、".join(f"{n}画" for n in rec_nodes) + "提升较大。"
+    else:
+        snippets = []
+        for node in mindscapes[:2]:
+            first = re.split(r"[。；]", node["summary"])[0]
+            if first and len(first) <= 60 and not first.endswith("…"):
+                snippets.append(f"{node['node']} · {first}")
+        mindscape_summary = "。".join(snippets)
 
     # 音擎推荐
     engines_en_norm: dict[str, dict[str, Any]] = dicts.get("engines_en_norm") or {}
@@ -1811,15 +1984,17 @@ def assemble_zzz_character(
         if isinstance(e, dict)
     }
     engine_items: list[dict[str, Any]] = []
-    seen_engines: set[str] = set()
-
-    for idx, eb in enumerate(prydwen_data.get("engineBuilds") or []):
+    # 同名音擎有时先列满精炼再列 1 阶，保持推荐顺序并选取 1 阶作为比较基准。
+    engine_builds: dict[str, dict[str, Any]] = {}
+    for eb in prydwen_data.get("engineBuilds") or []:
         if not isinstance(eb, dict):
             continue
+        key = norm_token(eb.get("Engine") or "")
+        if key and (key not in engine_builds or str(eb.get("Dupes")) == "1"):
+            engine_builds[key] = eb
+
+    for idx, eb in enumerate(engine_builds.values()):
         en_eng = str(eb.get("Engine") or "").strip()
-        if not en_eng or norm_token(en_eng) in seen_engines:
-            continue
-        seen_engines.add(norm_token(en_eng))
         mapped = engines_en_norm.get(norm_token(en_eng)) or {}
         zh_eng = mapped.get("zh_name") or en_eng
         g_eng = global_engines_by_name.get(norm_token(en_eng)) or {}
@@ -1911,27 +2086,20 @@ def assemble_zzz_character(
 
     # 毕业参考面板（零 Token 翻译 Prydwen endgameStats，缺失时回退基础面板）
     grad_items: list[dict[str, Any]] = []
-    priority_labels = ("攻击力", "贯穿力", "暴击率", "暴击伤害", "异常精通", "异常掌控", "冲击力", "能量自动回复", "生命值")
-    translated_endgame: list[dict[str, str]] = []
     for eg in prydwen_data.get("endgameItems") or []:
         if not isinstance(eg, dict):
             continue
         zh_lbl = translate_stat_expr(eg.get("label", ""), terms)
-        val_txt = str(eg.get("value") or "").strip()
+        val_txt = translate_stat_expr(eg.get("value", ""), terms)
         if zh_lbl and val_txt:
-            translated_endgame.append({"label": zh_lbl, "value": val_txt, "sub": "实战毕业参考区间"})
-    translated_endgame.sort(
-        key=lambda x: priority_labels.index(x["label"]) if x["label"] in priority_labels else 99
-    )
-    for idx, item in enumerate(translated_endgame[:4]):
-        grad_items.append(
-            {
-                "label": item["label"],
-                "value": item["value"],
-                "sub": item["sub"],
-                "highlight": idx < 2,
-            }
-        )
+            grad_items.append({
+                "label": zh_lbl,
+                "value": val_txt,
+                "sub": "实战毕业参考区间",
+                "highlight": len(grad_items) < 2,
+            })
+        if len(grad_items) >= 6:
+            break
 
     b60 = hoyo_detail.get("base_stats_60") or {}
     if not grad_items and b60:
@@ -2019,13 +2187,18 @@ def assemble_zzz_character(
             main_stats.append({"slot": slot_label, "stat": val})
 
     sub_stats: list[str] = []
+    sub_stat_separators: list[str] = []
     raw_subs = translate_stat_expr(sb0.get("Substats", ""), terms)
     if raw_subs:
-        for tok in re.split(r"\s*[>≥=]+\s*", raw_subs):
-            t = tok.strip()
-            if t and t not in sub_stats:
-                sub_stats.append(t)
-        sub_stats = sub_stats[:5]
+        tokens = re.split(r"\s*([>≥=]+)(?![^()]*\))\s*", raw_subs)
+        for i in range(0, len(tokens), 2):
+            stat = tokens[i].strip()
+            if stat and stat not in sub_stats:
+                if sub_stats:
+                    sub_stat_separators.append(tokens[i - 1])
+                sub_stats.append(stat)
+                if len(sub_stats) == 5:
+                    break
 
     # 推荐邦布（优先高频配队中出现的邦布）
     bangboos_en_norm: dict[str, dict[str, Any]] = dicts.get("bangboos_en_norm") or {}
@@ -2255,11 +2428,8 @@ def assemble_zzz_character(
         "meta": {
             "game_id": "zzz",
             "entry_id": str(obc_agent.get("content_id") or ""),
-            "hoyowiki_id": str(
-                (dicts.get("agents_zh_to_ep") or {}).get(char_name)
-                or (dicts.get("agents_zh_to_ep") or {}).get(norm_token(char_name))
-                or ""
-            ),
+            "hoyowiki_id": hoyo_id,
+            "profile_name": char_name,
             "catalog_update_at": catalog_update_at or obc_agent.get("update_at") or "",
             "template_hash": template_hash,
             "schema_version": SCHEMA_VERSION,
@@ -2278,13 +2448,9 @@ def assemble_zzz_character(
             "faction": faction,
             "role_tags": role_tags,
             "role_comment": role_comment,
-            "portrait_local": char_assets.get("portrait_local", ""),
+            "portrait_local": char_assets.get("portrait_local") or char_assets.get("portrait_stand_local", ""),
             "portrait_stand_local": char_assets.get("portrait_stand_local", ""),
-            "show_bg_splash": bool(
-                portrait_url and portrait_stand_url and portrait_url != portrait_stand_url
-            )
-            if (portrait_url and portrait_stand_url)
-            else False,
+            "show_bg_splash": bool(use_banner and char_assets.get("portrait_local") and char_assets.get("portrait_stand_local")),
             "avatar_local": char_assets.get("avatar_local", ""),
             "element_icon_local": char_assets.get("element_icon_local", ""),
             "specialty_icon_local": char_assets.get("specialty_icon_local", ""),
@@ -2309,12 +2475,13 @@ def assemble_zzz_character(
             "two_pc": two_pc_sets,
             "main_stats": main_stats,
             "sub_stats": sub_stats,
+            "sub_stat_separators": sub_stat_separators,
         },
         "bangboos": {
             "items": bangboo_items,
         },
         "teams": {
-            "general_note": "优先满足代理人额外能力（同属性 / 同阵营 / 同特性）的 3 人协同编队。",
+            "general_note": hoyo_detail.get("team_condition") or "配队时优先满足代理人的额外能力触发条件。",
             "items": team_items,
         },
         "materials": {
@@ -2326,6 +2493,18 @@ def assemble_zzz_character(
 
     if hoyo_detail.get("materials_pending_upstream") and not asc_mats and not sk_mats:
         card_json["meta"]["hoyowiki_materials_pending"] = True
+    elif (asc_mats or sk_mats) and "skill_material_groups" in hoyo_detail:
+        incomplete = set(hoyo_detail.get("incomplete_material_groups") or [])
+        partial = []
+        if not asc_mats or "ascension" in incomplete:
+            partial.append("ascension_60")
+        if incomplete.intersection(("active", "core")) or not all(hoyo_detail["skill_material_groups"].values()):
+            partial.append("skill_upgrade")
+        if partial:
+            card_json["meta"]["hoyowiki_materials_partial"] = partial
+            labels = {"ascension_60": "晋升", "skill_upgrade": "技能与核心技"}
+            missing = "、".join(labels[key] for key in partial)
+            card_json["materials"]["summary_note"] = f"{missing}材料尚未收齐，所列数量仅含已核实部分。"
 
     quality_issues = evaluate_card_quality("zzz", card_json)
     card_json["meta"]["quality_issues"] = quality_issues
@@ -2358,7 +2537,8 @@ def build_zzz_kb_markdown(card_json: dict[str, Any]) -> str:
     ]
     for m in ch.get("mindscapes") or []:
         rec = "【推荐】" if m.get("recommended") else ""
-        lines.append(f"- **{m.get('node')} · {m.get('title')}**{rec}：{m.get('summary', '')}")
+        gain = f"（{m['gain_text']}）" if m.get("gain_text") else ""
+        lines.append(f"- **{m.get('node')} · {m.get('title')}**{gain}{rec}：{m.get('summary', '')}")
 
     lines.extend(["", "## 音擎推荐", f"- 推荐顺序：{we.get('order_text', '')}"])
     for w in we.get("items") or []:
@@ -2373,14 +2553,28 @@ def build_zzz_kb_markdown(card_json: dict[str, Any]) -> str:
     for ms in dd.get("main_stats") or []:
         lines.append(f"- {ms.get('slot')}：{ms.get('stat')}")
     if dd.get("sub_stats"):
-        lines.append("- 副词条：" + " > ".join(dd["sub_stats"]))
+        separators = dd.get("sub_stat_separators") or []
+        parts = [dd["sub_stats"][0]]
+        for i, stat in enumerate(dd["sub_stats"][1:]):
+            parts.extend([separators[i] if i < len(separators) else ">", stat])
+        lines.append("- 副词条：" + " ".join(parts))
 
     if bb.get("items"):
         lines.extend(["", "## 推荐邦布", "- " + "、".join(f"{x['name']}({x['rarity']})" for x in bb["items"])])
 
     lines.extend(["", "## 推荐配队"])
+    if tm.get("general_note"):
+        lines.append(tm["general_note"])
     for t in tm.get("items") or []:
         b_txt = f" | 邦布：{t['bangboo']['name']}" if t.get("bangboo") else ""
         lines.append(f"- **{t.get('name')}**（{t.get('tag', '')}{b_txt}）：{t.get('note', '')}")
+
+    materials = card_json.get("materials") or {}
+    for key, title in (("ascension_60", "晋升材料"), ("skill_upgrade", "技能与核心技材料")):
+        if materials.get(key):
+            lines.extend(["", f"## {title}"])
+            lines.extend(f"- {m['name']} × {m['count']}" for m in materials[key] if m.get("count"))
+    if (materials.get("ascension_60") or materials.get("skill_upgrade")) and materials.get("summary_note"):
+        lines.append(materials["summary_note"])
 
     return "\n".join(lines).strip() + "\n"

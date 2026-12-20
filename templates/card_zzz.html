@@ -67,16 +67,15 @@
 {% endblock %}
 
 {% block extra_styles %}
-  .hero-stand-wrap {
-    inset: 30px -18px 0;
+  .hero-bg-splash { opacity: .42; }
+  .gauge-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-auto-rows: minmax(54px, 1fr);
   }
-
-  .hero-stand {
-    width: 100%;
-    height: 100%;
-    object-fit: contain;
-    object-position: center bottom;
-  }
+  .gauge-grid .gauge-card { display: flex; flex-direction: column; justify-content: center; }
+  .gauge-grid .gauge-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .gauge-grid .gauge-top { flex-wrap: wrap; gap: 3px 6px; overflow-wrap: anywhere; }
 
   .grade-pill {
     display: inline-flex;
@@ -309,13 +308,14 @@
   }
 
   .bangboo-strip {
+    grid-column: 1 / -1;
     padding-top: 8px;
     border-top: 1px solid var(--divider);
   }
 
   .bangboo-list {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(auto-fit, minmax(165px, 1fr));
     gap: 7px;
   }
 
@@ -385,7 +385,7 @@
   <!-- 1. SPLIT COMMAND HERO -->
   <header class="command-hero">
     <div class="portrait-pane">
-      {% if character.portrait_local and character.show_bg_splash is not sameas false %}
+      {% if character.portrait_stand_local and character.portrait_local and character.portrait_local != character.portrait_stand_local and character.show_bg_splash is not sameas false %}
       <img class="hero-bg-splash" src="{{ character.portrait_local }}" alt="{{ character.name }}背景立绘" />
       {% endif %}
       <div class="portrait-scrim"></div>
@@ -396,11 +396,7 @@
         {% endif %}
       </div>
 
-      {% if character.portrait_stand_local %}
-      <div class="hero-stand-wrap">
-        <img class="hero-stand" src="{{ character.portrait_stand_local }}" alt="{{ character.name }}立绘" />
-      </div>
-      {% endif %}
+      {{ portrait_figure(character, character.portrait_stand_local or character.portrait_local) }}
 
       <div class="portrait-bottom-cap">
         <span>{{ character.title }}</span>
@@ -438,7 +434,7 @@
         </div>
 
         <div class="hero-tags">
-          {% for tag in character.role_tags %}
+          {% for tag in character.role_tags if tag not in [character.specialty, character.element] %}
           <span class="role-tag">{{ tag }}</span>
           {% endfor %}
         </div>
@@ -463,9 +459,10 @@
             <div class="chain-node-body">
               <div class="chain-node-label">
                 <span>{{ c.node }}</span>
-                {% if c.recommended %}<span class="chain-badge">推荐</span>{% endif %}
+                {% if c.recommended %}<span class="chain-badge">{{ c.gain_text or '推荐' }}</span>
+                {% elif c.gain_text %}<span>{{ c.gain_text }}</span>{% endif %}
               </div>
-              <div class="chain-node-desc">{{ c.title }}</div>
+              {% if c.title and not c.title.startswith('意象影画 ') %}<div class="chain-node-desc">{{ c.title }}</div>{% endif %}
             </div>
           </div>
           {% endfor %}
@@ -550,28 +547,7 @@
         <span class="sec-code">SKILL PRIORITY</span>
       </div>
 
-      <div class="skill-prio-banner">{{ skills.priority_text }}</div>
-
-      <div class="skill-grid">
-        {% for sk in skills.priority %}
-        <div class="skill-item {% if sk.rank <= 3 %}top{% endif %}">
-          <span class="skill-icon-wrap">
-            {% if sk.icon_local %}
-            <img class="skill-icon" src="{{ sk.icon_local }}" alt="{{ sk.name }}" />
-            {% else %}
-            <span class="skill-fallback">#{{ sk.rank }}</span>
-            {% endif %}
-          </span>
-          <div class="skill-meta">
-            <div class="skill-name">
-              <span class="skill-rank">#{{ sk.rank }}</span>
-              <span>{{ sk.name }}</span>
-            </div>
-            <div class="skill-lvl">{{ sk.level_target }}</div>
-          </div>
-        </div>
-        {% endfor %}
-      </div>
+      {{ skill_panel(skills, 3) }}
     </div>
 
     <div class="section">
@@ -591,7 +567,7 @@
             <span class="gauge-label">{{ g.label }}</span>
             <span class="gauge-val">{{ g.value }}</span>
           </div>
-          <div class="gauge-sub">{{ g.sub }}</div>
+          {% if g.sub and g.sub != '实战毕业参考区间' %}<div class="gauge-sub">{{ g.sub }}</div>{% endif %}
         </div>
         {% endfor %}
       </div>
@@ -661,29 +637,29 @@
           <div class="substat-chain">
             {% for sub in drive_discs.sub_stats %}
               <span class="substat-pill">{{ sub }}</span>
-              {% if not loop.last %}<span class="substat-arrow">&gt;</span>{% endif %}
+              {% if not loop.last %}<span class="substat-arrow">{{ (drive_discs.sub_stat_separators|default([]))[loop.index0]|default('>') }}</span>{% endif %}
             {% endfor %}
           </div>
         </div>
         {% endif %}
 
-        {% if bangboos['items'] %}
-        <div class="bangboo-strip">
-          <div class="substat-label">推荐邦布协同</div>
-          <div class="bangboo-list">
-            {% for b in bangboos['items'] %}
-            <div class="bangboo-item">
-              {% if b.icon_local %}<img src="{{ b.icon_local }}" alt="{{ b.name }}" />{% endif %}
-              <div>
-                <div class="bangboo-name">{{ b.name }}</div>
-                <div class="bangboo-rar {% if b.rarity == 'A' %}ra{% endif %}">{{ b.rarity }} 级</div>
-              </div>
-            </div>
-            {% endfor %}
-          </div>
-        </div>
-        {% endif %}
       </div>
+      {% if bangboos['items'] %}
+      <div class="bangboo-strip">
+        <div class="substat-label">推荐邦布协同</div>
+        <div class="bangboo-list">
+          {% for b in bangboos['items'] %}
+          <div class="bangboo-item">
+            {% if b.icon_local %}<img src="{{ b.icon_local }}" alt="{{ b.name }}" />{% endif %}
+            <div>
+              <div class="bangboo-name">{{ b.name }}</div>
+              <div class="bangboo-rar {% if b.rarity == 'A' %}ra{% endif %}">{{ b.rarity }} 级</div>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+      {% endif %}
     </div>
     {% else %}
     <div class="empty-hint">攻略收集中：暂无驱动盘与邦布推荐配置</div>
@@ -760,49 +736,10 @@
       <span class="sec-code">PROMOTION &amp; SKILL MATS</span>
     </div>
 
-    {% if materials.ascension_60 %}
-    <div class="mat-group">
-      <div class="mat-group-head">
-        <span class="mat-group-title">代理人晋升材料（1 → 60 级）</span>
-        <span class="mat-group-hint">含 1~5 阶晋升突破全部消耗</span>
-      </div>
-      <div class="bag-grid">
-        {% for mat in materials.ascension_60 %}
-        <div class="bag-slot">
-          <div class="bag-box r{{ mat.rarity }}">
-            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
-            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
-            <div class="bag-rarity-line"></div>
-          </div>
-          <div class="bag-name">{{ mat.name }}</div>
-        </div>
-        {% endfor %}
-      </div>
-    </div>
-    {% endif %}
-
-    {% if materials.skill_upgrade %}
-    <div class="mat-group">
-      <div class="mat-group-head">
-        <span class="mat-group-title">技能与核心技升级材料（核心 F + 3 项满级参考）</span>
-        <span class="mat-group-hint">实际按常用技能加点可酌情节省</span>
-      </div>
-      <div class="bag-grid">
-        {% for mat in materials.skill_upgrade %}
-        <div class="bag-slot">
-          <div class="bag-box r{{ mat.rarity }}">
-            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
-            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
-            <div class="bag-rarity-line"></div>
-          </div>
-          <div class="bag-name">{{ mat.name }}</div>
-        </div>
-        {% endfor %}
-      </div>
-    </div>
-    {% endif %}
-
-    <div class="mat-footnote">{{ materials.summary_note }}</div>
+    {% set partial = meta.hoyowiki_materials_partial or [] %}
+    {{ material_group(materials.ascension_60, '代理人晋升材料（1 → 60 级）', '仅列已核实的部分材料' if 'ascension_60' in partial else '含 1~5 阶晋升突破全部消耗') }}
+    {{ material_group(materials.skill_upgrade, '技能与核心技升级材料（部分）' if 'skill_upgrade' in partial else '技能与核心技升级材料（核心 F + 3 项满级参考）', '仅列已核实的部分材料' if 'skill_upgrade' in partial else '实际按常用技能加点可酌情节省') }}
+    {% if materials.summary_note %}<div class="mat-footnote">{{ materials.summary_note }}</div>{% endif %}
   </section>
   {% endif %}
 {% endblock %}

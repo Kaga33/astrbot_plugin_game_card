@@ -70,6 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="纯离线模式：仅使用本地 JSON/卡片，缺失时不自动联网抓取",
     )
+    parser.add_argument("--render-cached", help=argparse.SUPPRESS)
     parser.add_argument(
         "--force",
         action="store_true",
@@ -180,6 +181,16 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     game_paths = paths.for_game(adapter.game_id)
+
+    if args.render_cached is not None:
+        if not args.offline:
+            parser.error("--render-cached 必须与 --offline 同时使用")
+        try:
+            print(adapter.render_cached_stem(game_paths, args.render_cached))
+        except Exception as exc:
+            print(f"[ERROR] {exc}", file=sys.stderr)
+            return 1
+        return 0
 
     if args.probe:
         entries = adapter.probe_catalog(proxy=args.proxy)

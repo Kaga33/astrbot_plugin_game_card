@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .aliases import normalize_key, safe_filename
+
 _CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 
 # 合法出现在中文一图流中的缩写/代号/游戏专有名词（忽略大小写或按精确边界剔除）
@@ -35,6 +37,7 @@ _UNTRANSLATED_STAT_WORD_RE = re.compile(
 
 _MULTI_EN_WORDS_RE = re.compile(r"\b[A-Za-z]{2,}(?:\s+[A-Za-z]{2,}){1,}\b")
 _SINGLE_EN_WORD_RE = re.compile(r"\b[A-Za-z]{3,}\b")
+_STAT_PREFIX_RE = re.compile(r"(?<![a-z])(?:Initial|Flat)(?![a-z])", re.I)
 
 
 def has_cjk(text: str) -> bool:
@@ -53,7 +56,7 @@ def detect_english_leak(text: Any) -> bool:
     if not cleaned:
         return False
 
-    if _UNTRANSLATED_STAT_WORD_RE.search(cleaned):
+    if _UNTRANSLATED_STAT_WORD_RE.search(cleaned) or _STAT_PREFIX_RE.search(cleaned):
         return True
 
     if not has_cjk(cleaned):
@@ -63,6 +66,40 @@ def detect_english_leak(text: Any) -> bool:
     if _MULTI_EN_WORDS_RE.search(cleaned):
         return True
 
+    return False
+
+
+def has_profile_mismatch(game_id: str, data: dict[str, Any], *, file_stem: str = "") -> bool:
+    """只拦截有明确证据的异角色资料，兼容未记录来源身份的历史卡。"""
+    if not isinstance(data, dict):
+        return True
+    meta = data.get("meta") or {}
+    ch = data.get("character") or {}
+    if not isinstance(meta, dict) or not isinstance(ch, dict):
+        return True
+    name = str(ch.get("name") or "").strip()
+    if game_id and meta.get("game_id") and meta["game_id"] != game_id:
+        return True
+    if file_stem and name and safe_filename(name).casefold() != file_stem.casefold():
+        return True
+    if meta.get("profile_name") and normalize_key(meta["profile_name"]) != normalize_key(name):
+        return True
+
+    # 已流入旧缓存的 GameKee 未完成页。只查角色自身的招式和共鸣，队友名不作证据。
+    if game_id == "nte" and name and name != "哈尼娅":
+        note = " ".join([str(ch.get("resonance_note") or ""), *(
+            str(node.get("summary") or "")
+            for key in ("awakenings", "resonances")
+            for node in ch.get(key) or [] if isinstance(node, dict)
+        )])
+        if "哈尼娅』的旋律" in note or "超异科王牌" in note:
+            return True
+        skills = data.get("skills") or {}
+        if isinstance(skills, dict) and any(
+            "超异科登场" in str(s.get("name") or "")
+            for s in skills.get("priority") or [] if isinstance(s, dict)
+        ):
+            return True
     return False
 
 
@@ -87,12 +124,36 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
     issues: list[str] = []
     seen: set[str] = set()
     meta = char_json.get("meta") or {}
+    if not isinstance(meta, dict) or not isinstance(char_json.get("character") or {}, dict):
+        return ["profile_mismatch"]
     if meta.get("degraded"):
         issues.append("degraded_sync")
         seen.add("degraded_sync")
 
     gid = (game_id or meta.get("game_id") or "").strip().lower()
     checks: list[tuple[str, Any]] = []
+    if has_profile_mismatch(gid, char_json):
+        issues.append("profile_mismatch")
+    for item in (char_json.get("graduation_stats") or {}).get("items") or []:
+        if isinstance(item, dict):
+            for key in ("label", "value"):
+                checks.append((f"graduation_{key}", item.get(key)))
+    if gid in ("endfield", "nte", "zzz"):
+        ch = char_json.get("character") or {}
+        for skill in (char_json.get("skills") or {}).get("priority") or []:
+            if isinstance(skill, dict):
+                checks.append(("skill_name", skill.get("name")))
+        for kind in ("potentials", "resonances", "mindscapes"):
+            for node in ch.get(kind) or []:
+                if isinstance(node, dict):
+                    checks.append((f"{kind}_title", node.get("title")))
+                    checks.append((f"{kind}_summary", node.get("summary")))
+        for group in (char_json.get("materials") or {}).values():
+            if not isinstance(group, list):
+                continue
+            for mat in group:
+                if isinstance(mat, dict):
+                    checks.append(("material_name", mat.get("name")))
 
     if gid == "zzz":
         for w in (char_json.get("w_engines") or {}).get("items") or []:

@@ -178,16 +178,11 @@ def dispatch_api_request(
             _, local_card, _ = resolver.resolve_card_match(
                 raw_name,
                 cards_dir=gp.cards_dir,
+                fallback_chars_dir=gp.chars_dir,
                 allow_prefix=True,
                 allow_substring=True,
             )
-            _, local_json, _ = resolver.resolve_json_match(
-                raw_name,
-                data_chars_dir=gp.chars_dir,
-                allow_prefix=True,
-                allow_substring=True,
-            )
-            if force_sync or (local_card is None and local_json is None):
+            if force_sync or local_card is None:
                 cd_key = (adapter.game_id, normalize_key(raw_name) or raw_name)
                 now = time.monotonic()
                 with _SYNC_COOLDOWN_LOCK:

@@ -4,21 +4,22 @@ from __future__ import annotations
 
 import json
 import random
+import re
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, ClassVar
 
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import load_url_manifest, save_url_manifest, should_preserve_existing_card
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
-from ...paths import TEMPLATES_DIR, get_runtime_paths
-from ...quality import evaluate_card_quality
+from ...paths import TEMPLATES_DIR, GameRuntimePaths, get_runtime_paths
+from ...quality import detect_english_leak, evaluate_card_quality
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
     render_and_commit_character,
     render_local_cards,
-    render_single_json,
 )
 from ..base import BaseGameAdapter
 from .sources import (
@@ -35,7 +36,29 @@ from .sources import (
     fetch_prydwen_character,
     load_i18n_terms,
     norm_token,
+    translate_stat_expr,
 )
+
+
+def _has_profile_gaps(data: dict[str, Any], *, check_icons: bool = False) -> bool:
+    """资料缺口与样式过期分开判断。没有独立影画背景也能使用现有角色资料。"""
+    meta = data.get("meta") or {}
+    ch = data.get("character") or {}
+    nodes = ch.get("mindscapes") or []
+    if meta.get("hoyowiki_materials_pending") or meta.get("hoyowiki_materials_partial"):
+        return True
+    if "mindscapes" in ch and len(nodes) != 6:
+        return True
+    for node in nodes:
+        title = str(node.get("title") or "").strip() if isinstance(node, dict) else ""
+        if not title or re.fullmatch(r"(?:(?:意象)?影画\s*)?\d+\s*画?", title):
+            return True
+    # 仅在旧卡升级或明确修缺时补图，避免上游少图导致当前版本每次查卡都联网。
+    if ch.get("portrait_stand_local") and (check_icons or meta.get("schema_version") != SCHEMA_VERSION):
+        skills = (data.get("skills") or {}).get("priority") or []
+        if any(not item.get("icon_local") for item in [*nodes, *skills] if isinstance(item, dict)):
+            return True
+    return False
 
 
 def is_zzz_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
@@ -47,9 +70,7 @@ def is_zzz_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
     except Exception:
         return True
     meta = data.get("meta") or {}
-    if meta.get("template_hash") != expected_template_hash:
-        return True
-    if meta.get("hoyowiki_materials_pending"):
+    if meta.get("template_hash") != expected_template_hash or _has_profile_gaps(data, check_icons=True):
         return True
     if not (data.get("w_engines") or {}).get("items"):
         return True
@@ -73,6 +94,40 @@ class ZzzAdapter(BaseGameAdapter):
     icon_filename: ClassVar[str] = "zzz.png"
     default_theme_rgb: ClassVar[str] = "255, 196, 46"
     schema_version: ClassVar[int] = SCHEMA_VERSION
+
+    def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
+        return _has_profile_gaps(char_json) or any(
+            issue.startswith("english_leak:")
+            or issue in {"profile_mismatch", "missing_materials", "missing_hoyowiki_detail"}
+            for issue in self.evaluate_quality(char_json)
+        )
+
+    def prepare_render_context(
+        self, render_ctx: dict[str, Any], *, game_paths: GameRuntimePaths | None = None,
+    ) -> dict[str, Any]:
+        """离线重绘旧卡时仅翻译展示用的词条，原 JSON 留给后续资料补齐判断。"""
+        render_ctx = super().prepare_render_context(render_ctx, game_paths=game_paths)
+        if (render_ctx.get("meta") or {}).get("schema_version") != SCHEMA_VERSION:
+            render_ctx = deepcopy(render_ctx)
+            terms = load_i18n_terms()
+
+            def translate(value: Any) -> Any:
+                return translate_stat_expr(value, terms) if detect_english_leak(value) else value
+
+            discs = render_ctx.get("drive_discs") or {}
+            if discs.get("sub_stats"):
+                discs["sub_stats"] = [translate(value) for value in discs["sub_stats"]]
+            for items, keys in (
+                (discs.get("main_stats"), ("stat",)),
+                ((render_ctx.get("graduation_stats") or {}).get("items"), ("label", "value")),
+                ((render_ctx.get("w_engines") or {}).get("items"), ("main_stat", "note")),
+            ):
+                for item in items or []:
+                    if isinstance(item, dict):
+                        for key in keys:
+                            if key in item:
+                                item[key] = translate(item[key])
+        return render_ctx
 
     def probe_catalog(
         self,
@@ -245,6 +300,7 @@ class ZzzAdapter(BaseGameAdapter):
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
                                     and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not _has_profile_gaps(old)
                                     and not self.evaluate_quality(old)
                                 ):
                                     print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
@@ -360,70 +416,3 @@ class ZzzAdapter(BaseGameAdapter):
             f"skipped={stats['skipped']}, failed={stats['failed']}"
         )
         return stats
-
-    def ensure_character_card(
-        self,
-        raw_name: str,
-        *,
-        force_render: bool = False,
-        force_sync: bool = False,
-        allow_online_sync: bool = True,
-        data_dir: Path | str | None = None,
-        proxy: str | None = None,
-    ) -> tuple[str, Path]:
-        """根据绝区零代理人名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取生成。"""
-        root_paths = get_runtime_paths(data_dir)
-        game_paths = root_paths.for_game(self.game_id)
-        resolver = self.get_resolver(runtime_paths=root_paths)
-        canonical, card_path, ambiguous = resolver.resolve_card_match(
-            raw_name,
-            cards_dir=game_paths.cards_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if not canonical:
-            raise ValueError("角色名不能为空")
-        if ambiguous:
-            raise ValueError(f"匹配到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。")
-
-        if force_sync:
-            if not allow_online_sync:
-                raise PermissionError("当前未允许在线抓取同步")
-            self.sync_all(chars=[canonical], force=True, data_dir=root_paths.data_dir, proxy=proxy)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-            raise FileNotFoundError(f"在线同步完成，但未找到角色「{canonical}」的数据，请检查名称是否正确。")
-
-        if not force_render and card_path is not None:
-            return canonical, card_path
-
-        json_name, json_path, j_amb = resolver.resolve_json_match(
-            canonical,
-            data_chars_dir=game_paths.chars_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if j_amb:
-            raise ValueError(f"匹配到多个相似角色：{'、'.join(j_amb)}，请补充更完整的角色名。")
-        if json_path is not None:
-            target_png = game_paths.cards_dir / f"{json_path.stem}.png"
-            render_single_json(
-                json_path,
-                target_png,
-                data_dir=root_paths.data_dir,
-                game_id=self.game_id,
-                template_name=self.template_name,
-            )
-            return json_name, target_png
-
-        if allow_online_sync:
-            self.sync_all(chars=[canonical], data_dir=root_paths.data_dir, proxy=proxy)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-
-        raise FileNotFoundError(
-            f"未找到角色「{raw_name}」（归一化：{canonical}）的本地数据或卡片；"
-            "请先执行全量/单角色同步，或确认角色名称。"
-        )

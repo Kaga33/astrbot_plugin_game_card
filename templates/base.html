@@ -69,7 +69,7 @@
   /* ==================== 1. SPLIT COMMAND HEADER ==================== */
   .command-hero {
     display: grid;
-    grid-template-columns: 372px 1fr;
+    grid-template-columns: 372px minmax(0, 1fr);
     min-height: 556px;
     background: var(--surface-1);
     border-bottom: 2px solid rgba(var(--accent-rgb), 0.55);
@@ -116,17 +116,29 @@
   .hero-stand-wrap {
     position: absolute;
     inset: 14px -26px 0;
+    container-type: size;
     z-index: 2;
     pointer-events: none;
     overflow: hidden;
   }
 
   .hero-stand {
+    position: absolute;
+    bottom: 0;
     width: 100%;
-    height: 700px;
+    height: 100%;
     object-fit: contain;
-    object-position: top center;
+    object-position: center bottom;
     filter: drop-shadow(0 14px 28px rgba(0, 0, 0, 0.78));
+  }
+
+  /* 头像与原图吻合时保留人物周边空间。取景最多下移到露出头顶，不拉伸立绘。 */
+  .hero-stand-wrap.focused { inset: 0; }
+  .hero-stand-wrap.focused .hero-stand {
+    width: auto;
+    height: max(100%, var(--framed-height));
+    left: 50%;
+    transform: translate(var(--shift-x), min(calc(100% - 100cqh + 22px), calc(var(--below) - 71cqh)));
   }
 
   .portrait-top-bar {
@@ -159,6 +171,8 @@
   }
 
   .dossier-pane {
+    min-width: 0;
+    overflow-wrap: anywhere;
     padding: 22px 26px 20px;
     display: flex;
     flex-direction: column;
@@ -232,6 +246,7 @@
     gap: 6px;
     margin-top: 11px;
   }
+  .hero-tags:not(:has(.role-tag)) { display: none; }
 
   .role-tag {
     font-size: 12px;
@@ -284,11 +299,12 @@
 
   .chain-matrix {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 7px;
   }
 
   .chain-node {
+    min-width: 0;
     background: var(--surface-2);
     border-radius: 5px;
     padding: 7px 9px;
@@ -357,9 +373,9 @@
     font-weight: 600;
     color: var(--text-main);
     margin-top: 1px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
   }
 
   /* ==================== SURFACE SECTIONS (BORDERLESS SLATE LAYERS) ==================== */
@@ -386,6 +402,7 @@
     display: flex;
     flex-direction: column;
   }
+  .two-col > :only-child { grid-column: 1 / -1; }
 
   .sec-head {
     display: flex;
@@ -560,6 +577,10 @@
     background: rgba(78, 168, 245, 0.2);
     color: #aee0ff;
   }
+  .weapon-primary.r0 { background: var(--surface-2); border-left-color: var(--divider-strong); }
+  .weapon-alt.r0 { border-top-color: var(--divider-strong); }
+  .r0 .weapon-rarity-bar { display: none; }
+  .r0 .weapon-tier { background: var(--divider); color: var(--text-sub); }
 
   .weapon-stats {
     display: flex;
@@ -609,7 +630,7 @@
 
   .skill-grid {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 8px;
     margin-bottom: 12px;
   }
@@ -649,14 +670,10 @@
     object-fit: contain;
   }
 
-  .skill-fallback {
-    font-family: var(--font-display);
-    font-size: 12.5px;
-    font-weight: 700;
-    color: var(--accent-2);
-  }
-
-  .skill-meta { min-width: 0; }
+  .skill-meta { min-width: 0; overflow-wrap: anywhere; }
+  .profile-skills .skill-icon { width: 26px; height: 26px; }
+  .profile-skills .skill-name { font-size: 13px; }
+  .profile-skills .skill-lvl { line-height: 1.45; }
   .skill-name {
     font-size: 13.5px;
     font-weight: 700;
@@ -669,6 +686,7 @@
     font-family: var(--font-mono);
     font-size: 11.5px;
     color: var(--accent-2);
+    white-space: nowrap;
   }
   .skill-lvl {
     font-family: var(--font-display);
@@ -750,12 +768,13 @@
 
   .team-list {
     display: grid;
-    grid-template-columns: repeat(2, 1fr);
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
   }
   .team-list.single {
     grid-template-columns: 1fr;
   }
+  .team-list > .team-card:last-child:nth-child(odd) { grid-column: 1 / -1; }
 
   .team-card {
     background: var(--surface-2);
@@ -890,6 +909,8 @@
     grid-template-columns: repeat(7, 1fr);
   }
   .bag-slot {
+    min-width: 0;
+    overflow-wrap: anywhere;
     display: flex;
     flex-direction: column;
     align-items: center;
@@ -906,6 +927,10 @@
     overflow: hidden;
   }
   .bag-box.r5 { background: radial-gradient(circle at 50% 40%, rgba(240, 185, 73, 0.28), var(--surface-inset) 76%); }
+  .bag-box.r6 { background: radial-gradient(circle at 50% 40%, rgba(255, 146, 70, 0.32), var(--surface-inset) 76%); }
+  .bag-box.r6 .bag-rarity-line { background: #ff9246; }
+  .bag-box.r0 { background: var(--surface-inset); }
+  .bag-box.no-icon { aspect-ratio: auto; min-height: 40px; }
   .bag-box.r4 { background: radial-gradient(circle at 50% 40%, rgba(181, 116, 245, 0.24), var(--surface-inset) 76%); }
   .bag-box.r3 { background: radial-gradient(circle at 50% 40%, rgba(78, 168, 245, 0.22), var(--surface-inset) 76%); }
   .bag-box.r2 { background: radial-gradient(circle at 50% 40%, rgba(74, 222, 128, 0.18), var(--surface-inset) 76%); }
@@ -971,6 +996,96 @@
 </style>
 </head>
 <body>
+{% macro portrait_figure(ch, src) -%}
+  {% if src %}
+    {% set f = ch.portrait_focus %}
+    <div class="hero-stand-wrap{% if f %} focused{% endif %}"{% if f %}
+         style="--shift-x: -{{ f.x|float }}%; --below: {{ f.below|float }}%; --framed-height: {{ f.height|int }}px"{% endif %}>
+      <img class="hero-stand" src="{{ src }}" alt="{{ ch.name }}立绘" />
+    </div>
+  {% endif %}
+{%- endmacro %}
+
+{% macro skill_panel(skills, highlight_rank=2) -%}
+  {% if skills.priority_text %}<div class="skill-prio-banner">{{ skills.priority_text }}</div>{% endif %}
+  {% if skills.priority %}
+  <div class="skill-grid profile-skills">
+    {% for sk in skills.priority %}
+    {% set slot = sk.slot|default('', true) %}
+    {% set name = sk.name|default('', true) %}
+    {% if slot and name.startswith(slot ~ '：') %}{% set name = name[slot|length + 1:] %}{% endif %}
+    <div class="skill-item {% if sk.rank and sk.rank <= highlight_rank %}top{% endif %}">
+      {% if sk.icon_local %}
+      <span class="skill-icon-wrap"><img class="skill-icon" src="{{ sk.icon_local }}" alt="{{ slot or name }}" /></span>
+      {% endif %}
+      <div class="skill-meta">
+        <div class="skill-name">
+          {% if sk.rank %}<span class="skill-rank">#{{ sk.rank }}</span>{% endif %}
+          <span>{{ slot or name }}</span>
+        </div>
+        {% set has_name = slot and name and name != slot %}
+        {% if has_name or sk.level_target %}
+        <div class="skill-lvl">{% if has_name %}{{ name }}{% endif %}{% if sk.level_target %}{% if has_name %} · {% endif %}{{ sk.level_target }}{% endif %}</div>
+        {% endif %}
+      </div>
+    </div>
+    {% endfor %}
+  </div>
+  {% endif %}
+{%- endmacro %}
+
+{% macro stat_panel(items, title, code) -%}
+  {% if items %}
+  <div class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap">
+        <div class="sec-bar"></div>
+        <h2 class="sec-title">{{ title }}</h2>
+      </div>
+      <span class="sec-code">{{ code }}</span>
+    </div>
+    <div class="gauge-grid">
+    {% for g in items %}
+      <div class="gauge-card {% if g.highlight %}hi{% endif %}">
+        <div class="gauge-top">
+          <span class="gauge-label">{{ g.label }}</span>
+          <span class="gauge-val">{{ g.value }}</span>
+        </div>
+        {% if g.sub %}<div class="gauge-sub">{{ g.sub }}</div>{% endif %}
+      </div>
+    {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+{%- endmacro %}
+
+{% macro material_group(items, title, hint='') -%}
+  {% if items %}
+  <div class="mat-group">
+    <div class="mat-group-head">
+      <span class="mat-group-title">{{ title }}</span>
+      {% if hint %}<span class="mat-group-hint">{{ hint }}</span>{% endif %}
+    </div>
+    {% set count = items|length %}
+    {% set cols = count if count <= 8 else (count + 1) // 2 %}
+    <div class="bag-grid" style="grid-template-columns: repeat({{ [8, [cols, 6]|max]|min }}, minmax(0, 1fr))">
+      {% for mat in items %}
+      <div class="bag-slot">
+        <div class="bag-box r{{ mat.rarity|default(0)|int }}{% if not mat.icon_local %} no-icon{% endif %}">
+          {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
+          {% if mat.count and mat.count|int > 0 %}
+          <span class="bag-count">×{{ mat.count | fmt_count }}</span>
+          {% elif mat.tag %}<span class="bag-tag-pill">{{ mat.tag }}</span>{% endif %}
+          <div class="bag-rarity-line"></div>
+        </div>
+        <div class="bag-name">{{ mat.name }}</div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+{%- endmacro %}
+
 <div id="card-root" {% block root_attrs %}{% endblock %}>
   {% block content %}{% endblock %}
   {% block footer %}{% endblock %}

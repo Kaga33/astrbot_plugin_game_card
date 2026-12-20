@@ -14,6 +14,7 @@ from .aliases import safe_filename
 from .games.base import BaseGameAdapter
 from .models import CatalogEntry
 from .paths import RuntimePaths, get_runtime_paths
+from .quality import has_profile_mismatch
 from .registry import discover_adapters
 from .subscriptions import DEFAULT_MAX_NEW_PER_CYCLE, CatalogDiff, PushStateStore
 
@@ -165,11 +166,14 @@ class UpdateScheduler:
         push_state: PushStateStore | None = None,
         adapters: Sequence[BaseGameAdapter] | None = None,
         sync_executor: SyncExecutor | None = None,
+        profile_repairs: dict[str, str] | None = None,
     ):
         self.paths = runtime_paths or get_runtime_paths()
         self.push_state = push_state or PushStateStore(self.paths.push_state_path)
         self.adapters = list(adapters) if adapters is not None else discover_adapters()
         self.sync_executor: SyncExecutor = sync_executor or _default_sync_executor
+        self.profile_repairs = dict(profile_repairs or {})
+        self.deferred_profile_repairs: set[str] = set()
 
     def _build_ready_item_from_disk(
         self,
@@ -177,18 +181,33 @@ class UpdateScheduler:
         entry_id: str,
         char_name: str,
         *,
-        is_ready: bool,
-        missing_fields: list[str],
+        require_ready: bool,
     ) -> ReadyPushItem | None:
         game_paths = self.paths.for_game(adapter.game_id)
         sname = safe_filename(char_name)
         json_path = game_paths.chars_dir / f"{sname}.json"
         card_path = game_paths.cards_dir / f"{sname}.png"
+        # 重启后遗留的 ready 是旧版结论。以当前文件和当前推送规则复核，不在此处启动抓取。
+        def recheck_later(issues: list[str]) -> None:
+            self.push_state.record_sync_outcome(
+                adapter.game_id, CatalogEntry(entry_id=entry_id, name=char_name),
+                ready=False, missing_fields=issues,
+            )
+
         if not json_path.is_file() or not card_path.is_file() or card_path.stat().st_size == 0:
+            recheck_later(["missing_card"])
             return None
         try:
             char_json = json.loads(json_path.read_text(encoding="utf-8"))
-        except Exception:
+            if has_profile_mismatch(adapter.game_id, char_json, file_stem=sname):
+                recheck_later(["profile_mismatch"])
+                return None
+            readiness = adapter.check_guide_readiness(char_json)
+        except (ValueError, OSError, TypeError, AttributeError):
+            recheck_later(["invalid_card"])
+            return None
+        if require_ready and not readiness.ready:
+            recheck_later(readiness.missing_fields)
             return None
 
         return ReadyPushItem(
@@ -198,12 +217,12 @@ class UpdateScheduler:
             char_name=char_name,
             card_path=card_path,
             json_path=json_path,
-            is_ready=is_ready,
-            missing_fields=list(missing_fields),
-            summary_text=build_push_caption(adapter.display_name, char_json, is_ready=is_ready),
+            is_ready=readiness.ready,
+            missing_fields=list(readiness.missing_fields),
+            summary_text=build_push_caption(adapter.display_name, char_json, is_ready=readiness.ready),
         )
 
-    def _collect_pending_ready(self, adapter: BaseGameAdapter) -> list[ReadyPushItem]:
+    def _collect_pending_ready(self, adapter: BaseGameAdapter, *, require_ready: bool = True) -> list[ReadyPushItem]:
         items: list[ReadyPushItem] = []
         for rec in self.push_state.get_pending_ready_items(adapter.game_id):
             eid = str(rec.get("entry_id") or "")
@@ -214,8 +233,7 @@ class UpdateScheduler:
                 adapter,
                 eid,
                 cname,
-                is_ready=True,
-                missing_fields=list(rec.get("missing_fields") or []),
+                require_ready=require_ready,
             )
             if item is not None:
                 items.append(item)
@@ -288,6 +306,20 @@ class UpdateScheduler:
             if e.name and e.name not in seen_names:
                 seen_names.add(e.name)
                 silent_targets.append(e)
+        # 仅处理查询实际命中的旧资料。复核单个文件和目录身份，沿用老角色静默配额。
+        stem = self.profile_repairs.get(adapter.game_id)
+        if stem and sync_existing_updates:
+            self.deferred_profile_repairs.discard(adapter.game_id)
+            matches = [e for e in entries if e.name and safe_filename(e.name) == stem]
+            if len(matches) == 1 and matches[0] not in push_targets:
+                if max_silent_updates_per_cycle > 0 and len(silent_targets) >= max_silent_updates_per_cycle:
+                    if matches[0] not in silent_targets[:max_silent_updates_per_cycle]:
+                        self.deferred_profile_repairs.add(adapter.game_id)
+                elif matches[0].name not in seen_names:
+                    gp = self.paths.for_game(adapter.game_id)
+                    png = gp.cards_dir / f"{stem}.png"
+                    if png.is_file() and adapter.cached_card_state(gp, png).needs_profile:
+                        silent_targets.append(matches[0])
         if max_silent_updates_per_cycle > 0 and len(silent_targets) > max_silent_updates_per_cycle:
             silent_targets = silent_targets[:max_silent_updates_per_cycle]
 
@@ -302,7 +334,7 @@ class UpdateScheduler:
                 game_id=adapter.game_id,
                 display_name=adapter.display_name,
                 catalog_count=len(entries),
-                ready_items=self._collect_pending_ready(adapter),
+                ready_items=self._collect_pending_ready(adapter, require_ready=push_readiness_required),
                 anomaly_reseeded_count=diff.anomaly_reseeded_count + extra_suppressed,
             )
 
@@ -333,7 +365,7 @@ class UpdateScheduler:
             batches.append((plan.silent_targets, False))
 
         for batch_entries, is_push_candidate in batches:
-            pre_snapshot: dict[str, tuple[bool, int, bool, int, str]] = {}
+            pre_snapshot: dict[str, tuple[bool, int, bool, int, str, str]] = {}
             for entry in batch_entries:
                 sname = safe_filename(entry.name)
                 json_path = game_paths.chars_dir / f"{sname}.json"
@@ -343,10 +375,12 @@ class UpdateScheduler:
                 had_png = card_path.is_file() and card_path.stat().st_size > 0
                 pre_png_mtime_ns = card_path.stat().st_mtime_ns if had_png else 0
                 pre_cat_upd = ""
+                pre_fetched = ""
                 if had_json:
                     try:
                         pre_obj = json.loads(json_path.read_text(encoding="utf-8"))
                         pre_cat_upd = str((pre_obj.get("meta") or {}).get("catalog_update_at") or "")
+                        pre_fetched = str((pre_obj.get("meta") or {}).get("fetched_at") or "")
                     except Exception:
                         pre_cat_upd = ""
                 pre_snapshot[entry.name] = (
@@ -355,6 +389,7 @@ class UpdateScheduler:
                     had_png,
                     pre_png_mtime_ns,
                     pre_cat_upd,
+                    pre_fetched,
                 )
 
             batch_names = [e.name for e in batch_entries]
@@ -389,12 +424,15 @@ class UpdateScheduler:
 
                 try:
                     char_json = json.loads(json_path.read_text(encoding="utf-8"))
+                    if has_profile_mismatch(adapter.game_id, char_json, file_stem=sname):
+                        failed_names.append(entry.name)
+                        continue
                 except Exception:
                     failed_names.append(entry.name)
                     continue
 
                 if not batch_ok:
-                    had_json, pre_json_mtime_ns, had_png, pre_png_mtime_ns, pre_cat_upd = pre_snapshot[entry.name]
+                    had_json, pre_json_mtime_ns, had_png, pre_png_mtime_ns, pre_cat_upd, pre_fetched = pre_snapshot[entry.name]
                     json_updated = (not had_json) or (json_path.stat().st_mtime_ns > pre_json_mtime_ns)
                     png_updated = (not had_png) or (card_path.stat().st_mtime_ns > pre_png_mtime_ns)
                     new_cat_upd = str((char_json.get("meta") or {}).get("catalog_update_at") or "")
@@ -403,7 +441,10 @@ class UpdateScheduler:
                         and new_cat_upd == str(entry.update_at)
                         and pre_cat_upd != str(entry.update_at)
                     )
-                    if not ((json_updated and png_updated) or (meta_advanced and png_updated)):
+                    # 同期离线换版也能更新两份文件的 mtime，不能作为联网同步成功的凭据。
+                    fetched = str((char_json.get("meta") or {}).get("fetched_at") or "")
+                    fresh_data = not had_json or (fetched and fetched != pre_fetched)
+                    if not (png_updated and (meta_advanced or (json_updated and fresh_data))):
                         failed_names.append(entry.name)
                         continue
 
@@ -426,7 +467,7 @@ class UpdateScheduler:
             max_ready=plan.max_new_per_cycle,
             now=plan.dt_now,
         )
-        ready_items = self._collect_pending_ready(adapter)
+        ready_items = self._collect_pending_ready(adapter, require_ready=plan.push_readiness_required)
         return GameCheckReport(
             game_id=adapter.game_id,
             display_name=adapter.display_name,

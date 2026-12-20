@@ -18,9 +18,9 @@ from ...renderer import (
     get_template_hash,
     render_and_commit_character,
     render_local_cards,
-    render_single_json,
 )
 from ..base import BaseGameAdapter
+from .profile import NteProfiles
 from .sources import (
     SCHEMA_VERSION,
     assemble_nte_character,
@@ -35,10 +35,36 @@ from .sources import (
     fetch_prydwen_nte_arcs,
     fetch_prydwen_nte_catalog,
     fetch_prydwen_nte_character,
+    http_get_text,
     load_i18n_terms,
     merge_prydwen_catalog_entries,
     resolve_prydwen_slug,
 )
+
+
+def _profile_gaps(data: dict[str, Any]) -> list[str]:
+    """按实际内容验收，单个装饰图下载失败不触发反复联网。"""
+    ch = data.get("character") or {}
+    mats = data.get("materials") or {}
+    skills = (data.get("skills") or {}).get("priority") or []
+    gaps = []
+    for group, nodes in (("awakenings", {1, 2, 3, 4, 5, 6}), ("resonances", {3, 6})):
+        actual = {x.get("node_num") for x in ch.get(group) or []
+                  if isinstance(x, dict) and x.get("title") and x.get("summary")}
+        if actual != nodes:
+            gaps.append(f"missing_{group}")
+    if len({x["slot"] for x in skills if isinstance(x, dict) and x.get("slot") and x.get("name")}) != 4:
+        gaps.append("missing_esper_skills")
+    if not mats.get("ascension") or not mats.get("skill_upgrade"):
+        gaps.append("missing_materials")
+    return gaps
+
+
+def _needs_profile_update(data: dict[str, Any]) -> bool:
+    meta = data.get("meta") or {}
+    name = (data.get("character") or {}).get("name")
+    return (not name or meta.get("schema_version") != SCHEMA_VERSION
+            or meta.get("profile_name") != name or bool(_profile_gaps(data)))
 
 
 def is_nte_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
@@ -50,7 +76,7 @@ def is_nte_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
     except Exception:
         return True
     meta = data.get("meta") or {}
-    if meta.get("template_hash") != expected_template_hash:
+    if meta.get("template_hash") != expected_template_hash or _needs_profile_update(data):
         return True
     if not (data.get("arcs") or {}).get("items"):
         return True
@@ -66,7 +92,7 @@ def is_nte_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
 
 
 class NteAdapter(BaseGameAdapter):
-    """基于 BWIKI 异环 + GameKee + Prydwen NTE 零 Token 混合管线的适配器。"""
+    """使用 NTE DB、BWIKI、GameKee 与 Prydwen 公开数据的《异环》适配器。"""
 
     game_id: ClassVar[str] = "nte"
     display_name: ClassVar[str] = "异环"
@@ -81,6 +107,9 @@ class NteAdapter(BaseGameAdapter):
     icon_filename: ClassVar[str] = "nte.png"
     default_theme_rgb: ClassVar[str] = "181, 116, 245"
     schema_version: ClassVar[int] = SCHEMA_VERSION
+
+    def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
+        return _needs_profile_update(char_json)
 
     def probe_catalog(
         self,
@@ -104,7 +133,7 @@ class NteAdapter(BaseGameAdapter):
                     entry_id=str(ch.get("entry_id") or ch.get("name") or ""),
                     name=str(ch.get("name") or ""),
                     update_at=str(ch.get("update_at") or ""),
-                    rarity=int(ch.get("rarity") or 5),
+                    rarity=int(ch.get("rarity") or 0),
                     element=str(ch.get("element") or ""),
                     icon_url=str(ch.get("icon_url") or ""),
                     raw=ch,
@@ -113,8 +142,17 @@ class NteAdapter(BaseGameAdapter):
         return entries
 
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
-        """攻略就绪门控：校验推荐弧盘、空幕卡带/词条与配队是否齐全。"""
+        """检查配装、配队与技能，防止历史记录中残缺的觉醒组被视为完整。"""
         missing: list[str] = []
+        ch = char_json.get("character") or {}
+        if not (char_json.get("skills") or {}).get("priority"):
+            missing.append("missing_esper_skills")
+        recorded = (char_json.get("meta") or {}).get("quality_issues") or []
+        for issue in _profile_gaps(char_json):
+            # 兼容无节点组的历史攻略。已写入的节点组必须完整。
+            has_group = issue in ("missing_awakenings", "missing_resonances") and ch.get(issue.removeprefix("missing_"))
+            if issue not in missing and (has_group or issue in recorded):
+                missing.append(issue)
         if not (char_json.get("arcs") or {}).get("items"):
             missing.append("arcs")
 
@@ -255,6 +293,7 @@ class NteAdapter(BaseGameAdapter):
         manifest_path = game_paths.assets_dir / ".url_manifest.json"
         url_manifest = load_url_manifest(manifest_path)
         failed_urls: set[str] = set()
+        profiles = NteProfiles(game_paths.data_dir / "cache", http_get_text, proxy)
 
         from playwright.sync_api import sync_playwright
 
@@ -282,7 +321,7 @@ class NteAdapter(BaseGameAdapter):
                                 if (
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
-                                    and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not self.needs_profile_update(old)
                                     and not self.evaluate_quality(old)
                                 ):
                                     print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
@@ -300,11 +339,17 @@ class NteAdapter(BaseGameAdapter):
                             except Exception as e:
                                 print(f"  -> [WARN] BWIKI detail failed for {name}: {e}")
 
+                        try:
+                            profile = profiles.fetch(name)
+                        except Exception as exc:
+                            # 新增图鉴只负责补充资料，原有中文词典的强制校验仍在初始化阶段执行。
+                            print(f"  -> [WARN] NTE DB 资料不可用，回退其他来源 {name} ({exc})")
+                            profile = {}
                         gamekee_detail: dict[str, Any] = {}
                         gk_cid = (gk_index.get("chars_by_name") or {}).get(name, 0)
-                        if gk_cid:
+                        if gk_cid and not profile:
                             try:
-                                gamekee_detail = fetch_gamekee_char_detail(gk_cid, proxy=proxy)
+                                gamekee_detail = fetch_gamekee_char_detail(gk_cid, expected_name=name, proxy=proxy)
                             except Exception as e:
                                 print(f"  -> [WARN] GameKee detail failed for {name}: {e}")
 
@@ -314,13 +359,16 @@ class NteAdapter(BaseGameAdapter):
                         if p_slug:
                             try:
                                 prydwen_data = fetch_prydwen_nte_character(p_slug, proxy=proxy)
+                                if (prydwen_data.get("character") or {}).get("slug") != p_slug:
+                                    prydwen_data = {}
+                                    raise ValueError("Prydwen 角色详情与请求不一致")
                             except Exception as e:
                                 prydwen_err = str(e)
                                 print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
 
-                        if not bwiki_detail and not prydwen_data:
+                        if not (profile or bwiki_detail or prydwen_data or gamekee_detail):
                             err_hint = f"（Prydwen: {prydwen_err}）" if prydwen_err else ""
-                            raise RuntimeError(f"BWIKI 与 Prydwen 均未能获取 {name} 详情数据{err_hint}")
+                            raise RuntimeError(f"所有来源均未能获取 {name} 详情数据{err_hint}")
 
                         char_json, kb_md = assemble_nte_character(
                             ch,
@@ -329,6 +377,8 @@ class NteAdapter(BaseGameAdapter):
                             prydwen_data,
                             dicts,
                             terms,
+                            profile=profile,
+                            lookup_arc=profiles.arc if profile else None,
                             template_hash=template_hash,
                             catalog_update_at=str(rec_upd or ""),
                             game_paths=game_paths,
@@ -344,9 +394,12 @@ class NteAdapter(BaseGameAdapter):
                         )
                         if (char_json.get("meta") or {}).get("overrides_applied"):
                             kb_md = build_nte_kb_markdown(char_json)
-                            issues = self.evaluate_quality(char_json)
-                            char_json.setdefault("meta", {})["quality_issues"] = issues
-                            char_json["meta"]["degraded"] = bool(issues)
+                        # 所有来源与人工修订合并后才能判断是否适合自动推送。
+                        meta = char_json.setdefault("meta", {})
+                        meta["degraded"] = False
+                        issues = self.evaluate_quality(char_json) + _profile_gaps(char_json)
+                        meta["quality_issues"] = issues
+                        meta["degraded"] = bool(issues)
 
                         old_json: dict[str, Any] | None = None
                         if json_path.is_file() and json_path.stat().st_size > 0:
@@ -393,70 +446,3 @@ class NteAdapter(BaseGameAdapter):
             f"skipped={stats['skipped']}, failed={stats['failed']}"
         )
         return stats
-
-    def ensure_character_card(
-        self,
-        raw_name: str,
-        *,
-        force_render: bool = False,
-        force_sync: bool = False,
-        allow_online_sync: bool = True,
-        data_dir: Path | str | None = None,
-        proxy: str | None = None,
-    ) -> tuple[str, Path]:
-        """根据《异环》角色名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取。"""
-        root_paths = get_runtime_paths(data_dir)
-        game_paths = root_paths.for_game(self.game_id)
-        resolver = self.get_resolver(runtime_paths=root_paths)
-        canonical, card_path, ambiguous = resolver.resolve_card_match(
-            raw_name,
-            cards_dir=game_paths.cards_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if not canonical:
-            raise ValueError("角色名不能为空")
-        if ambiguous:
-            raise ValueError(f"匹配到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。")
-
-        if force_sync:
-            if not allow_online_sync:
-                raise PermissionError("当前未允许在线抓取同步")
-            self.sync_all(chars=[canonical], force=True, data_dir=root_paths.data_dir, proxy=proxy)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-            raise FileNotFoundError(f"在线同步完成，但未找到角色「{canonical}」的数据，请检查名称是否正确。")
-
-        if not force_render and card_path is not None:
-            return canonical, card_path
-
-        json_name, json_path, j_amb = resolver.resolve_json_match(
-            canonical,
-            data_chars_dir=game_paths.chars_dir,
-            allow_prefix=True,
-            allow_substring=True,
-        )
-        if j_amb:
-            raise ValueError(f"匹配到多个相似角色：{'、'.join(j_amb)}，请补充更完整的角色名。")
-        if json_path is not None:
-            target_png = game_paths.cards_dir / f"{json_path.stem}.png"
-            render_single_json(
-                json_path,
-                target_png,
-                data_dir=root_paths.data_dir,
-                game_id=self.game_id,
-                template_name=self.template_name,
-            )
-            return json_name, target_png
-
-        if allow_online_sync:
-            self.sync_all(chars=[canonical], data_dir=root_paths.data_dir, proxy=proxy)
-            resolved_name, new_card = resolver.resolve_card_path(canonical, cards_dir=game_paths.cards_dir)
-            if new_card:
-                return resolved_name, new_card
-
-        raise FileNotFoundError(
-            f"未找到角色「{raw_name}」（归一化：{canonical}）的本地数据或卡片；"
-            "请先执行全量/单角色同步，或确认角色名称。"
-        )

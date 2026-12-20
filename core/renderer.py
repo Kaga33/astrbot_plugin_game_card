@@ -9,14 +9,18 @@ import os
 import threading
 import urllib.parse
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
-from jinja2 import Environment, FileSystemLoader, select_autoescape
+from jinja2 import Environment, FileSystemLoader, TemplateSyntaxError, meta, select_autoescape
 
 from .aliases import AliasResolver, safe_filename
-from .dict_cache import are_same_portrait_assets, trim_portrait_file_if_needed
+from .dict_cache import are_same_portrait_assets, should_preserve_existing_card, trim_portrait_file_if_needed
+from .quality import evaluate_card_quality, has_profile_mismatch
+from .portrait import portrait_focus
 from .paths import (
     DEFAULT_GAME_ID,
     TEMPLATE_PATH,
@@ -34,24 +38,47 @@ def fmt_count(value: int | str) -> str:
         n = int(value)
     except (TypeError, ValueError):
         return str(value)
-    if n >= 10000:
-        w = n / 10000
-        return f"{int(w)}万" if w.is_integer() else f"{w:.1f}万"
+    if n >= 10000 and n % 100 == 0:
+        return f"{n / 10000:g}万"
     return str(n)
 
 
+@lru_cache(maxsize=64)
+def _template_references(source: bytes) -> tuple[str, ...]:
+    """仅分析静态引用，按源码缓存语法解析，不缓存文件内容的读取结果。"""
+    try:
+        tree = Environment().parse(source.decode("utf-8"))
+    except TemplateSyntaxError:
+        # 摘要仍包含损坏的源码。让实际渲染走统一失败回退，查询旧图时不抛模板异常。
+        return ()
+    return tuple(name for name in meta.find_referenced_templates(tree) if name)
+
+
 def get_template_hash(template_path: Path = TEMPLATE_PATH) -> str:
-    """计算当前 HTML 模板摘要（含 base.html 与 card_ww.html 继承链），用于增量渲染判断。"""
+    """追踪游戏模板、共享底板及静态继承、导入和包含的局部模板。"""
     target = Path(template_path)
     if target.name == "card.html":
         ww_path = target.parent / "card_ww.html"
         if ww_path.is_file():
             target = ww_path
-    hasher = hashlib.sha256()
-    base_path = target.parent / "base.html"
-    if base_path.is_file() and base_path.resolve() != target.resolve():
-        hasher.update(base_path.read_bytes())
-    hasher.update(target.read_bytes())
+    # Python 侧构图规则变化时单独升级。发布版本、同步日期均不参与摘要。
+    hasher = hashlib.sha256(b"card-layout-v2\0")
+    root = target.parent
+    seen: set[str] = set()
+
+    def add_template(name: str) -> None:
+        if name in seen or Path(name).anchor or ".." in Path(name).parts:
+            return
+        seen.add(name)
+        source = (root / name).read_bytes()
+        hasher.update(name.encode("utf-8") + b"\0" + source + b"\0")
+        for ref in _template_references(source):
+            if ref not in seen and (root / ref).is_file():
+                add_template(ref)
+
+    if (root / "base.html").is_file():
+        add_template("base.html")
+    add_template(target.name)
     return hasher.hexdigest()[:16]
 
 
@@ -70,6 +97,7 @@ def rewrite_paths_for_render(
     base_dir: Path | None = None,
     *,
     fallback_base_dirs: Sequence[Path] | None = None,
+    require_assets: bool = False,
 ) -> Any:
     """将 JSON 中的本地相对资源路径转换为 file:// URI，供无头浏览器离线加载（限制在允许目录内）。"""
     resolved_base = get_runtime_paths().assets_dir.parent if base_dir is None else Path(base_dir)
@@ -84,7 +112,7 @@ def rewrite_paths_for_render(
                 if p.is_absolute():
                     try:
                         rp = p.resolve()
-                        if rp.exists() and any(rp.is_relative_to(root) for root in allowed_roots):
+                        if rp.is_file() and any(rp.is_relative_to(root) for root in allowed_roots):
                             out[k] = rp.as_uri()
                         else:
                             out[k] = ""
@@ -96,17 +124,20 @@ def rewrite_paths_for_render(
                         try:
                             root_resolved = candidate_base.resolve()
                             cand = (candidate_base / p).resolve()
-                            if cand.is_relative_to(root_resolved) and cand.exists():
+                            if cand.is_relative_to(root_resolved) and cand.is_file():
                                 matched = cand.as_uri()
                                 break
                         except OSError:
                             continue
                     out[k] = matched
+                if require_assets and not out[k]:
+                    raise FileNotFoundError(f"卡片引用的本地素材不可用：{p.name}")
             else:
                 out[k] = rewrite_paths_for_render(
                     v,
                     base_dir=resolved_base,
                     fallback_base_dirs=fallbacks,
+                    require_assets=require_assets,
                 )
         return out
     if isinstance(obj, list):
@@ -115,6 +146,7 @@ def rewrite_paths_for_render(
                 x,
                 base_dir=resolved_base,
                 fallback_base_dirs=fallbacks,
+                require_assets=require_assets,
             )
             for x in obj
         ]
@@ -189,22 +221,24 @@ def prepare_portrait_assets_for_render(
         char_info = render_ctx.get("character")
         if not isinstance(char_info, dict):
             return
-        portrait_val = char_info.get("portrait_local") or ""
-        stand_val = char_info.get("portrait_stand_local") or ""
-        portrait_path = _resolve_local_asset_path(portrait_val, allowed_roots) if portrait_val else None
-        stand_path = _resolve_local_asset_path(stand_val, allowed_roots) if stand_val else None
-
-        if portrait_path is not None and stand_path is not None:
-            if are_same_portrait_assets(portrait_path, stand_path):
-                char_info["show_bg_splash"] = False
-
-        if stand_path is not None:
-            if stand_path.name in ("stand.png", "portrait_stand.png"):
-                trim_portrait_file_if_needed(stand_path)
-        elif portrait_path is not None and portrait_path.name == "portrait.png":
-            trim_portrait_file_if_needed(portrait_path)
-    except Exception:
-        pass
+        char_info.pop("portrait_focus", None)
+        portrait = char_info.get("portrait_local")
+        stand = char_info.get("portrait_stand_local")
+        background = char_info.get("portrait_bg_local") or (portrait if stand else "")
+        stand_path = _resolve_local_asset_path(stand or portrait, allowed_roots)
+        bg_path = _resolve_local_asset_path(background, allowed_roots)
+        if stand_path is None:
+            return
+        if not bg_path or are_same_portrait_assets(bg_path, stand_path):
+            char_info["show_bg_splash"] = False
+        if stand_path.name in ("stand.png", "portrait_stand.png", "portrait.png"):
+            trim_portrait_file_if_needed(stand_path)
+        avatar_path = _resolve_local_asset_path(char_info.get("avatar_local"), allowed_roots)
+        if avatar_path:
+            char_info["portrait_focus"] = portrait_focus(stand_path, avatar_path)
+    except (OSError, ValueError, ImportError):
+        # 取景是增强项，仍由渲染页统一检查图像是否能解码。
+        return
 
 
 def render_card_png(
@@ -217,6 +251,7 @@ def render_card_png(
     template_name: str | None = None,
     game_id: str = DEFAULT_GAME_ID,
     adapter: Any = None,
+    require_assets: bool = False,
 ) -> tuple[int, int]:
     """将单份角色结构化 JSON 渲染为 2x 高清 PNG 长图并返回像素尺寸。"""
     effective_gid = (
@@ -238,6 +273,7 @@ def render_card_png(
         char_json,
         base_dir=game_paths.data_dir,
         fallback_base_dirs=(root_paths.data_dir,),
+        require_assets=require_assets,
     )
     if adapter is not None and hasattr(adapter, "prepare_render_context"):
         render_ctx = adapter.prepare_render_context(render_ctx, game_paths=game_paths)
@@ -253,6 +289,12 @@ def render_card_png(
                     char_info.get("weapon_type", "")
                 )
 
+    # 旧缓存可由适配器先做展示层中文化，仍有明显未翻译字段时不得刷新成功标记。
+    if require_assets:
+        invalid = [issue for issue in evaluate_card_quality(effective_gid, render_ctx)
+                   if issue.startswith(("english_leak:", "dirty_wiki_markup:"))]
+        if invalid:
+            raise ValueError(f"旧资料含未处理的展示字段：{', '.join(invalid)}")
     rendered_html = template.render(**render_ctx)
 
     game_paths.output_dir.mkdir(parents=True, exist_ok=True)
@@ -295,6 +337,76 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
         raise
 
 
+@contextmanager
+def _card_commit_lock(png: Path) -> Iterator[None]:
+    """只锁住同一游戏的短暂读写窗口，避免 CLI、巡检与查询跨进程交错替换。"""
+    png.parent.mkdir(parents=True, exist_ok=True)
+    with (png.parent / ".commit.lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock, fcntl.LOCK_EX)
+        # 关闭文件会释放系统锁，包括进程异常退出的情形。
+        yield
+
+
+def _file_revision(path: Path) -> tuple[int, int, int] | None:
+    try:
+        st = path.stat()
+        return st.st_ino, st.st_size, st.st_mtime_ns
+    except FileNotFoundError:
+        return None
+
+
+def _check_latest_data(jp: Path, data: dict[str, Any], game_id: str) -> None:
+    """同步进程渲染前的检查可能已过期，提交时复核当前版本。"""
+    if not jp.is_file():
+        return
+    try:
+        previous = json.loads(jp.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return
+    if has_profile_mismatch(game_id, previous, file_stem=jp.stem):
+        return
+    if should_preserve_existing_card(previous, data, game_id=game_id):
+        raise ValueError("当前卡片资料更完整，取消覆盖")
+    before = str((previous.get("meta") or {}).get("fetched_at") or "")
+    after = str((data.get("meta") or {}).get("fetched_at") or "")
+    if before and after and before > after:
+        raise ValueError("已有抓取时间更晚的角色资料，取消覆盖")
+
+
+@contextmanager
+def _offline_render(
+    jp: Path, png: Path, game_id: str, template_hash: str | None,
+) -> Iterator[tuple[dict[str, Any], Path]]:
+    """以同一份快照渲染和更新指纹。期间有同步或人工修改时丢弃过期结果。"""
+    with _card_commit_lock(png):
+        revision = (_file_revision(jp), _file_revision(png))
+        data = json.loads(jp.read_text(encoding="utf-8"))
+    if not (data.get("character") or {}).get("name") or has_profile_mismatch(game_id, data, file_stem=jp.stem):
+        raise ValueError(f"本地角色资料与文件不符：{jp.stem}")
+    tmp = png.with_name(f".{png.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png")
+    try:
+        yield data, tmp
+        if not tmp.stat().st_size:
+            raise ValueError("重绘结果为空")
+        with _card_commit_lock(png):
+            if revision != (_file_revision(jp), _file_revision(png)):
+                raise RuntimeError("渲染期间角色数据已更新，保留新版本")
+            os.replace(tmp, png)
+            if template_hash and (data.get("meta") or {}).get("template_hash") != template_hash:
+                data.setdefault("meta", {})["template_hash"] = template_hash
+                atomic_write_text(jp, json.dumps(data, ensure_ascii=False, indent=2))
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def render_and_commit_character(
     render_page,
     jinja_env: Environment,
@@ -310,6 +422,11 @@ def render_and_commit_character(
     adapter: Any = None,
 ) -> tuple[int, int]:
     """先渲染 PNG 到临时文件，成功后再依次原子替换 PNG、KB Markdown 与 JSON。"""
+    if has_profile_mismatch(game_id, char_json, file_stem=Path(json_path).stem):
+        raise ValueError("角色资料与目标不符，已取消写入")
+    leaks = [issue for issue in evaluate_card_quality(game_id, char_json) if issue.startswith("english_leak:")]
+    if leaks:
+        raise ValueError(f"发现未翻译的展示字段：{', '.join(leaks)}")
     png_target = Path(png_path)
     png_target.parent.mkdir(parents=True, exist_ok=True)
     tmp_png = png_target.with_name(
@@ -326,13 +443,15 @@ def render_and_commit_character(
             game_id=game_id,
             adapter=adapter,
         )
-        os.replace(tmp_png, png_target)
+        with _card_commit_lock(png_target):
+            _check_latest_data(Path(json_path), char_json, game_id)
+            os.replace(tmp_png, png_target)
+            atomic_write_text(md_path, kb_md)
+            atomic_write_text(json_path, json.dumps(char_json, ensure_ascii=False, indent=2))
     except Exception:
         tmp_png.unlink(missing_ok=True)
         raise
 
-    atomic_write_text(md_path, kb_md)
-    atomic_write_text(json_path, json.dumps(char_json, ensure_ascii=False, indent=2))
     return pw, ph
 
 
@@ -365,7 +484,7 @@ def render_single_json(
     *,
     update_template_hash: bool = True,
     data_dir: Path | str | None = None,
-    game_id: str = DEFAULT_GAME_ID,
+    game_id: str | None = None,
     template_name: str | None = None,
 ) -> tuple[Path, tuple[int, int]]:
     """独立渲染单个角色 JSON 为卡片 PNG（自动启停 Playwright）。"""
@@ -374,8 +493,10 @@ def render_single_json(
         raise FileNotFoundError(f"角色数据文件不存在: {jp}")
 
     root_paths = get_runtime_paths(data_dir)
-    char_json = json.loads(jp.read_text(encoding="utf-8"))
-    effective_gid = (char_json.get("meta") or {}).get("game_id") or game_id or DEFAULT_GAME_ID
+    if game_id is None:
+        meta = json.loads(jp.read_text(encoding="utf-8")).get("meta") or {}
+        game_id = meta.get("game_id")
+    effective_gid = game_id or DEFAULT_GAME_ID
     game_paths = root_paths.for_game(effective_gid)
     adapter, resolved_tpl, tpl_path = _resolve_adapter_and_template(effective_gid, template_name)
 
@@ -385,17 +506,14 @@ def render_single_json(
 
     from playwright.sync_api import sync_playwright
 
-    target_png.parent.mkdir(parents=True, exist_ok=True)
-    tmp_png = target_png.with_name(
-        f".{target_png.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png"
-    )
-    try:
+    with _offline_render(jp, target_png, effective_gid, template_hash if update_template_hash else None) as (char_json, tmp_png):
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             try:
                 render_page = browser.new_page(
                     viewport={"width": 900, "height": 1200},
                     device_scale_factor=2,
+                    offline=True,
                 )
                 size = render_card_png(
                     render_page,
@@ -406,17 +524,10 @@ def render_single_json(
                     template_name=resolved_tpl,
                     game_id=effective_gid,
                     adapter=adapter,
+                    require_assets=target_png.is_file(),
                 )
             finally:
                 browser.close()
-        os.replace(tmp_png, target_png)
-    except Exception:
-        tmp_png.unlink(missing_ok=True)
-        raise
-
-    if update_template_hash:
-        char_json.setdefault("meta", {})["template_hash"] = template_hash
-        atomic_write_text(jp, json.dumps(char_json, ensure_ascii=False, indent=2))
 
     return target_png, size
 
@@ -459,37 +570,21 @@ def render_local_cards(
             render_page = browser.new_page(
                 viewport={"width": 900, "height": 1200},
                 device_scale_factor=2,
+                offline=True,
             )
             for idx, jp in enumerate(json_files, start=1):
-                tmp_png: Path | None = None
                 try:
-                    char_json = json.loads(jp.read_text(encoding="utf-8"))
                     png_path = game_paths.cards_dir / f"{jp.stem}.png"
-                    tmp_png = png_path.with_name(
-                        f".{png_path.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png"
-                    )
-                    pw, ph = render_card_png(
-                        render_page,
-                        jinja_env,
-                        char_json,
-                        tmp_png,
-                        runtime_paths=game_paths,
-                        template_name=resolved_tpl,
-                        game_id=game_id,
-                        adapter=adapter,
-                    )
-                    os.replace(tmp_png, png_path)
-                    tmp_png = None
-                    char_json.setdefault("meta", {})["template_hash"] = template_hash
-                    atomic_write_text(
-                        jp,
-                        json.dumps(char_json, ensure_ascii=False, indent=2),
-                    )
+                    with _offline_render(jp, png_path, game_id, template_hash) as (char_json, tmp_png):
+                        pw, ph = render_card_png(
+                            render_page, jinja_env, char_json, tmp_png,
+                            runtime_paths=game_paths, template_name=resolved_tpl,
+                            game_id=game_id, adapter=adapter,
+                            require_assets=png_path.is_file(),
+                        )
                     print(f"[{idx}/{len(json_files)}] [RENDER] {jp.stem} -> {png_path.name} ({pw}x{ph})")
                     stats["updated"] += 1
                 except Exception as e:
-                    if tmp_png is not None:
-                        tmp_png.unlink(missing_ok=True)
                     print(f"[{idx}/{len(json_files)}] [ERROR] {jp.stem}: {e}")
                     stats["failed"] += 1
         finally:

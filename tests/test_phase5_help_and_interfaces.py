@@ -90,6 +90,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
 
             ctx1 = build_help_context(runtime_paths=paths, session_subscriptions=["zzz"])
             ctx2 = build_help_context(runtime_paths=paths, session_subscriptions=["zzz", "endfield"])
+            self.assertEqual(ctx1["version"], ver)
             self.assertNotEqual(compute_help_cache_key(ctx1), compute_help_cache_key(ctx2))
 
             # 图标内容变更时应使缓存键失效
@@ -117,6 +118,10 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertIn("绝区零 (zzz) [已订阅推送]", txt)
             self.assertIn("卡片 1 张", txt)
             self.assertIn("/card help [text]", txt)
+            for help_output in (txt, html_str):
+                self.assertIn("无需全量同步", help_output)
+                self.assertIn("fix 修复资料缺项", help_output)
+            self.assertNotEqual(compute_help_cache_key(ctx1), compute_help_cache_key({**ctx1, "upgrade_hint": "更新"}))
 
             out_html = export_help_html(Path(tmp) / "out" / "help.html", runtime_paths=paths)
             self.assertTrue(out_html.is_file())
@@ -156,7 +161,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertEqual(st, HTTPStatus.OK)
             health = json.loads(body.decode("utf-8"))
             self.assertEqual(health["service"], "astrbot_plugin_game_card")
-            self.assertEqual(health["version"], "v2.4.3")
+            self.assertEqual(health["version"], get_project_version())
             self.assertEqual(health["cards_count"], 1)
             self.assertEqual(health["games"]["endfield"]["cards_count"], 1)
 

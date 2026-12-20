@@ -43,6 +43,12 @@
 {% endblock %}
 
 {% block extra_styles %}
+  .hero-stand {
+    height: max(100%, 700px);
+    width: auto;
+    left: 50%;
+    transform: translate(-50%, calc(100% - 100cqh));
+  }
   .stars {
     color: #f6c945;
     font-size: 16px;
@@ -430,29 +436,7 @@
         <span class="sec-code">SKILL PRIORITY</span>
       </div>
 
-      <div class="skill-prio-banner">{{ skills.priority_text }}</div>
-
-      <div class="skill-grid">
-        {% for sk in skills.priority %}
-        <div class="skill-item {% if sk.rank <= 3 %}top{% endif %}">
-          <span class="skill-icon-wrap">
-            {% if sk.icon_local %}
-            <img class="skill-icon" src="{{ sk.icon_local }}" alt="{{ sk.name }}" />
-            {% else %}
-            <span class="skill-fallback">#{{ sk.rank }}</span>
-            {% endif %}
-          </span>
-          <div class="skill-meta">
-            <div class="skill-name">
-              <span class="skill-rank">#{{ sk.rank }}</span>
-              <span>{{ sk.name }}</span>
-            </div>
-            <div class="skill-lvl">{{ sk.level_target }}</div>
-          </div>
-        </div>
-        {% endfor %}
-      </div>
-
+      {{ skill_panel(skills, 3) }}
       {% if skills.rotation %}
       <div class="rotation-box"><strong>推荐手法</strong>{{ skills.rotation }}</div>
       {% endif %}
@@ -615,6 +599,7 @@
     {% endif %}
   </section>
 
+  {% if materials.ascension_90 or materials.skill_upgrade %}
   <!-- 6. GAME INVENTORY GRID MATERIALS -->
   <section class="section">
     <div class="sec-head">
@@ -625,46 +610,11 @@
       <span class="sec-code">ASCENSION &amp; SKILL MATS</span>
     </div>
 
-    <div class="mat-group">
-      <div class="mat-group-head">
-        <span class="mat-group-title">角色突破材料（1 → 90 级）</span>
-        <span class="mat-group-hint">含 1~6 阶突破全部消耗</span>
-      </div>
-      <div class="bag-grid">
-        {% for mat in materials.ascension_90 %}
-        <div class="bag-slot">
-          <div class="bag-box r{{ mat.rarity }}">
-            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
-            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
-            <div class="bag-rarity-line"></div>
-          </div>
-          <div class="bag-name">{{ mat.name }}</div>
-        </div>
-        {% endfor %}
-      </div>
-    </div>
-
-    <div class="mat-group">
-      <div class="mat-group-head">
-        <span class="mat-group-title">技能升级材料（全技能满级 Lv.10 + 分支强化）</span>
-        <span class="mat-group-hint">实际按常用技能加点可酌情节省</span>
-      </div>
-      <div class="bag-grid">
-        {% for mat in materials.skill_upgrade %}
-        <div class="bag-slot">
-          <div class="bag-box r{{ mat.rarity }}">
-            {% if mat.icon_local %}<img src="{{ mat.icon_local }}" alt="{{ mat.name }}" />{% endif %}
-            <span class="bag-count">×{{ mat.count | fmt_count }}</span>
-            <div class="bag-rarity-line"></div>
-          </div>
-          <div class="bag-name">{{ mat.name }}</div>
-        </div>
-        {% endfor %}
-      </div>
-    </div>
-
-    <div class="mat-footnote">{{ materials.summary_note }}</div>
+    {{ material_group(materials.ascension_90, '角色突破材料（1 → 90 级）', '含 1~6 阶突破全部消耗') }}
+    {{ material_group(materials.skill_upgrade, '技能升级材料（全技能满级 Lv.10 + 分支强化）', '实际按常用技能加点可酌情节省') }}
+    {% if materials.summary_note %}<div class="mat-footnote">{{ materials.summary_note }}</div>{% endif %}
   </section>
+  {% endif %}
 {% endblock %}
 
 {% block footer %}
