@@ -21,6 +21,7 @@ CEP_INDEX = f"{CEP_HOST}/zh-CN/wiki/characters"
 _OPERATOR_ID = r"chr_\d{4}_[a-z0-9_]+"
 _SLOTS = {"普通攻击": "Basic Attack", "战技": "Battle Skill", "连携技": "Combo Skill", "终结技": "Ultimate"}
 _SKILL_IDS = {"NormalAttack", "NormalSkill", "ComboSkill", "UltimateSkill"}
+_ENDMIN_VARIANTS = {"female": "chr_0003_endminf", "male": "chr_0002_endminm"}
 
 
 def _fetch(
@@ -72,8 +73,9 @@ def _articles(section: str) -> list[str]:
     return re.findall(r"<article\b[^>]*>(.*?)</article>", section, re.S)
 
 
-def _image(section: str, prefix: str) -> str:
-    match = re.search(rf'<img\b[^>]*\bsrc="(/images/{prefix}[\w-]+\.avif(?:\?v=[\da-f]+)?)"', section)
+def _image(section: str, prefix: str, *, stem: str = "") -> str:
+    filename = re.escape(stem) if stem else r"[\w-]+"
+    match = re.search(rf'<img\b[^>]*\bsrc="(/images/{prefix}{filename}\.avif(?:\?v=[\da-f]+)?)"', section)
     return CEP_HOST + match[1] if match else ""
 
 
@@ -167,7 +169,16 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
     overview = _section(page, "overview")
     title = re.search(r"<h2\b[^>]*>(.*?)</h2>", overview, re.S)
     portrait = _image(overview, "characters/full/")
-    if not title or _text(title[1]) != name or portrait.split("?")[0] != f"{CEP_HOST}/images/characters/full/{operator_id}.avif":
+    if not title or _text(title[1]) != name:
+        return {}
+    # 管理员共用一个目录 ID，立绘以性别后缀区分，潜能插图使用不同的形象 ID。
+    endmin = (name, operator_id) == ("管理员", "chr_9000_endmin")
+    art_ids = {operator_id: operator_id}
+    if endmin:
+        art_ids.update({f"{operator_id}-{key}": value for key, value in _ENDMIN_VARIANTS.items()})
+    art_id = next((value for key, value in art_ids.items()
+                   if portrait.split("?")[0] == f"{CEP_HOST}/images/characters/full/{key}.avif"), "")
+    if not art_id:
         return {}
     fields = {_text(k): _text(v) for k, v in re.findall(r"<dt\b[^>]*>(.*?)</dt>\s*<dd\b[^>]*>(.*?)</dd>", overview, re.S)}
     rarity = re.search(r'aria-label="([456])★"', overview)
@@ -175,6 +186,7 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
     talents, potentials = {}, {}
     tags: list[str] = []
     trigger = ""
+    pending_fifth = False
     for section in ("skills", "talents", "potentials"):
         for article in _articles(_section(page, section)):
             heading = re.search(r"<h3\b[^>]*>(.*?)</h3>", article, re.S)
@@ -184,6 +196,9 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
             label, title_text = _text(badge[1]), _text(heading[1])
             body = re.split(r'<span class="whitespace-pre-line\b[^>]*>', article, maxsplit=1)
             desc = _text(body[-1].split("</div>")[0].split("<button")[0]) if len(body) > 1 else ""
+            if (endmin and section == "potentials" and re.fullmatch(r"潜能等级\s*5", label)
+                    and title_text == desc == "？？？"):
+                pending_fifth = True
             if not has_cjk(title_text):
                 continue
             if section == "skills" and label in _SLOTS:
@@ -200,9 +215,7 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
                 talents[title_text] = {"name": title_text, "summary": desc.replace("\n", " ")}
             elif section == "potentials" and (m := re.fullmatch(r"潜能等级\s*([1-5])", label)):
                 idx = int(m[1])
-                image = _image(article, "wiki/character-potential/")
-                if not image.split("?")[0].endswith(f"/item_pic_{idx}_{operator_id}.avif"):
-                    image = ""
+                image = _image(article, "wiki/character-potential/", stem=f"item_pic_{idx}_{art_id}")
                 potentials[idx] = {
                     "node_num": idx, "title": title_text, "summary": desc.replace("\n", " "),
                     "image_url": image,
@@ -217,6 +230,8 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
         "sub_stat": fields.get("副能力", ""), "skills_by_slot": skills, "combo_trigger": trigger,
         "tags": list(dict.fromkeys(tags)), "talents": list(talents.values()),
         "potentials": list(potentials.values()), "material_counts": materials,
+        **({"cep_pending_potential": 5} if pending_fifth and potentials.keys() == {1, 2, 3, 4}
+           and all(p["summary"] for p in potentials.values()) else {}),
         "material_rarities": rarities,
         "images": {"skill_icons": icons, "item_icons": item_icons, "cep_portrait_url": portrait},
     }
@@ -293,4 +308,6 @@ def supplement_operator(
         if p.get("summary"):
             node["summary"] = p["summary"]
     result["potentials"] = list(potentials.values())
+    if potentials.get(5, {}).get("title") and potentials[5].get("summary"):
+        result.pop("cep_pending_potential", None)
     return result

@@ -13,7 +13,7 @@ def portrait_focus(stand_path: Path, avatar_path: Path) -> dict[str, float]:
         if min(*avatar.size, *stand.size) < 32 or not 0.32 <= stand.width / stand.height <= 2.2:
             return {}
         # 略去头像边缘的圆角、透明底及少量装饰。只匹配色块，不需要人脸模型。
-        ref = avatar.convert("RGBA").resize((10, 10), Image.Resampling.BOX)
+        ref = avatar.convert("RGBA").resize((10, 10), Image.Resampling.BILINEAR)
         if max(ImageStat.Stat(ref.convert("RGB")).stddev) < 22:
             return {}
         samples = [(x, y, *ref.getpixel((x, y))[:3]) for y in (2, 4, 6, 8) for x in (2, 4, 6, 8)
@@ -28,11 +28,12 @@ def portrait_focus(stand_path: Path, avatar_path: Path) -> dict[str, float]:
     tolerance = 3 * 3 * len(samples)
     best = limit
     matches = []
-    for width in (18, 21, 25, 30, 35, 41, 48, 56, 66, 78, 92, 108, 126, 144):
+    for width in (18, 21, 23, 25, 27, 30, 33, 35, 38, 41, 48, 56, 66, 78, 92, 108, 126, 144):
         height = round(subject.height * width / subject.width)
-        if height < 10:
+        # 最高渲染 900px 时不足 60px 的头像块易误中服饰纹理，不能据此裁掉上半身。
+        if not 10 <= height <= 150:
             continue
-        thumb = subject.resize((width, height), Image.Resampling.BOX)
+        thumb = subject.resize((width, height), Image.Resampling.BILINEAR)
         pixels = thumb.load()
         for top in range(min(height - 9, height // 2)):
             for left in range(width - 9):

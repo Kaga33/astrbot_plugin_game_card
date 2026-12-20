@@ -116,6 +116,24 @@
   .effect-line strong { display: block; color: var(--accent-2); margin-bottom: 3px; font-size: 13px; }
   .effect-line .chain-icon-wrap { width: 32px; height: 32px; }
   .effect-line .chain-node-icon { width: 25px; height: 25px; }
+  .profile-effects { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .profile-effects .effect-line, .profile-skill {
+    margin: 0;
+    padding: 12px;
+    background: var(--surface-inset);
+    border: 0;
+    border-radius: 6px;
+  }
+  .profile-skill {
+    display: grid;
+    grid-template-columns: 134px 1fr;
+    gap: 14px;
+    margin-top: 8px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: var(--text-sub);
+  }
+  .profile-skill strong { display: block; color: var(--accent-2); font-size: 13px; }
 
   .resonance-note {
     margin-top: 8px;
@@ -317,7 +335,7 @@
     <div class="dossier-pane">
       <div>
         <div class="dossier-kicker">
-          <span>NEVERNESS TO EVERNESS // ESPER GUIDE</span>
+          <span>NEVERNESS TO EVERNESS // ESPER {{ 'PROFILE' if meta.guide_pending else 'GUIDE' }}</span>
           {% if character.version %}<span>v{{ character.version }}</span>{% endif %}
         </div>
 
@@ -355,6 +373,7 @@
         </div>
 
         <div class="hero-tags">
+          {% if meta.guide_pending %}<span class="role-tag">国服角色档案 · 攻略待补全</span>{% endif %}
           {% for tag in character.role_tags if tag not in [character.role, character.element, character.element ~ '系'] %}
           <span class="role-tag">{{ tag }}</span>
           {% endfor %}
@@ -365,12 +384,14 @@
       <div class="hero-quote">{{ character.role_comment }}</div>
       {% endif %}
 
-      {% if character.awakenings or character.resonances or character.resonance_note %}
+      {% set detailed_nodes = meta.guide_pending and character.awakenings and not character.awakening_summary %}
+      {% if (character.awakenings and not detailed_nodes) or character.resonances or character.resonance_note %}
       <div class="chain-block">
         <div class="chain-header">
-          <span class="chain-title">自选觉醒与共鸣解析</span>
-          <span class="sec-code">AWAKENING // A1 - A6</span>
+          <span class="chain-title">{{ '共鸣效果' if detailed_nodes else '自选觉醒与共鸣解析' }}</span>
+          <span class="sec-code">{{ 'RESONANCE // A3 · A6' if detailed_nodes else 'AWAKENING // A1 - A6' }}</span>
         </div>
+        {% if not detailed_nodes %}
         {% if character.awakening_summary %}<div class="chain-summary-text">{{ character.awakening_summary }}</div>{% endif %}
         <div class="chain-matrix">
           {% for aw in character.awakenings %}
@@ -387,6 +408,7 @@
           </div>
           {% endfor %}
         </div>
+        {% endif %}
         {% if character.resonances %}
           {% for effect in character.resonances %}{{ effect_line(effect) }}{% endfor %}
         {% elif character.resonance_note %}
@@ -469,12 +491,21 @@
       <div class="sec-head">
         <div class="sec-title-wrap">
           <div class="sec-bar"></div>
-          <h2 class="sec-title">异能技能加点推荐</h2>
+          <h2 class="sec-title">{{ '异能技能加点推荐' if skills.priority_text else '异能技能说明' }}</h2>
         </div>
-        <span class="sec-code">SKILL PRIORITY</span>
+        <span class="sec-code">SKILL {{ 'PRIORITY' if skills.priority_text else 'DETAILS' }}</span>
       </div>
 
-      {{ skill_panel(skills) }}
+      {% if not skills.priority_text and skills.priority and not graduation_stats['items'] %}
+      {% for skill in skills.priority %}
+      <div class="profile-skill">
+        <div>{{ skill.slot }}<strong>{{ skill.name }}</strong></div>
+        <div>{{ skill.summary }}</div>
+      </div>
+      {% endfor %}
+      {% else %}
+        {{ skill_panel(skills) }}
+      {% endif %}
 
       {% for passive in skills.passives %}{{ effect_line(passive) }}{% endfor %}
       {% if skills.trait_summary %}
@@ -489,6 +520,18 @@
   {% endif %}
 
   <!-- 4. CARTRIDGE SETS & CONSOLE AFFIXES -->
+  {% if detailed_nodes %}
+  <section class="section">
+    <div class="sec-head">
+      <div class="sec-title-wrap"><div class="sec-bar"></div><h2 class="sec-title">自选觉醒效果</h2></div>
+      <span class="sec-code">AWAKENING // A1 - A6</span>
+    </div>
+    <div class="profile-effects">
+      {% for effect in character.awakenings %}{{ effect_line(effect) }}{% endfor %}
+    </div>
+  </section>
+  {% endif %}
+
   {% if cartridges.sets or cartridges.main_stats or cartridges.sub_stats %}
   <section class="section">
     <div class="sec-head">

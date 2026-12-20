@@ -9,10 +9,11 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 
-from core.dict_cache import compute_url_hash
+from core.dict_cache import card_regressions, compute_url_hash
 from core.games.nte import adapter, sources
 from core.games.nte.adapter import NteAdapter, is_nte_char_missing_data
 from core.games.nte.profile import NteProfiles, parse_profile
+from core.games.nte.scaling import RULES, station_rate
 from core.paths import GameRuntimePaths
 
 
@@ -65,6 +66,75 @@ class TestNteProfile(unittest.TestCase):
 
     def parse(self):
         return parse_profile(self.char, self.locale, name="残虹", cid="1036")
+
+    def test_dynamic_awakening_and_resonance_only_use_the_matching_rate(self):
+        names = {"1004": "安魂曲", "1010": "娜娜莉", "1072": "灵可", "1074": "Exe", "1090": "曳尔沐"}
+        self.assertEqual({key[0] for key in RULES}, names.keys())
+        for (cid, node, loc), rule in RULES.items():
+            with self.subTest(name=names[cid]):
+                locale, _, char = _fixture()
+                name = locale["ST_Player.name"] = names[cid]
+                char["id"] = cid
+                effect = next(e for e in char["awakening"] if e["id"] == node)
+                ns, key = loc.split(".", 1)
+                effect["description"] = {"$type": "richText", "ref": {"$type": "loc", "ns": ns, "key": key}}
+                locale[loc] = "效果为" + rule.phrase.replace("{0}", "<NumGreen>{0}</>") + "伤害。"
+                if name == "Exe":
+                    second = next(e for e in char["awakening"] if e["id"] == "Effect2")
+                    second["title"] = {"$type": "loc", "ns": ns, "key": "GA_Exe_star2_name"}
+                    locale[ns + ".GA_Exe_star2_name"] = "define X/Y"
+                lookup = Mock(return_value="25.5")
+                result = parse_profile(char, locale, name=name, cid=cid, lookup_rate=lookup)
+                group = "resonances" if node.startswith("resonance") else "awakenings"
+                items = result[group]
+                self.assertEqual((len(result["awakenings"]), len(result["resonances"])), (6, 2))
+                changed = next(item for item in items if item["node_num"] == effect["order"])
+                lookup.assert_called_once_with(node, changed["title"], rule)
+                self.assertIn("10级", changed["summary"])
+                self.assertIn("25.5%", changed["summary"])
+                self.assertTrue(result["rate_source"])
+                self.assertNotIn("{0}", str(items))
+                if name == "Exe":
+                    self.assertEqual(result["awakenings"][1]["title"], "定义 X/Y")
+                fallback = parse_profile(char, locale, name=name, cid=cid)
+                self.assertTrue(fallback["rate_pending"])
+                self.assertIn(rule.without_table, str(fallback[group]))
+                self.assertNotIn("{0}", str(fallback[group]))
+                for bad_loc, bad_value in ((loc + "_other", locale[loc]), (loc, locale[loc] + "{1}")):
+                    effect["description"]["ref"]["key"] = bad_loc.split(".", 1)[1]
+                    lookup.reset_mock()
+                    result = parse_profile(char, {**locale, bad_loc: bad_value}, name=name, cid=cid, lookup_rate=lookup)
+                    lookup.assert_not_called()
+                    self.assertEqual(len(result[group]), len(items) - 1)
+
+    def test_rate_table_binds_page_node_skill_column_level_and_cache(self):
+        rule = RULES["1004", "Effect1", "Lacrimosa_SkillDes.GA_Lacrimosa_star6_des"]
+        rows = json.dumps([[i / 100] for i in range(1, 12)])
+        html = (
+            '<title>安魂曲 - 异环信息站</title>"wgPageName":"安魂曲"<td>觉醒1：标题</td>'
+            f"<script>var widgetId = 'RequiemMelee';var HEADERS = ['{rule.column}'];"
+            f"var ROWS = {rows};var LEVELS = [1,2,3,4,5,6,7,8,9,10,11];</script>"
+        )
+        args = ("安魂曲", "Effect1", "标题", rule)
+        self.assertEqual(station_rate(html, *args), "10")
+        for before, after in (("安魂曲", "娜娜莉"), ("觉醒1", "觉醒2"), ("标题", "其他"),
+                              ("RequiemMelee", "RequiemSkill"), (rule.column, "普通倍率"),
+                              ("9,10,11", "9,11,10"), ("[0.1]", "[0.8]"), ("[0.1]", "[]")):
+            with self.subTest(before=before):
+                self.assertEqual(station_rate(html.replace(before, after), *args), "")
+        self.assertEqual(station_rate(html + html, *args), "")
+        unavailable = HTTPError("url", 404, "not found", {}, None)
+        profiles = NteProfiles(self.paths.data_dir, Mock(side_effect=[html, unavailable, unavailable]))
+        self.assertEqual(profiles._rate("1004", *args), "10")
+        self.assertEqual(profiles._rate("1004", *args), "10")
+        self.assertEqual(profiles._rate("1004", "安魂曲", "Effect1", "其他", rule), "")
+
+    def test_pending_rate_cannot_replace_verified_rate(self):
+        old = {"character": {"name": "娜娜莉"}, "meta": {"profile_sources": ["NTE DB", "异环信息站"]}}
+        new = {**old, "meta": {"profile_sources": ["NTE DB"], "nte_rate_pending": True}}
+        self.assertIn("coverage_lost:awakening_rate", card_regressions(old, new, game_id="nte"))
+        del new["meta"]["nte_rate_pending"]
+        self.assertFalse(card_regressions(old, new, game_id="nte"))
 
     def test_zh_identity_order_and_complete_costs(self):
         result = self.parse()
@@ -218,6 +288,8 @@ class TestNteProfile(unittest.TestCase):
         with (
             patch.dict("sys.modules", {"playwright.sync_api": MagicMock()}),
             patch.object(adapter, "fetch_bwiki_catalog", return_value=[entry]),
+            patch.object(adapter, "fetch_cn_releases", return_value=[]),
+            patch.object(adapter, "fetch_station_profile", return_value={}),
             patch.object(adapter, "fetch_bwiki_char_detail", return_value=bw) as detail,
             patch.object(adapter, "fetch_bwiki_dictionaries", return_value=([], {})),
             patch.object(adapter, "fetch_gamekee_entry_index", return_value={}),

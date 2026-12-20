@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ...aliases import normalize_key, safe_filename
-from ...dict_cache import load_url_manifest, save_url_manifest, should_preserve_existing_card
+from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, GameRuntimePaths, get_runtime_paths
 from ...quality import detect_english_leak, evaluate_card_quality
@@ -32,9 +32,11 @@ from .sources import (
     fetch_hoyowiki_agent_detail,
     fetch_hoyowiki_dictionaries,
     fetch_obc_catalog,
+    fetch_obc_profile,
     fetch_prydwen_catalog_slugs,
     fetch_prydwen_character,
     load_i18n_terms,
+    merge_obc_profile,
     norm_token,
     translate_stat_expr,
 )
@@ -45,8 +47,21 @@ def _has_profile_gaps(data: dict[str, Any], *, check_icons: bool = False) -> boo
     meta = data.get("meta") or {}
     ch = data.get("character") or {}
     nodes = ch.get("mindscapes") or []
-    if meta.get("hoyowiki_materials_pending") or meta.get("hoyowiki_materials_partial"):
+    if meta.get("hoyowiki_materials_pending") or meta.get("hoyowiki_materials_partial") or meta.get("guide_pending"):
         return True
+    # v2 按稀有度预填影画建议，即使六个标题齐全，也没有按角色核实收益与核心技消耗。
+    if meta.get("schema_version") == 2 and str(ch.get("mindscape_summary") or "").startswith("推荐关键影画："):
+        return True
+    # 早期有目录编号的整卡可能仅保留一组材料，或整段攻略尚未采集，且没有任何缺项标志。
+    if meta.get("entry_id"):
+        mats = data.get("materials") or {}
+        discs = data.get("drive_discs") or {}
+        if (not nodes or not all(mats.get(k) for k in ("ascension_60", "skill_upgrade"))
+                or not (data.get("skills") or {}).get("priority")
+                or not (data.get("w_engines") or {}).get("items")
+                or not (discs.get("four_pc") or discs.get("main_stats"))
+                or not (data.get("teams") or {}).get("items")):
+            return True
     if "mindscapes" in ch and len(nodes) != 6:
         return True
     for node in nodes:
@@ -157,6 +172,8 @@ class ZzzAdapter(BaseGameAdapter):
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         """校验绝区零音擎、驱动盘与配队核心攻略字段是否就绪。"""
         missing: list[str] = []
+        if (char_json.get("meta") or {}).get("guide_pending"):
+            missing.append("guide_pending")
         engines = (char_json.get("w_engines") or {}).get("items") or []
         if not engines:
             missing.append("w_engines")
@@ -343,6 +360,22 @@ class ZzzAdapter(BaseGameAdapter):
                             except Exception as e:
                                 print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
 
+                        if ((prydwen_data.get("character") or {}).get("upcoming") is True
+                                and not any(m.get("summary") for m in hoyo_detail.get("mindscapes") or [])):
+                            try:
+                                extra = fetch_obc_profile(agent, proxy=proxy)
+                                hoyo_detail = merge_obc_profile(hoyo_detail, extra)
+                            except Exception as e:
+                                print(f"  -> [WARN] 米游社补充资料暂不可用 {name}: {e}")
+
+                        old_json = None
+                        if json_path.is_file() and not json_path.is_symlink():
+                            try:
+                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
+                                if isinstance(loaded_old, dict):
+                                    old_json = loaded_old
+                            except (OSError, ValueError):
+                                pass
                         char_json, kb_md = assemble_zzz_character(
                             agent,
                             hoyo_detail,
@@ -356,6 +389,7 @@ class ZzzAdapter(BaseGameAdapter):
                             proxy=proxy,
                             url_manifest=url_manifest,
                             failed_urls=failed_urls,
+                            previous_card=old_json,
                         )
                         char_json = apply_char_overrides(
                             char_json,
@@ -369,19 +403,11 @@ class ZzzAdapter(BaseGameAdapter):
                             char_json.setdefault("meta", {})["quality_issues"] = issues
                             char_json["meta"]["degraded"] = bool(issues)
 
-                        old_json: dict[str, Any] | None = None
-                        if json_path.is_file() and json_path.stat().st_size > 0:
-                            try:
-                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
-                                if isinstance(loaded_old, dict):
-                                    old_json = loaded_old
-                            except Exception:
-                                old_json = None
-                        if should_preserve_existing_card(old_json, char_json, game_id=self.game_id):
+                        regressions = card_regressions(old_json, char_json, game_id=self.game_id)
+                        if regressions:
                             hoyo_hint = f"（HoYoWiki: {hoyo_err}）" if hoyo_err else ""
-                            issues_disp = char_json["meta"].get("quality_issues") or ["missing_materials"]
                             raise RuntimeError(
-                                f"新版卡片存在质量缺陷 ({issues_disp})，已拒绝覆盖本地完整良品{hoyo_hint}"
+                                f"新资料存在缺项 ({', '.join(regressions)})，已保留旧卡{hoyo_hint}"
                             )
 
                         pw, ph = render_and_commit_character(

@@ -19,7 +19,7 @@
 | **鸣潮** | `wuthering_waves` | `鸣潮`、`mc`、`ww` | 库街区《鸣潮》官方 WIKI | 共鸣链 (6)、武器推荐、声骸套装 + COST (`43311`)、轮切配队 |
 | **绝区零** | `zzz` | `绝区零`、`zzz`、`绝` | 米游社 OBC + HoYoWiki + BWIKI + Prydwen | 影画 (6)、音擎推荐、驱动盘 `4+2` & `4/5/6` 主词条、邦布协同 |
 | **明日方舟：终末地** | `endfield` | `终末地`、`zmd`、`endfield` | BWIKI + CEP + 基质工具箱 + wiki.gg + Prydwen | 干员档案、五档潜能、连携条件、武器与基质、精英化及专精材料 |
-| **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | NTE DB + BWIKI + GameKee + Prydwen | 六档觉醒与两次共鸣、弧盘、空幕卡带、驱动特化、异能环合配队、突破及技能材料 |
+| **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | 国服公告、NTE DB、异环信息站、BWIKI、GameKee、Prydwen | 国服先行档案、六档觉醒与两次共鸣、弧盘、空幕卡带、驱动特化、异能环合配队、突破及技能材料 |
 
 > 新游戏在 `core/games/<game_id>/` 中继承 `BaseGameAdapter` 即可接入查询。开发时请核对[设计与验收标准](DESIGN.md)和[数据源规范](docs/DATA_SOURCES.md)。
 
@@ -27,7 +27,8 @@
 
 ## 功能特性
 
-- **卡片按需换版**。更新并重载插件后照常查卡即可，无需为视觉变化执行全量 `/card sync`。CLI 和 HTTP API 也支持这项功能。
+- **旧卡按需更新**。更新并重载插件后照常查卡，无需全量 `/card sync`。纯样式变化时离线重绘，旧资料缺项时默认只联网补齐当前角色。
+- **异环国服先行角色**。例如发送 `/card 异环 妮夏`。已开放且有可核实资料时可以先查档案，攻略仍待补的角色不会自动推送。
 - **高清 2x 精密战术板长图**：统一 `900px` 逻辑宽度（`1800px` 导出），按角色属性自动切换主题强调色，完整呈现养成优先级、面板参考、装备套装、配队方案与材料清单。
 - **三层零 LLM Token 混合管线**：
   - **Layer A（中文官方/社区图鉴）**：精准中文名、立绘、技能/材料/头像图标与自动双语词典构建；
@@ -49,7 +50,7 @@
 | :---: | :---: | :---: | :---: |
 | [![莉莉](docs/preview_ww_lily.jpg)](docs/preview_ww_lily.jpg) | [![知更鸟](docs/preview_zzz_robin.jpg)](docs/preview_zzz_robin.jpg) | [![小刻](docs/preview_endfield_kay.jpg)](docs/preview_endfield_kay.jpg) | [![残虹](docs/preview_nte_zankou.jpg)](docs/preview_nte_zankou.jpg) |
 
-早期版本样图可查看 [长离](docs/preview_changli.jpg)、[菲比](docs/preview_phoebe.jpg)、[星见雅](docs/preview_zzz_miyabi.jpg)、[莱万汀](docs/preview_endfield_laevatain.jpg) 和 [娜娜莉](docs/preview_nte_nanally.jpg)。
+[异环 · 妮夏国服角色档案](docs/preview_nte_nitsa.jpg)展示了攻略待补时的查询结果。早期样图可查看 [长离](docs/preview_changli.jpg)、[菲比](docs/preview_phoebe.jpg)、[星见雅](docs/preview_zzz_miyabi.jpg)、[莱万汀](docs/preview_endfield_laevatain.jpg) 和 [娜娜莉](docs/preview_nte_nanally.jpg)。
 
 <details>
 <summary>点击展开 Help 帮助卡片效果预览</summary>
@@ -111,14 +112,25 @@ astrbot_plugin_game_card/
 
 先看[更新日志](CHANGELOG.md)中的依赖变更。使用外部 Python 时，依赖和浏览器也要安装到该解释器环境。升级保留原数据目录。
 
-直接发送 `/card 终末地 小刻` 或 `异环残虹一图流`。第一次查询某张旧卡时，插件比较游戏模板和共享组件的版本。若本地有同名角色资料及所需素材，会离线重绘这一张图，之后直接复用。单纯的换版不会联网抓取资料、重置抓取时间或补推历史角色。
+直接发送 `/card 终末地 小刻` 或 `异环残虹一图流`。插件会分别检查资料和样式。即使 v2.5.0 已经重绘过卡片，旧资料缺项仍可识别。默认开启 `enable_on_demand_sync`，只要游戏已启用、公开目录能确认同名角色且同步空闲，插件就会先尝试补齐这一位，成功后在本次查询中发送新图。这个过程可能需要几十秒，同时查询同一张旧卡会共用一次同步。首次建卡期间重复查询可能提示正在同步。
+
+若仅样式变化，插件会用原有资料和素材离线重绘一张图，既保留抓取时间，也不会补推历史角色。后续查询直接复用新图。
 
 | 本地情况 | 处理方式 |
 | --- | --- |
 | 只有 PNG、资料不可读或暂时无法渲染 | 有可用旧图时继续发送。AstrBot 渲染失败后冷却 5 分钟，下一次查询再尝试。请确保渲染解释器已按 `requirements.txt` 安装依赖及 Chromium，部分图鉴资源需要支持 AVIF 的 Pillow。 |
-| 本地已有 JSON，缺少原图 | 先尝试使用本地素材生成图片。缺少原始资料时，离线重绘无法凭空补出图标和材料。 |
-| 查询发现资料缺项 | 开启 `enable_auto_sync` 时，已启用游戏随常规巡检静默补齐，每游戏每轮最多追加一个，计入既有静默更新上限。待补记录暂存在内存，重启后再次查询会重新识别。管理员也可使用 `/card sync nte fix` 立即发起异环修缺。 |
+| 本地已有 JSON，缺少 PNG | 资料可用时用本地素材生成图片。缺少核心资料时按上述开关和目录检查补齐。 |
+| 正在同步、目录无法确认或补齐失败 | 有可用旧图时先返回旧图。AstrBot 补齐失败后，同一角色等待 5 分钟再尝试。成功采集但资料源仍缺项时，普通查卡在 4 小时内复用本次结果。 |
+| 希望后台补齐，或已关闭按需同步 | `enable_auto_sync` 独立控制后台巡检。巡检可静默补齐查询发现的缺项，每款游戏每轮最多追加一位，计入既有上限。管理员也可执行 `/card sync nte fix` 等单游戏修缺命令。 |
 | 确认角色资料错配 | 暂停发送错卡。启用 `enable_on_demand_sync` 且命中目录时尝试单角色校正。关闭按需同步不影响正常离线换版。 |
+
+独立 CLI 普通查询允许按需补齐，`--offline` 禁止联网，`--refresh` 仅重绘已有资料。HTTP API 默认离线，启动时指定 `--allow-online-sync` 后才会在线补齐，`refresh=1` 可单独重绘已有资料。
+
+### 异环新角色什么时候能查到
+
+插件会核对[国服更新公告](https://yh.wanmei.com/news/gamebroad/index.html)中的新角色棋盘和北京时间。角色已开放、国际服攻略仍在预告时，优先使用可核实的中文档案。技能、觉醒、共鸣和材料有多少显示多少，缺少可靠加点顺序时只列技能说明。剧情登场或资料站提前建页不会单独触发收录。
+
+开启巡检后，新增角色会在观察期内继续检查，配装、技能优先级、四人编队和测算就绪后才进入订阅推送。首次建立基线的已有角色不会补推。关闭巡检也可按需查卡，资料仍有缺项时会在缓存期过后重试。
 
 ### 2. 聊天指令速查（`/card` 与 `/一图流` 互通）
 
@@ -144,9 +156,9 @@ astrbot_plugin_game_card/
 | `sync_interval_minutes` | `int` | `240` | 自动巡检周期（分钟，最低限制 `30`） |
 | `enable_push` | `bool` | `true` | 是否向已订阅会话自动推送新就绪角色一图流 |
 | `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | `/card sub` 不传参数时默认订阅的游戏列表（升级新增游戏自动对齐） |
-| `push_readiness_required` | `bool` | `true` | 是否严格等待攻略核心字段齐备后再推送 |
+| `push_readiness_required` | `bool` | `true` | 是否严格等待攻略核心字段齐备后再推送。关闭后仍不会推送仅有档案的待补角色或已确认错配的卡片 |
 | `http_proxy` | `string` | `""` | 可选代理地址（访问海外结构化源时使用） |
-| `enable_on_demand_sync` | `bool` | `true` | 本地未缓存或资料确认错配时，命中公开角色目录后是否按需联网同步 |
+| `enable_on_demand_sync` | `bool` | `true` | 本地缺卡、旧资料缺项或确认错配时，命中公开角色目录后是否按需联网同步这一位 |
 | `sync_python_path` | `string` | `""` | 可选覆盖外部 Playwright Python 解释器路径 |
 
 ---
@@ -220,5 +232,5 @@ curl -o miyabi.png "http://127.0.0.1:8765/card?game=zzz&name=星见雅"
   - **《鸣潮》**：库街区《鸣潮》官方 WIKI（`wiki.kurobbs.com`）、鸣潮 BWIKI
   - **《绝区零》**：米游社观测枢（`baike.mihoyo.com`）、HoYoWiki（`wiki.hoyolab.com`）、BWIKI 绝区零、`Prydwen.gg`
   - **《明日方舟：终末地》** 采用 BWIKI、[CEP](https://end.canmoe.com/zh-CN/wiki/characters)、[基质工具箱](https://endfield.ooo.run/zh/operators/kay)、[wiki.gg](https://endfield.wiki.gg/) 及 Prydwen。
-  - **《异环》** 采用 [NTE DB](https://nte-db.pages.dev/zh-CN/characters/1036/)、BWIKI、GameKee 和 Prydwen。
+  - **《异环》** 采用[国服公告](https://yh.wanmei.com/news/gamebroad/index.html)、[异环信息站](https://www.ntestation.com/妮夏)、[NTE DB](https://nte-db.pages.dev/zh-CN/characters/1036/)、BWIKI、GameKee 和 Prydwen。
 - 相关游戏立绘、图标、角色名称及设定知识产权分别归 **库洛游戏（KURO GAMES）**、**米哈游（miHoYo / HoYoverse）**、**鹰角网络（Hypergryph）**、**完美世界 / Hotta Studio** 及各社区原作者所有。攻略数值与配队建议仅供参考，本项目仅限个人学习、技术研究与非商业交流使用，请勿用于高频恶意爬取或侵犯原版权方权益的用途，如有侵权请联系删除。

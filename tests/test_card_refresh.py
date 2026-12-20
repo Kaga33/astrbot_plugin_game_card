@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -24,6 +25,9 @@ from tests.test_phase7_reliability import _StopTrackingEvent, _load_main_module
 
 class TestCardRefresh(unittest.TestCase):
     def setUp(self):
+        cooldowns = mock.patch("api_server._LAST_ONLINE_SYNC_AT", {})
+        cooldowns.start()
+        self.addCleanup(cooldowns.stop)
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = RuntimePaths.from_data_dir(tmp.name)
@@ -83,8 +87,10 @@ class TestCardRefresh(unittest.TestCase):
         shared = base.with_name("shared.html")
         shared.write_text("{% import 'icons.html' as icons %}")
         icons = base.with_name("icons.html")
-        icons.write_text("v1")
+        icons.write_bytes(b"v1\r\nnext\r\n")
         nested = get_template_hash(current)
+        icons.write_bytes(b"v1\nnext\n")
+        self.assertEqual(nested, get_template_hash(current))
         icons.write_text("v2")
         self.assertNotEqual(nested, get_template_hash(current))
         icons.write_text("{% broken-template %}")
@@ -329,6 +335,210 @@ class TestCardRefresh(unittest.TestCase):
             self.assertEqual(sync.call_args.args[1], [self.name])
             asyncio.run(plugin.run_patrol_once())
             sync.assert_called_once()
+
+    def set_legacy_profile(self, *, current_style=True):
+        self.data["meta"].update(template_hash=self.version if current_style else "old", schema_version=2)
+        self.data["character"]["mindscapes"] = [
+            {"title": f"意象影画 {n}", "node_num": n} for n in range(1, 7)
+        ]
+        self.save()
+
+    def finish_profile(self):
+        self.data["meta"].update(template_hash=self.version, schema_version=self.adapter.schema_version)
+        for node in self.data["character"]["mindscapes"]:
+            node["title"] = f"乐章{node['node_num']}"
+        self.save()
+        self.png.write_bytes(b"complete")
+
+    def test_query_repairs_legacy_profile_before_sending_even_after_an_offline_redraw(self):
+        plugin = self.plugin()
+        plugin.enable_on_demand_sync = True
+        entry = CatalogEntry(entry_id="old", name=self.name, update_at="u1")
+
+        async def run(game_id, name, *, offline):
+            self.assertTrue(plugin._sync_lock.locked())
+            self.assertEqual((game_id, name, offline), ("zzz", self.name, False))
+            await asyncio.sleep(0)
+            self.finish_profile()
+            return True, ""
+
+        async def exercise():
+            adapter = plugin._get_adapter("zzz")
+            with mock.patch.object(adapter, "probe_catalog", return_value=[entry]) as probe, \
+                 mock.patch.object(plugin, "_run_card_subprocess", side_effect=run) as sync:
+                replies = await asyncio.gather(*(self.query(plugin, text) for text in (
+                    "绝区零合成角色一图流", "/card zzz 合成角色", "/card 合成角色", "/一图流 绝区零 合成角色",
+                )))
+                self.assertEqual(replies, [[("image", str(self.png))]] * 4)
+                self.assertEqual(self.png.read_bytes(), b"complete")
+                self.assertFalse(plugin._profile_tasks or plugin._profile_repairs or plugin._in_flight_chars)
+                self.assertFalse(plugin._sync_lock.locked())
+                self.assertEqual(await self.query(plugin, "/card 合成角色"), replies[0])
+                sync.assert_awaited_once()
+                probe.assert_called_once()
+
+        for current_style in (False, True):
+            with self.subTest(current=current_style):
+                plugin._catalog_name_cache.clear()
+                self.png.write_bytes(b"old")
+                self.set_legacy_profile(current_style=current_style)
+                asyncio.run(exercise())
+
+    def test_failed_or_noop_repair_preserves_old_card_and_backs_off(self):
+        self.set_legacy_profile(current_style=False)
+        for result in ((False, "超时"), (True, "")):
+            plugin = self.plugin()
+            plugin.enable_on_demand_sync = True
+            with mock.patch.object(plugin, "_lookup_catalog_entry_match", return_value=(self.name, [])) as lookup, \
+                 mock.patch.object(plugin, "_run_card_subprocess", return_value=result) as sync:
+                for _ in range(2):
+                    self.assertEqual(asyncio.run(self.query(plugin, "/card 合成角色")), [("image", str(self.png))])
+                lookup.assert_awaited_once_with("zzz", self.name, allow_prefix=False, allow_substring=False)
+                sync.assert_awaited_once_with("zzz", self.name, offline=False)
+            self.assertEqual(self.png.read_bytes(), b"old")
+            self.assertEqual(json.loads(self.jp.read_text(encoding="utf-8")), self.data)
+
+    def test_query_repair_requires_enabled_game_unambiguous_name_and_non_noise(self):
+        self.set_legacy_profile()
+        for matched in [(None, []), (None, [self.name, "另一位"]), ("合成角色·另一形态", [])]:
+            plugin = self.plugin()
+            plugin.enable_on_demand_sync = True
+            with mock.patch.object(plugin, "_lookup_catalog_entry_match", return_value=matched) as lookup, \
+                 mock.patch.object(plugin, "_run_card_subprocess") as sync:
+                event = _StopTrackingEvent(umo="group:mock", message_str="")
+
+                async def noise():
+                    return [x async for x in plugin._reply_card_with_on_demand(
+                        event, "zzz", "有没有合成角色", not_found_text="", hit=(self.name, str(self.png)),
+                    )]
+
+                self.assertEqual(asyncio.run(noise()), [("image", str(self.png))])
+                plugin.enabled_games = ["nte"]
+                asyncio.run(self.query(plugin, "/card zzz 合成角色"))
+                lookup.assert_not_called()
+                plugin.enabled_games = ["zzz"]
+                self.assertEqual(asyncio.run(self.query(plugin, "/card zzz 合成角色")), [("image", str(self.png))])
+                lookup.assert_awaited_once()
+                sync.assert_not_called()
+
+    def test_repair_termination_cancels_the_shared_sync_and_releases_lock(self):
+        self.set_legacy_profile()
+        plugin = self.plugin()
+        plugin.enable_on_demand_sync = True
+
+        async def exercise():
+            started = asyncio.Event()
+
+            async def block(*args, **kwargs):
+                started.set()
+                await asyncio.Future()
+
+            with mock.patch.object(plugin, "_lookup_catalog_entry_match", return_value=(self.name, [])), \
+                 mock.patch.object(plugin, "_run_card_subprocess", side_effect=block):
+                request = asyncio.create_task(self.query(plugin, "/card 合成角色"))
+                await asyncio.wait_for(started.wait(), timeout=1)
+                await plugin.terminate()
+                with self.assertRaises(asyncio.CancelledError):
+                    await request
+            self.assertFalse(plugin._profile_tasks or plugin._in_flight_chars)
+            self.assertFalse(plugin._sync_lock.locked())
+            self.assertEqual(self.png.read_bytes(), b"old")
+
+        asyncio.run(exercise())
+
+    def test_cli_and_api_only_repair_the_exact_local_character_when_online(self):
+        entry = CatalogEntry(entry_id="old", name=self.name, update_at="u1")
+        query = "/card?game=zzz&name=" + self.name
+
+        def finish(**kw):
+            self.assertEqual(kw["chars"], [self.name])
+            self.assertEqual(kw["data_dir"], self.root.data_dir)
+            self.finish_profile()
+            return {"total": 1, "updated": 1, "failed": 0}
+
+        for mode in ("api", "cli"):
+            self.set_legacy_profile()
+            self.png.write_bytes(b"old")
+            with mock.patch.object(self.adapter, "probe_catalog", return_value=[entry]) as probe, \
+                 mock.patch.object(self.adapter, "sync_all", side_effect=finish) as sync:
+                self.assertEqual(dispatch_api_request(query, runtime_paths=self.root)[2], b"old")
+                self.assertEqual(cli.main(["--data-dir", str(self.root.data_dir), "--game", "zzz",
+                                           "--offline", self.name]), 0)
+                probe.assert_not_called()
+                if mode == "api":
+                    reply = dispatch_api_request(query, allow_online_sync=True, runtime_paths=self.root,
+                                                 sync_cooldown_seconds=30)
+                    self.assertEqual((reply[0], reply[2]), (200, b"complete"))
+                else:
+                    self.assertEqual(cli.main(["--data-dir", str(self.root.data_dir), "--game", "zzz", self.name]), 0)
+                self.assertEqual(self.adapter.ensure_character_card(self.name, data_dir=self.root.data_dir)[1], self.png)
+                probe.assert_called_once()
+                sync.assert_called_once()
+                self.assertEqual(self.png.read_bytes(), b"complete")
+
+    def test_api_unavailable_profile_origin_uses_local_png_and_keeps_old_hash(self):
+        self.set_legacy_profile(current_style=False)
+        with mock.patch.object(self.adapter, "probe_catalog", side_effect=OSError("offline")) as probe, \
+             mock.patch.object(self.adapter, "sync_all") as sync, \
+             mock.patch("core.games.base.render_single_json") as draw:
+            for _ in range(2):
+                result = dispatch_api_request("/card?game=zzz&name=" + self.name, runtime_paths=self.root,
+                                              allow_online_sync=True, sync_cooldown_seconds=10)
+                self.assertEqual((result[0], result[2]), (200, b"old"))
+            probe.assert_called_once()
+            sync.assert_not_called()
+            draw.assert_not_called()
+        self.assertEqual(json.loads(self.jp.read_text(encoding="utf-8")), self.data)
+
+    def test_api_explicit_sync_and_cached_profile_repair_share_cooldown(self):
+        query = "/card?game=zzz&name=" + self.name
+        opts = dict(runtime_paths=self.root, allow_online_sync=True, sync_cooldown_seconds=60)
+        self.set_legacy_profile(current_style=False)
+        with mock.patch.object(self.adapter, "probe_catalog", return_value=[]) as probe, \
+             mock.patch.object(self.adapter, "sync_all") as sync, \
+             mock.patch("core.games.base.render_single_json") as draw:
+            self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 200)
+            sync.assert_called_once()
+            self.assertEqual(dispatch_api_request(query, **opts)[2], b"old")
+            probe.assert_not_called()
+            draw.assert_not_called()
+            with mock.patch("api_server._LAST_ONLINE_SYNC_AT", {}):
+                self.assertEqual(dispatch_api_request(query, **opts)[2], b"old")
+                probe.assert_called_once()
+                self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 429)
+                sync.assert_called_once()
+
+    def test_online_partial_check_expires_and_is_never_renewed_by_rendering(self):
+        self.set_legacy_profile(current_style=False)
+        checked = int(time.time()) - 60
+        self.data["meta"]["profile_checked_at"] = checked
+        self.save()
+        state = self.adapter.cached_card_state(self.gp, self.png)
+        self.assertTrue(state.needs_profile and state.needs_render)
+        self.assertFalse(state.repair_on_query)
+        self.local_render(self.jp, self.png)
+        self.assertEqual(json.loads(self.jp.read_text(encoding="utf-8"))["meta"]["profile_checked_at"], checked)
+        with mock.patch("core.games.base.time.time", return_value=checked + 14401):
+            self.assertTrue(self.adapter.cached_card_state(self.gp, self.png).repair_on_query)
+
+    def test_all_games_check_actual_legacy_data_even_with_current_template(self):
+        for game, section in [
+            ("wuthering_waves", {"materials": {"ascension_90": [{}]}}),
+            ("zzz", {"character": {"name": self.name, "mindscapes": [{"title": "意象影画 1"}]}}),
+            ("endfield", {"skills": {"priority": [{"name": "战技", "slot": "战技"}]}}),
+            ("nte", {"character": {"name": self.name, "awakenings": [{"node_num": 1}]}}),
+        ]:
+            with self.subTest(game=game):
+                adapter = get_adapter(game)
+                gp = self.root.for_game(game)
+                gp.ensure_dirs()
+                data = {"character": {"name": self.name}, **section, "meta": {
+                    "game_id": game, "template_hash": get_template_hash(adapter.get_template_path()),
+                }}
+                (gp.chars_dir / self.jp.name).write_text(json.dumps(data), encoding="utf-8")
+                state = adapter.cached_card_state(gp, gp.cards_dir / self.png.name)
+                self.assertFalse(state.needs_render)
+                self.assertTrue(state.repair_on_query)
 
     def test_failed_patrol_does_not_claim_a_concurrent_style_change(self):
         entries = [CatalogEntry(entry_id="a", name=self.name, update_at="u1")]

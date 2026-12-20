@@ -499,6 +499,12 @@ def is_char_missing_data(json_path: Path, template_hash: str) -> bool:
         d = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception:
         return True
+    return (not isinstance(d, dict) or (d.get("meta") or {}).get("template_hash") != template_hash
+            or has_profile_gaps(d))
+
+
+def has_profile_gaps(d: dict[str, Any]) -> bool:
+    """鸣潮的补档只依赖实际内容，不以独立背景或可选图标作为判据。"""
     weapons = (d.get("weapons") or {}).get("items") or []
     echoes = d.get("echoes") or {}
     has_echo = bool(
@@ -509,14 +515,14 @@ def is_char_missing_data(json_path: Path, template_hash: str) -> bool:
     teams = d.get("teams") or {}
     t_items = teams.get("items") or []
     t_note = (teams.get("general_note") or "").strip()
-    meta_hash = (d.get("meta") or {}).get("template_hash")
-    if not weapons or not has_echo:
-        return True
-    if not t_items and (not t_note or meta_hash != template_hash):
-        return True
-    if evaluate_card_quality(DEFAULT_GAME_ID, d):
-        return True
-    return False
+    materials = d.get("materials") or {}
+    return (
+        not weapons or not has_echo or not (t_items or t_note)
+        or not (d.get("skills") or {}).get("priority")
+        or not (d.get("character") or {}).get("resonance_chains")
+        or not all(materials.get(k) for k in ("ascension_90", "skill_upgrade"))
+        or bool(evaluate_card_quality(DEFAULT_GAME_ID, d))
+    )
 
 
 def parse_character_bundle(

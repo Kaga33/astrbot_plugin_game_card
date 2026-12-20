@@ -44,7 +44,8 @@
     "Special Attack": "特殊技",
     "Chain Attack": "连携技",
     "Ultimate": "连携技",
-    "Core Skill": "核心技"
+    "Core Skill": "核心技",
+    "Core Skill Enhancement": "核心技"
   },
   "stats": {
     "Automatic Adrenaline Accumulation": "闪能自动回复",

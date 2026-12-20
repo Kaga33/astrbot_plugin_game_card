@@ -206,7 +206,8 @@ class UpdateScheduler:
         except (ValueError, OSError, TypeError, AttributeError):
             recheck_later(["invalid_card"])
             return None
-        if require_ready and not readiness.ready:
+        # 只有角色档案时，即使宽松模式也不把它当正式攻略。重启恢复与刚同步的卡片同规则。
+        if (require_ready or (char_json.get("meta") or {}).get("guide_pending")) and not readiness.ready:
             recheck_later(readiness.missing_fields)
             return None
 
@@ -455,7 +456,9 @@ class UpdateScheduler:
                     entry,
                     ready=readiness.ready,
                     missing_fields=readiness.missing_fields,
-                    push_readiness_required=plan.push_readiness_required,
+                    push_readiness_required=plan.push_readiness_required or bool(
+                        (char_json.get("meta") or {}).get("guide_pending")
+                    ),
                     is_new_or_watching=is_push_candidate,
                     now=plan.dt_now,
                 )

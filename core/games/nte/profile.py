@@ -7,27 +7,36 @@ import re
 import time
 from collections.abc import Callable
 from html import unescape
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from ...dict_cache import is_retryable_http_error, load_cached_dict, save_cached_dict
 from ...quality import detect_english_leak, has_cjk
+from .scaling import RULES, ScalingRule, station_rate
 
 BASE_URL = "https://nte-db.pages.dev"
 SKILL_SLOTS = {"1": "Basic Attack", "2": "Redirect Skill", "3": "Ultimate", "4": "Support Skill"}
 
 
-def _zh(ref: dict[str, Any] | None, locale: dict[str, str], params: tuple[str, ...] = ()) -> str:
+def _locale_key(ref: dict[str, Any] | None) -> str:
     if not isinstance(ref, dict):
         return ""
     if ref.get("$type") == "richText":
         ref = ref.get("ref") or {}
     if not isinstance(ref, dict) or ref.get("$type") != "loc" or not ref.get("key"):
         return ""
-    key = f"{ref['ns']}.{ref['key']}" if ref.get("ns") else ref["key"]
-    raw = locale.get(key, "")
+    return f"{ref['ns']}.{ref['key']}" if ref.get("ns") else ref["key"]
+
+
+def _zh(ref: dict[str, Any] | None, locale: dict[str, str], params: tuple[str, ...] = ()) -> str:
+    key = _locale_key(ref)
+    raw = locale.get(key, "") if key else ""
     if not isinstance(raw, str):
         return ""
+    if key == "Exe_SkillDes.GA_Exe_star2_name" and raw == "define X/Y":
+        return "定义 X/Y"
     for index, value in enumerate(params):
         if re.fullmatch(r"[\d,.]+%?", value):
             raw = raw.replace(f"{{{index}}}", value)
@@ -109,7 +118,10 @@ def _materials(char: dict, locale: dict, skills: dict[str, dict], asset_id: str)
     return mats
 
 
-def parse_profile(char: dict, locale: dict, *, name: str, cid: str) -> dict:
+def parse_profile(
+    char: dict, locale: dict, *, name: str, cid: str,
+    lookup_rate: Callable[[str, str, ScalingRule], str] | None = None,
+) -> dict:
     """目录、详情的简中名称和 ID 均须一致。零的游戏内简称与 BWIKI 标题不同。"""
     if char.get("id") != cid or char.get("implementationStatusRaw") != "implemented":
         return {}
@@ -185,7 +197,20 @@ def parse_profile(char: dict, locale: dict, *, name: str, cid: str) -> dict:
             return {}
         seen.add(key)
         title = _zh(effect.get("title"), locale)
-        summary = _zh(effect.get("description"), locale)
+        desc = effect.get("description")
+        summary = _zh(desc, locale)
+        if title and not summary:
+            loc = _locale_key(desc)
+            rule = RULES.get((cid, key, loc))
+            raw = locale.get(loc)
+            if rule and isinstance(raw, str):
+                plain = re.sub(r"<[^>]+>", "", unescape(raw))
+                if plain.count(rule.phrase) == 1 and plain.count("{") == 1:
+                    rate = lookup_rate(key, title, rule) if lookup_rate else ""
+                    replacement = rule.at_level_10.format(rate) if rate else rule.without_table
+                    summary = _zh(desc, {loc: plain.replace(rule.phrase, replacement)})
+                    if summary:
+                        profile["rate_source" if rate else "rate_pending"] = True
         if not title or not summary:
             continue
         profile[group].append({
@@ -235,6 +260,32 @@ class NteProfiles:
             self.tables[key] = result
         return result
 
+    def _rate(self, cid: str, name: str, node: str, title: str, rule: ScalingRule) -> str:
+        """只在简中描述有已确认的动态倍率时补查，按角色、节点、标题和列名回退。"""
+        cache = self.cache / "rates" / f"{cid}_{node}.json"
+        identity = [cid, name, node, title, rule.widget, rule.column]
+        for attempt in range(2):
+            try:
+                page = self.get_text(f"https://www.ntestation.com/{quote(name)}", proxy=self.proxy, timeout=7)
+                rate = station_rate(page, name, node, title, rule)
+            except (OSError, HTTPException, ValueError) as exc:
+                if not attempt and is_retryable_http_error(exc):
+                    time.sleep(1)
+                    continue
+                break
+            if rate:
+                try:
+                    save_cached_dict(cache, {"identity": identity, "rate": rate})
+                except OSError as exc:
+                    print(f"[WARN] {name} 的倍率缓存写入失败: {exc}")
+                return rate
+            break
+        cached = load_cached_dict(cache) or {}
+        rate = str(cached.get("rate", ""))
+        if cached.get("identity") == identity and re.fullmatch(r"\d{1,6}(?:\.\d{1,3})?", rate) and float(rate) > 0:
+            return rate
+        return ""
+
     def fetch(self, name: str) -> dict:
         locale = self._load("locales/zh-CN", lambda d: any(k.startswith("ST_Player.") for k in d))
         catalog = self._load("core/characters", lambda d: d.get("characters"))
@@ -253,7 +304,21 @@ class NteProfiles:
                     and _zh(c.get("name"), locale) == target and bool(c.get("skills") and c.get("awakening")))
 
         detail = self._load(f"core/characters/{cid}", matches, shared=False)
-        return parse_profile(detail.get("character") or {}, locale, name=name, cid=cid)
+        return parse_profile(
+            detail.get("character") or {}, locale, name=name, cid=cid,
+            lookup_rate=lambda node, title, rule: self._rate(cid, name, node, title, rule),
+        )
+
+    def arc_class_icon(self, label: str) -> str:
+        """未有推荐弧盘时，从已知类型取唯一图标，不借用其他角色的装备推荐。"""
+        locale = self.tables.get("locales/zh-CN") or {}
+        if not locale or not label:
+            return ""
+        entries = self._load("core/forks", lambda d: d.get("forks")).get("forks") or []
+        icons = {_asset(a.get("forkTypeIcon"), "forks/types") for a in entries
+                 if _zh(a.get("forkType"), locale) == label}
+        icons.discard("")
+        return icons.pop() if len(icons) == 1 else ""
 
     def arc(self, name: str, level: str) -> dict:
         """按中文全名与混频等级取弧盘效果，避免把混频 1 的描述配到混频 5。"""

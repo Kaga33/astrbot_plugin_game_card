@@ -68,6 +68,8 @@
 
 {% block extra_styles %}
   .hero-bg-splash { opacity: .42; }
+  .command-hero.agent-profile { min-height: 372px; }
+  .agent-profile .hero-stand-wrap:not(.focused) { inset: 0; }
   .gauge-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -383,7 +385,7 @@
 
 {% block content %}
   <!-- 1. SPLIT COMMAND HERO -->
-  <header class="command-hero">
+  <header class="command-hero{% if meta.guide_pending %} agent-profile{% endif %}">
     <div class="portrait-pane">
       {% if character.portrait_stand_local and character.portrait_local and character.portrait_local != character.portrait_stand_local and character.show_bg_splash is not sameas false %}
       <img class="hero-bg-splash" src="{{ character.portrait_local }}" alt="{{ character.name }}背景立绘" />
@@ -406,7 +408,7 @@
     <div class="dossier-pane">
       <div>
         <div class="dossier-kicker">
-          <span>ZENLESS ZONE ZERO // AGENT GUIDE</span>
+          <span>ZENLESS ZONE ZERO // AGENT {{ 'PROFILE' if meta.guide_pending else 'GUIDE' }}</span>
           {% if character.version %}<span>{{ character.version }}</span>{% endif %}
         </div>
 
@@ -444,6 +446,16 @@
       <div class="hero-quote">{{ character.role_comment }}</div>
       {% endif %}
 
+      {% set nodes = [] %}
+      {% for c in character.mindscapes %}
+        {% if c.summary or c.gain_text or (c.title and not c.title.startswith('意象影画 ')) %}
+          {% set _ = nodes.append(c) %}
+        {% endif %}
+      {% endfor %}
+      {% if meta.guide_pending %}
+      <div class="chain-summary-text">当前仅列出已核实的代理人资料，配装与加点攻略待补充。</div>
+      {% endif %}
+      {% if nodes %}
       <div class="chain-block">
         <div class="chain-header">
           <span class="chain-title">关键影画简评</span>
@@ -451,7 +463,7 @@
         </div>
         <div class="chain-summary-text">{{ character.mindscape_summary }}</div>
         <div class="chain-matrix">
-          {% for c in character.mindscapes %}
+          {% for c in nodes %}
           <div class="chain-node {% if c.recommended %}rec{% endif %}">
             {% if c.icon_local %}
             <span class="chain-icon-wrap"><img class="chain-node-icon" src="{{ c.icon_local }}" alt="{{ c.node }}" /></span>
@@ -468,10 +480,12 @@
           {% endfor %}
         </div>
       </div>
+      {% endif %}
     </div>
   </header>
 
   <!-- 2. FULL-WIDTH W-ENGINES SHOWCASE -->
+  {% if w_engines['items'] %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -481,7 +495,6 @@
       <span class="sec-code">{{ w_engines.order_text }}</span>
     </div>
 
-    {% if w_engines['items'] %}
       {% set top_w = w_engines['items'][0] %}
       <div class="weapon-primary r{{ top_w.rarity if top_w.rarity in (3, 4, 5) else 4 }}">
         <div class="weapon-icon-box">
@@ -527,17 +540,17 @@
         {% endfor %}
       </div>
       {% endif %}
-    {% else %}
-    <div class="empty-hint">攻略收集中：暂无音擎推荐数据</div>
-    {% endif %}
 
     {% if w_engines.note %}
     <div class="weapon-footnote">{{ w_engines.note }}</div>
     {% endif %}
   </section>
+  {% endif %}
 
   <!-- 3. TWO-COLUMN: SKILLS (LEFT) & BENCHMARKS (RIGHT) -->
+  {% if not meta.guide_pending and (skills.priority or graduation_stats['items']) %}
   <section class="two-col">
+    {% if skills.priority %}
     <div class="section">
       <div class="sec-head">
         <div class="sec-title-wrap">
@@ -549,7 +562,9 @@
 
       {{ skill_panel(skills, 3) }}
     </div>
+    {% endif %}
 
+    {% if graduation_stats['items'] %}
     <div class="section">
       <div class="sec-head">
         <div class="sec-title-wrap">
@@ -559,7 +574,6 @@
         <span class="sec-code">LV.60 TARGET</span>
       </div>
 
-      {% if graduation_stats['items'] %}
       <div class="gauge-grid">
         {% for g in graduation_stats['items'] %}
         <div class="gauge-card {% if g.highlight %}hi{% endif %}">
@@ -571,13 +585,13 @@
         </div>
         {% endfor %}
       </div>
-      {% else %}
-      <div class="empty-hint">暂无毕业面板参考数据</div>
-      {% endif %}
     </div>
+    {% endif %}
   </section>
+  {% endif %}
 
   <!-- 4. DRIVE DISCS & BANGBOOS -->
+  {% if drive_discs.four_pc or drive_discs.main_stats or drive_discs.sub_stats or bangboos['items'] %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -587,7 +601,6 @@
       <span class="sec-code">DRIVE DISCS 4+2 // BANGBOO</span>
     </div>
 
-    {% if drive_discs.four_pc or drive_discs.main_stats or bangboos['items'] %}
     <div class="disc-grid">
       <div class="disc-left">
         {% for ds in drive_discs.four_pc %}
@@ -661,12 +674,11 @@
       </div>
       {% endif %}
     </div>
-    {% else %}
-    <div class="empty-hint">攻略收集中：暂无驱动盘与邦布推荐配置</div>
-    {% endif %}
   </section>
+  {% endif %}
 
   <!-- 5. RECOMMENDED TEAMS -->
+  {% if teams['items'] %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -680,7 +692,6 @@
     <div class="team-general">{{ teams.general_note }}</div>
     {% endif %}
 
-    {% if teams['items'] %}
     <div class="team-list {% if teams['items']|length == 1 %}single{% endif %}">
       {% for tm in teams['items'] %}
       <div class="team-card">
@@ -720,10 +731,8 @@
       </div>
       {% endfor %}
     </div>
-    {% else %}
-    <div class="empty-hint">攻略收集中：暂无配队方案数据</div>
-    {% endif %}
   </section>
+  {% endif %}
 
   <!-- 6. INVENTORY MATERIALS -->
   {% if materials.ascension_60 or materials.skill_upgrade %}

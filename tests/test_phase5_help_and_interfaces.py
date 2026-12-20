@@ -120,6 +120,7 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             self.assertIn("/card help [text]", txt)
             for help_output in (txt, html_str):
                 self.assertIn("无需全量同步", help_output)
+                self.assertIn("尝试联网补齐该角色", help_output)
                 self.assertIn("fix 修复资料缺项", help_output)
             self.assertNotEqual(compute_help_cache_key(ctx1), compute_help_cache_key({**ctx1, "upgrade_hint": "更新"}))
 
@@ -541,7 +542,12 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                 self.assertIn("共 4 项失败", err_sum_4)
                 self.assertIn("角色A", err_sum_4)
                 self.assertIn("角色C", err_sum_4)
-                self.assertNotIn("角色D", err_sum_4)
+                self.assertIn("角色D", err_sum_4)
+                same_error = "\n".join(f" -> [ERROR] 角色{i}: 相同原因" for i in range(12))
+                summary = plugin._extract_sync_error_summary(same_error, "")
+                self.assertIn("角色11", summary)
+                self.assertIn("共 12 项失败", summary)
+                self.assertEqual(summary.count("相同原因"), 1)
             finally:
                 sys.modules.pop("game_card_main_p5_ondemand", None)
                 _restore_modules(saved_mods)

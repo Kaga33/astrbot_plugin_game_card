@@ -8,9 +8,11 @@ import http.client
 import json
 import os
 import urllib.error
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from .aliases import safe_filename
 from .quality import evaluate_card_quality, has_profile_mismatch
@@ -169,17 +171,38 @@ def _profile_coverage(data: dict[str, Any], *, compare_counts: bool = True) -> d
     return counts
 
 
-def should_preserve_existing_card(
+def _unchanged_legacy_materials(old: dict[str, Any], new: dict[str, Any], group: str) -> bool:
+    """ZZZ v2 从未区分已知部分和完整清单。只接受逐项可证明无损的标注更新。"""
+    if ((old.get("meta") or {}).get("schema_version") != 2
+            or (new.get("meta") or {}).get("schema_version") != 3):
+        return False
+
+    def rows(data: dict[str, Any]) -> Counter[tuple[str, int, bool]]:
+        result: Counter[tuple[str, int, bool]] = Counter()
+        for item in (data.get("materials") or {}).get(group) or []:
+            if not isinstance(item, dict):
+                return Counter()
+            name, count = item.get("name"), item.get("count")
+            if not isinstance(name, str) or not name.strip() or type(count) is not int or count <= 0:
+                return Counter()
+            result[name.strip(), count, bool(item.get("icon_local"))] += 1
+        return result
+
+    before = rows(old)
+    return bool(before) and before == rows(new)
+
+
+def card_regressions(
     old_json: dict[str, Any] | None,
     new_json: dict[str, Any],
     *,
     game_id: str = "",
-) -> bool:
-    """防回退覆盖保护：实时评估新旧卡片质量，仅当新版出现质量倒退时拒绝覆盖。"""
+) -> list[str]:
+    """返回实际阻止覆盖的项目，避免把所有信息损失都报告为缺少材料。"""
     if has_profile_mismatch(game_id, new_json):
-        return True
+        return ["profile_mismatch"]
     if not isinstance(old_json, dict) or not old_json:
-        return False
+        return []
     old_meta = old_json.get("meta") if isinstance(old_json.get("meta"), dict) else {}
     new_meta = new_json.get("meta") or {}
     gid = (
@@ -189,18 +212,47 @@ def should_preserve_existing_card(
     )
     new_issues = evaluate_card_quality(gid, new_json)
     if "profile_mismatch" in new_issues:
-        return True
+        return ["profile_mismatch"]
     intended_name = str((new_json.get("character") or {}).get("name") or "")
     if has_profile_mismatch(gid, old_json, file_stem=safe_filename(intended_name)):
-        return bool(new_issues)
+        return new_issues
     old_issues = evaluate_card_quality(gid, old_json)
+    reasons: list[str] = []
     if len(new_issues) > len(old_issues):
-        return True
+        reasons = [issue for issue in new_issues if issue not in old_issues]
+        if "degraded_sync" in reasons and new_meta.get("quality_issues"):
+            reasons = list(dict.fromkeys([*new_meta["quality_issues"], *reasons]))
+    if (gid == "nte" and new_meta.get("nte_rate_pending")
+            and "异环信息站" in (old_meta.get("profile_sources") or [])):
+        reasons.append("coverage_lost:awakening_rate")
+    if (gid == "nte" and new_meta.get("guide_pending") and not old_meta.get("guide_pending")
+            and (old_json.get("skills") or {}).get("priority_text")
+            and (old_json.get("arcs") or {}).get("items")
+            and (old_json.get("cartridges") or {}).get("sets")
+            and (old_json.get("teams") or {}).get("items")):
+        reasons.append("coverage_lost:guide")
     old_rev, new_rev = old_meta.get("catalog_update_at"), new_meta.get("catalog_update_at")
     compare_counts = not (old_rev and new_rev and old_rev != new_rev)
     old_coverage = _profile_coverage(old_json, compare_counts=compare_counts)
     new_coverage = _profile_coverage(new_json, compare_counts=compare_counts)
-    return any(new_coverage.get(k, 0) < n for k, n in old_coverage.items())
+    for key, count in old_coverage.items():
+        if new_coverage.get(key, 0) >= count:
+            continue
+        if (gid == "zzz" and key.startswith("materials_complete:")
+                and _unchanged_legacy_materials(old_json, new_json, key.split(":", 1)[1])):
+            continue
+        reasons.append(f"coverage_lost:{key}")
+    return reasons
+
+
+def should_preserve_existing_card(
+    old_json: dict[str, Any] | None,
+    new_json: dict[str, Any],
+    *,
+    game_id: str = "",
+) -> bool:
+    """防回退覆盖保护。预检与落盘复查共用同一组规则。"""
+    return bool(card_regressions(old_json, new_json, game_id=game_id))
 
 
 def resolve_rsc_value(
@@ -249,6 +301,22 @@ def resolve_rsc_value(
     return cur
 
 
+def first_asset_url(*candidates: Any) -> str:
+    """跳过 RSC 占位、相对引用和坏地址，保留第一个可下载的图片 URL。"""
+    for candidate in candidates:
+        if not isinstance(candidate, str):
+            continue
+        url = candidate.strip()
+        try:
+            parsed = urlsplit(url)
+            if (parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username
+                    and not any(ch.isspace() for ch in parsed.netloc) and parsed.port != 0):
+                return url
+        except ValueError:
+            continue
+    return ""
+
+
 class AssetLocalizer:
     """批量收集并并发本地化图片资产，支持 URL 指纹增量跳过与失败负缓存。"""
 
@@ -282,6 +350,8 @@ class AssetLocalizer:
         *,
         redownload_if_untracked: bool | None = None,
     ) -> None:
+        # RSC 的 $undefined 等占位不是图片。不能交给下载器，也不能写入 URL 指纹。
+        url = first_asset_url(url)
         if not url or self.game_paths is None:
             target[field_key] = ""
             return

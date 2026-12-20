@@ -462,6 +462,7 @@ class TestPhase8Nte(unittest.TestCase):
         self.assertIn("Exe", merged_names)
         self.assertIn("曳尔沐", merged_names)
         self.assertNotIn("艾莉", merged_names)
+        self.assertNotIn("绘莉", merged_names)
 
         self.assertEqual(translate_stat_expr("Anima DMG % > Crit DMG > ATK %", terms), "灵系伤害% > 暴击伤害 > 攻击力%")
         self.assertEqual(translate_team_name("Blossom Team", "灵", terms), "创生队")

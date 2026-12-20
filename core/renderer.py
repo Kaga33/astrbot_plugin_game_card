@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Sequence
@@ -62,7 +63,7 @@ def get_template_hash(template_path: Path = TEMPLATE_PATH) -> str:
         if ww_path.is_file():
             target = ww_path
     # Python 侧构图规则变化时单独升级。发布版本、同步日期均不参与摘要。
-    hasher = hashlib.sha256(b"card-layout-v2\0")
+    hasher = hashlib.sha256(b"card-layout-v3\0")
     root = target.parent
     seen: set[str] = set()
 
@@ -70,7 +71,8 @@ def get_template_hash(template_path: Path = TEMPLATE_PATH) -> str:
         if name in seen or Path(name).anchor or ".." in Path(name).parts:
             return
         seen.add(name)
-        source = (root / name).read_bytes()
+        # Jinja 会统一换行。同一模板在 Git 的 Windows 检出和 ZIP 安装之间应复用缓存。
+        source = (root / name).read_bytes().replace(b"\r\n", b"\n")
         hasher.update(name.encode("utf-8") + b"\0" + source + b"\0")
         for ref in _template_references(source):
             if ref not in seen and (root / ref).is_file():
@@ -427,6 +429,12 @@ def render_and_commit_character(
     leaks = [issue for issue in evaluate_card_quality(game_id, char_json) if issue.startswith("english_leak:")]
     if leaks:
         raise ValueError(f"发现未翻译的展示字段：{', '.join(leaks)}")
+    # 只有实际采集成功才记录上游仍未收齐。离线改版不会产生或延长该标记。
+    if adapter is not None:
+        if adapter.needs_profile_update(char_json):
+            char_json.setdefault("meta", {})["profile_checked_at"] = int(time.time())
+        else:
+            char_json.get("meta", {}).pop("profile_checked_at", None)
     png_target = Path(png_path)
     png_target.parent.mkdir(parents=True, exist_ok=True)
     tmp_png = png_target.with_name(

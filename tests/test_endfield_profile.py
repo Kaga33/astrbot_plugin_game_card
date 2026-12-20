@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from core.dict_cache import compute_url_hash, load_url_manifest
 from core.games.endfield import adapter, profile, sources
 from core.paths import RuntimePaths
+from core.dict_cache import card_regressions
 
 CID = "chr_0040_sweetpie"
 PERSONNEL = (
@@ -122,6 +123,54 @@ class EndfieldProfileTests(unittest.TestCase):
         with mock.patch.object(sources, "_fetch_prydwen", return_value={"character": {"slug": "other"}}):
             with self.assertRaises(ValueError):
                 sources.fetch_prydwen_endfield_character("kay")
+
+    def test_endministrator_matches_gender_and_only_confirmed_unpublished_fifth(self) -> None:
+        cid = "chr_9000_endmin"
+        page = _page().replace("小刻", "管理员").replace(CID, cid)
+        page = page.replace(f"/full/{cid}.avif", f"/full/{cid}-female.avif")
+        for i in (1, 3, 5):
+            page = page.replace(
+                f'item_pic_{i}_{cid}.avif">',
+                f'item_pic_{i}_chr_0002_endminm.avif"><img src="/images/wiki/character-potential/'
+                f'item_pic_{i}_chr_0003_endminf.avif">',
+            )
+        before, fifth = page.split("强化5")
+        page = before + "？？？" + fifth.replace("施加自然附着时恢复技力。", "？？？", 1)
+        profile_data = profile.parse_cep_profile(page, "管理员", cid)
+        self.assertEqual(profile_data["cep_pending_potential"], 5)
+        pictures = [n["image_url"] for n in profile_data["potentials"] if n["image_url"]]
+        self.assertEqual(len(pictures), 2)
+        self.assertTrue(all(u.endswith("chr_0003_endminf.avif") for u in pictures))
+        male = profile.parse_cep_profile(page.replace("-female.", "-male."), "管理员", cid)
+        self.assertTrue(any("chr_0002_endminm" in n["image_url"] for n in male["potentials"]))
+        self.assertFalse(profile.parse_cep_profile(page.replace("管理员", "小刻"), "小刻", cid))
+        self.assertFalse(profile.parse_cep_profile(page.replace("-female.", "-other."), "管理员", cid))
+        for bad in (page.replace("？？？", "", 1), page.replace("强化3", "？？？")):
+            self.assertNotIn("cep_pending_potential", profile.parse_cep_profile(bad, "管理员", cid))
+
+        profile_data.update(role_comment="档案", faction="阵营", profile_sources=["CEP"])
+        card, md = sources.assemble_endfield_character(
+            {"name": "管理员", "entry_id": "134"}, profile_data, {},
+            sources.build_endfield_dictionaries([], [], {}, self.terms), self.terms,
+        )
+        self.assertEqual(len(card["character"]["potentials"]), 4)
+        self.assertIn("暂未公开", md)
+        self.assertNotIn("？？？", md)
+        self.assertNotIn("missing_operator_potentials", adapter._profile_gaps(card))
+        self.assertTrue(self.game.needs_profile_update(card))
+        old = {"character": {"name": "管理员", "potentials": [{"summary": "已公开"}] * 5}}
+        self.assertIn("coverage_lost:text:potentials", card_regressions(old, card))
+        for field in ("operator_id", "cep_pending_potential", "profile_sources"):
+            restore = card["meta"].pop(field)
+            self.assertIn("missing_operator_potentials", adapter._profile_gaps(card))
+            card["meta"][field] = restore
+
+    def test_mimino_weapon_uses_the_verified_chinese_name(self) -> None:
+        p = _prydwen()
+        p["weaponRecs"] = [{"Weapon": "Star of Tomorrow", "Dupes": 0}]
+        card = self._assemble({}, p)
+        self.assertEqual(card["weapons"]["items"][0]["name"], "明日之星")
+        self.assertNotIn("english_leak:weapon_name", self.game.evaluate_quality(card))
 
     def test_bwiki_portrait_requires_matching_name_or_generic_caption_on_identified_page(self) -> None:
         foreign = '<img alt="佩丽卡立绘.png" src="https://patchwiki.biligame.com/images/foreign.png">'

@@ -9,7 +9,7 @@ from .aliases import (
     normalize_key,
     safe_filename,
 )
-from .games.base import BaseGameAdapter
+from .games.base import BaseGameAdapter, CachedCardState, is_profile_query
 from .help_card import (
     build_help_context,
     build_help_html,
@@ -128,6 +128,7 @@ __all__ = [
     "WEAPON_TYPES_DIR",
     "AliasResolver",
     "BaseGameAdapter",
+    "CachedCardState",
     "CatalogDiff",
     "CatalogEntry",
     "CycleReport",
@@ -174,6 +175,7 @@ __all__ = [
     "migrate_legacy_plugin_data_dir",
     "migrate_legacy_ww_layout",
     "normalize_key",
+    "is_profile_query",
     "parse_subscription_targets",
     "reconcile_game_list_config",
     "render_and_commit_character",

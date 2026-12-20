@@ -1590,7 +1590,7 @@ def assemble_endfield_character(
     for idx in range(1, 6):
         src = by_idx.get(idx, {})
         title = src.get("title") or ""
-        if not title or title == f"潜能 {idx}":
+        if not title or title == f"潜能 {idx}" or re.fullmatch(r"[?？]+", title):
             continue
         node: dict[str, Any] = {
             "node": f"{idx}潜", "node_num": idx, "title": title,
@@ -1604,6 +1604,9 @@ def assemble_endfield_character(
         potentials.append(node)
     calcs = prydwen_data.get("dupeCalcs")
     potential_summary = _potential_comparison(calcs, potentials) if isinstance(calcs, dict) and len(potentials) == 5 else ""
+    pending_fifth = bwiki_detail.get("cep_pending_potential") == 5 and len(potentials) == 4
+    if pending_fifth:
+        potential_summary = "图鉴暂未公开管理员第 5 潜的名称与效果，以下列出已公开的 4 项。"
 
     # 推荐武器与基质词条方向
     global_weapons_by_name = {
@@ -1992,6 +1995,7 @@ def assemble_endfield_character(
             "profile_name": char_name,
             "profile_sources": profile_sources,
             "operator_id": bwiki_detail.get("operator_id") or "",
+            **({"cep_pending_potential": 5} if pending_fifth else {}),
             "fetched_at": fetched_at,
         },
         "character": {

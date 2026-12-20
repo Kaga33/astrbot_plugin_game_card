@@ -41,6 +41,17 @@ _SYNC_COOLDOWN_LOCK = threading.Lock()
 _LAST_ONLINE_SYNC_AT: dict[tuple[str, str], float] = {}
 
 
+def _reserve_online_sync(key: tuple[str, str], cooldown: float) -> int:
+    """所有联网入口按同一角色计时。返回需等待的秒数，0 表示已取得本次名额。"""
+    with _SYNC_COOLDOWN_LOCK:
+        now = time.monotonic()
+        last_ts = _LAST_ONLINE_SYNC_AT.get(key)
+        if last_ts is not None and (remaining := cooldown - (now - last_ts)) > 0:
+            return max(1, int(remaining) + 1)
+        _LAST_ONLINE_SYNC_AT[key] = now
+        return 0
+
+
 def _extract_request_token(
     qs: dict[str, list[str]],
     headers: Mapping[str, str] | None,
@@ -172,6 +183,7 @@ def dispatch_api_request(
         force_render = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
         force_sync = (qs.get("sync") or ["0"])[0].lower() in ("1", "true", "yes")
 
+        profile_gate = None
         if allow_online_sync and sync_cooldown_seconds > 0:
             gp = paths.for_game(adapter.game_id)
             resolver = adapter.get_resolver(runtime_paths=paths)
@@ -182,21 +194,21 @@ def dispatch_api_request(
                 allow_prefix=True,
                 allow_substring=True,
             )
+            target = local_card.stem if local_card else raw_name
+            cd_key = (adapter.game_id, normalize_key(target) or target)
             if force_sync or local_card is None:
-                cd_key = (adapter.game_id, normalize_key(raw_name) or raw_name)
-                now = time.monotonic()
-                with _SYNC_COOLDOWN_LOCK:
-                    last_ts = _LAST_ONLINE_SYNC_AT.get(cd_key, 0.0)
-                    remaining = float(sync_cooldown_seconds) - (now - last_ts)
-                    if last_ts > 0.0 and remaining > 0.0:
-                        retry_after = str(max(1, int(remaining) + 1))
-                        return (
-                            HTTPStatus.TOO_MANY_REQUESTS,
-                            "application/json; charset=utf-8",
-                            _json_bytes({"error": f"在线同步触发过于频繁，请在 {retry_after} 秒后再试"}),
-                            {"Retry-After": retry_after},
-                        )
-                    _LAST_ONLINE_SYNC_AT[cd_key] = now
+                retry_after = _reserve_online_sync(cd_key, sync_cooldown_seconds)
+                if retry_after:
+                    return (
+                        HTTPStatus.TOO_MANY_REQUESTS,
+                        "application/json; charset=utf-8",
+                        _json_bytes({"error": f"在线同步触发过于频繁，请在 {retry_after} 秒后再试"}),
+                        {"Retry-After": str(retry_after)},
+                    )
+            else:
+                # 普通命中不占用名额。补档遇到冷却时仍允许返回可用的旧 PNG。
+                def profile_gate() -> bool:
+                    return not _reserve_online_sync(cd_key, sync_cooldown_seconds)
 
         try:
             with _RENDER_LOCK:
@@ -206,7 +218,9 @@ def dispatch_api_request(
                     "allow_online_sync": allow_online_sync,
                     "data_dir": paths.data_dir,
                 }
-                if proxy and adapter.game_id != DEFAULT_GAME_ID:
+                if profile_gate is not None:
+                    kwargs["profile_gate"] = profile_gate
+                if proxy:
                     kwargs["proxy"] = proxy
                 canonical, card_path = adapter.ensure_character_card(raw_name, **kwargs)
             png_bytes = card_path.read_bytes()

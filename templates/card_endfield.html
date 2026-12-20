@@ -128,7 +128,8 @@
 
   .pot-nodes {
     display: grid;
-    grid-template-columns: repeat(5, minmax(0, 1fr));
+    grid-auto-flow: column;
+    grid-auto-columns: minmax(0, 1fr);
     gap: 9px;
   }
 
@@ -515,7 +516,7 @@
     <div class="chain-strip">
       <div class="chain-header">
         <span class="chain-title">干员潜能解析</span>
-        <span class="sec-code">POTENTIAL // P1 - P5</span>
+        <span class="sec-code">POTENTIAL // P1 - P{{ 4 if meta.cep_pending_potential == 5 else 5 }}</span>
       </div>
       {% if character.potential_summary %}<div class="chain-summary-text">{{ character.potential_summary }}</div>{% endif %}
       <div class="pot-nodes">

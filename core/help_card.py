@@ -255,7 +255,7 @@ def build_help_context(
     return {
         "plugin_name": PLUGIN_NAME,
         "version": version,
-        "upgrade_hint": "样式更新后照常查卡，本地资料和素材齐全时自动离线重绘，无需全量同步。",
+        "upgrade_hint": "升级后照常查卡，无需全量同步。仅样式变化时离线重绘。开启按需同步后，旧资料缺项时会尝试联网补齐该角色。",
         "logo_uri": logo_uri,
         "enable_auto_sync": bool(enable_auto_sync),
         "sync_interval_minutes": int(sync_interval_minutes),

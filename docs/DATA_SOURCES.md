@@ -35,6 +35,9 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 - 目录、详情和图片必须能归到同一角色。英文短词、数字、前缀、同星同类、网页中第一张带“立绘”的图均不足以单独认定身份。目录无星级时保留未知值。备用图成功后记录实际 URL 的指纹，后续可以重试主图。
 - 相同技能按槽位合并，节点按实际序号合并，保留并列优先级。每组测算统一角色配置、增益基准及团队或个人口径。没有实测来源时不补推测性数值、默认目标等级或推荐位。
 - 模板摘要与数据修缺分开。`meta.template_hash` 覆盖共享底板、游戏模板、静态引用及布局版本。`needs_profile_update` 只判断资料缺口。旧 JSON 在新模板上安全重绘不代表新字段已经采集完成。
+- 新增或升级游戏时保留旧结构小样本。分别验证旧模板缺项、模板已更新仍缺项、完整资料仅换版。普通查卡和增量跳过都要识别真实缺项。查卡联网前须命中同游戏同名目录项，结束后复核实际文件。只有成功提交的在线采集才可记录 `profile_checked_at`，离线重绘不得延长补查间隔。
+- 目录与攻略来源可能存在区服时差。预告状态只约束对应来源，按目标区服的开放证据决定是否收录。档案待补时设置 `meta.guide_pending`，就绪检查须返回未就绪。分别验证首次建档、资料逐项补齐、宽松推送、重启恢复、同名 ID 变更和完整攻略防降级。
+- RSC 中的 `$undefined` 等占位值不能进入图片下载器和指纹表。不同来源的列表、说明段落和数值按层级分别解析。同步拒绝覆盖时报告实际损失项，新增一类资料不能抵消另一类丢失。
 
 ## 2. 《鸣潮》(`wuthering_waves`)
 
@@ -107,6 +110,11 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 晋升、核心技与主动技能按组逐项补缺，已有物品不重复加算。同组解析不全时用 `meta.hoyowiki_materials_partial` 标记受影响的显示组，并纳入修缺。双语均返回合格页面且尚无资料时才能使用 `hoyowiki_materials_pending`。不能以缺项版本覆盖完整清单。
 
+- `Core Skill Enhancement` 和 `Core Skill` 都属于核心技，仅计一份。简中和英文页有主动技但无核心技材料时，可补查同一 HoYoWiki 条目的繁中页。校验 ID、代理人类别、全名或随包别名、六阶消耗及全部 `ep_id`，名称与图标取简中物品词典。任何一步不符就保留部分标记。
+- 旧结构 v2 无分组完整性标记。迁移到 v3 时，仅当同组物品的名称、数量和图标可用性逐项相同，才允许新增部分标记。已确认完整的 v3 清单继续受保护。
+- 预告角色缺少影画时可补查米游社 `/hoyowiki/zzz/wapi/entry_page`。使用国服 `content_id` 和 `x-rpc-wiki_app: zzz`，再次核对页面编号和全名。缺少游戏请求头可能命中其他游戏的同号页。按阶合并完整六行影画并保留已有图标，配装尚未公开时隐藏空栏。
+- `$undefined` 等 RSC 占位值不能作为下载地址。缺少大图时可沿用同一角色、同一目录 ID 的旧立绘，或使用该角色头像。属性和特性图标按游戏、类别、同名标签及已有来源指纹匹配。仅有预告档案时使用 `meta.guide_pending`，禁止自动推送。
+
 ### 3.5 已淘汰不可用源记录
 
 - `https://api.hakush.in/zzz/data/*.json`（`character.json`、`weapon.json`、`equipment.json`、`bangboo.json`）：2026-12-02 实测 TLS 握手失败（`SSL: UNEXPECTED_EOF_WHILE_READING`），已移出主链路。
@@ -140,6 +148,8 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 ### 4.3 干员档案、图标和材料
 
+- [管理员](https://end.canmoe.com/zh-CN/wiki/characters/chr_9000_endmin)共用目录 ID，立绘区分男女后缀，潜能插画按对应形象编号选择。仅当该角色的 CEP 第五潜能标题和说明均明确为「？？？」且前四阶完整时，记录待补状态，后续仍可修缺。其他干员继续核对五阶。米米诺的武器译名见 [Star of Tomorrow 的简中名称](https://endfield.wiki.gg/wiki/Star_of_Tomorrow)。
+
 - [CEP 简中干员目录](https://end.canmoe.com/zh-CN/wiki/characters) 提供中文名与干员 ID 的对应关系。详情核对标题及立绘 ID 后，补充技能、潜能、图标与材料。部分图像使用 AVIF，渲染环境需具备对应的 Pillow 解码支持。BWIKI 缺人事档案时，可按代号核对[基质工具箱人事页](https://endfield.ooo.run/zh/operators/kay)。
 - [小刻的中文图鉴](https://end.canmoe.com/zh-CN/wiki/characters/chr_0040_sweetpie)可核实五档潜能及第 1、3、5 潜的独立插画。五个通用阶标来自 [wiki.gg](https://endfield.wiki.gg/images/Potential_1.png) 的 `Potential_{n}.png`。两类媒体独立绑定，不将有插画的节点自动列为推荐。
 - [Prydwen 小刻](https://www.prydwen.gg/arknights-endfield/characters/kay) 的同一组测算相对零潜标注，团队和个人分开。技能顺序缺目标等级时只列排序。精英化 1 至 4 阶、四项技能升至 9 级、专精三分别汇总，范围不包含未核实的经验和天赋支出。
@@ -154,6 +164,8 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 ## 5. 《异环》(`nte`)
 
 ### 5.1 Layer A 主力：BWIKI 异环 MediaWiki API（已验证 `200 OK`）
+
+BWIKI 提供主目录。探测和同步使用相同的合并逻辑，按角色中文名合并 Prydwen 正式条目与第 5.6 节的国服开放记录。主目录为空仍须中止本轮，不能拿补充名单建立基线。
 
 - **目录探测（阶段一）**：
   - `GET https://wiki.biligame.com/yh/api.php?action=query&generator=categorymembers&gcmtitle=Category:角色&gcmlimit=100&prop=revisions&rvprop=ids|timestamp&format=json`（需过滤 `ns != 0` 及标题包含 `:` 或以 `创建`/`测试`/`模板`/`预设` 开头的非角色维护页）。
@@ -173,7 +185,7 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 ### 5.3 Layer B 结构化攻略主力：Prydwen NTE（已验证 `200 OK`）
 
-- **目录页**：`GET https://www.prydwen.gg/neverness-to-everness/tier-list`（回退 `/characters`，解析 RSC 角色数组并过滤 `is_upcoming=True` 未实装角色）。
+- **目录页**。`GET https://www.prydwen.gg/neverness-to-everness/tier-list`，回退 `/characters`。只有 RSC 明确返回 `is_upcoming=false` 且有可靠中文映射的条目才能独立补充目录。纯链接可用于识别同一人，不能证明开放。国际服预告不否定国服的开放记录。目录或详情仍标记为预告时，禁止采纳预告中的加点、装备、配队和测算。
 - **弧盘目录**：`GET https://www.prydwen.gg/neverness-to-everness/arcs`（提取全量 53 把弧盘攻击力、副词条数值与 `id`）。
 - **角色详情页**：`GET https://www.prydwen.gg/neverness-to-everness/characters/<slug>`（App Router RSC 载荷，含 `arcRecs`、`setRecs`、`statsRecs`、`skillPriority`、`dupeCalcs`、`teams`、`synergies`、`endgame_stats` 与 `console` 驱动特化），资源来自 `cdn.prydwen.gg/images/nte/`。
 
@@ -184,6 +196,17 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 以 [残虹](https://nte-db.pages.dev/zh-CN/characters/1036/) 为例，先从 `/data/locales/zh-CN.json` 与 `/data/core/characters.json` 按实装状态和唯一中文名查 ID。`/data/core/characters/1036.json` 的 ID 与姓名再次通过后，才合并立绘、独立背景、技能、被动、六档觉醒和 3、6 觉共鸣。弧盘按中文全名与混频等级取效果。补充接口不可用时可回退其他已验证来源。
 
 突破按六阶段汇总，技能按四项各 1 至 10 级汇总。缺少阶段时不展示为完整总量。未知物品星级用中性色。[Prydwen 残虹](https://www.prydwen.gg/neverness-to-everness/characters/zankou) 的 `dupe_aN` 与 `dupe_aN_solo` 分组排序，节点不混用两个系列的较大值。
+
+### 5.5 觉醒及共鸣中的动态倍率
+
+简中文案有 `{0}` 时，按角色 ID、节点 ID、语言键和已核实原句定位。用[异环信息站的角色页](https://www.ntestation.com/娜娜莉)补充时，核对页面名、同阶标题、技能和专属列，再读取完整等级表的 10 级数值。只解析静态数据，不执行页面脚本。缓存须匹配相同身份。无表时保留已核实的效果说明并标记待补，不能用普通技能倍率替代，也不能覆盖已有的可靠数值。
+
+### 5.6 国服先行角色与攻略补齐
+
+1. **只读发现**。从[异环官网公告](https://yh.wanmei.com/news/gamebroad/index.html)最多取两页索引、两篇近期版本更新或停服维护公告。只接受官网限定路径。校对同一段中的全新角色、稀有度、棋盘说明与开放时间。时间用北京时间，维护结束时间无法确认或当天延迟开服时推迟一天。跨年按公告发布日期计算。以[国服 1.6 更新公告](https://yh.wanmei.com/news/gamebroad/20261216/265608.html)为例，12 月 17 日的开放记录是妮夏。绘莉在剧情中登场不能证明棋盘已开放。
+2. **合并与回退**。新条目使用 `cn:<中文名>`。已有同名记录保留原目录 ID 和修订时间。阶段二把已开放记录保存到 `games/nte/cache/cn_releases.json`，阶段一只读。缓存校验官网地址、角色名、等级和开始时间。后续切换至 `prydwen:` 或 BWIKI ID 时沿用同一角色的巡检状态。
+3. **档案**。NTE DB 缺档时先查[异环信息站中文角色页](https://www.ntestation.com/妮夏)，再回退 GameKee。核对网页标题、`wgPageName` 和信息框中文全名。信息站只提供资料，不能用于判断实装。只接受唯一的立绘，含人物的觉醒原画不作背景。校验材料表头、连续阶段及数量，六阶突破与四项常规技能分开合计，排除被动和角色经验。仅缓存完整且同名的档案。
+4. **查询与推送**。有已核实技能后可先返回 `meta.guide_pending` 标记的档案。图片和知识库同时标明攻略待补，不虚构节点、数值或排名。转为正式攻略前，须满足档案质量条件，具备技能加点、弧盘、卡带、含本人的四位不同成员组成的队伍和觉醒增益或备选弧盘测算。单独的协同角色名单不算完整配队。观察期内继续巡检，放宽推送配置也不能发送待补档案，入队和待发恢复均复核。仅有档案时不得覆盖完整攻略。
 
 ## 6. 历史实测汇总表（2026-12-07）
 

@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ...aliases import normalize_key, safe_filename
-from ...dict_cache import should_preserve_existing_card
+from ...dict_cache import card_regressions
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import (
     DEFAULT_GAME_ID,
@@ -34,6 +34,7 @@ from .parser import (
     SKILL_ATTR_MAP,
     fetch_api_on_goto,
     fetch_catalogue_records,
+    has_profile_gaps,
     is_char_missing_data,
     parse_character_bundle,
     safe_int,
@@ -55,6 +56,12 @@ class WutheringWavesAdapter(BaseGameAdapter):
     icon_filename: ClassVar[str] = "wuthering_waves.png"
     default_theme_rgb: ClassVar[str] = "243, 210, 107"
     schema_version: ClassVar[int] = SCHEMA_VERSION
+
+    def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
+        """仅对可识别的攻略记录补档，旧的姓名索引及可选图片缺失不触发联网。"""
+        if not any(k in char_json for k in ("weapons", "echoes", "teams", "materials", "skills")):
+            return False
+        return has_profile_gaps(char_json)
 
     def prepare_render_context(
         self,
@@ -285,11 +292,9 @@ class WutheringWavesAdapter(BaseGameAdapter):
                     targets = [r for r in targets if normalize_key(r.get("name", "")) in matched_norms]
                 if fix_missing:
                     targets = [
-                        r
-                        for r in targets
+                        r for r in targets
                         if is_char_missing_data(
-                            game_paths.chars_dir / f"{safe_filename(r.get('name', ''))}.json",
-                            template_hash,
+                            game_paths.chars_dir / f"{safe_filename(r.get('name', ''))}.json", template_hash,
                         )
                     ]
                     print(f"[INIT] --fix-missing matched {len(targets)} characters with missing data.")
@@ -316,6 +321,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
                                     and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not self.needs_profile_update(old)
                                     and not self.evaluate_quality(old)
                                 ):
                                     print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
@@ -356,9 +362,10 @@ class WutheringWavesAdapter(BaseGameAdapter):
                                     old_json = loaded_old
                             except Exception:
                                 old_json = None
-                        if should_preserve_existing_card(old_json, char_json, game_id=self.game_id):
+                        regressions = card_regressions(old_json, char_json, game_id=self.game_id)
+                        if regressions:
                             raise RuntimeError(
-                                f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
+                                f"新资料存在缺项 ({', '.join(regressions)})，已保留旧卡"
                             )
 
                         pw, ph = render_and_commit_character(

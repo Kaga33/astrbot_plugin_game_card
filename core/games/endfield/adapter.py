@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ...aliases import normalize_key, safe_filename
-from ...dict_cache import load_url_manifest, save_url_manifest, should_preserve_existing_card
+from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, get_runtime_paths
 from ...quality import evaluate_card_quality
@@ -47,7 +47,12 @@ def _profile_gaps(data: dict[str, Any]) -> list[str]:
         gaps.append("missing_operator_profile")
     if len({s.get("slot") for s in skills if s.get("name") and s["name"] != s.get("slot")}) != 4:
         gaps.append("missing_operator_skills")
-    if {p.get("node_num") for p in pots if p.get("title") and p.get("summary")} != {1, 2, 3, 4, 5}:
+    meta = data.get("meta") or {}
+    expected = {1, 2, 3, 4, 5}
+    if (ch.get("name") == "管理员" and meta.get("operator_id") == "chr_9000_endmin"
+            and meta.get("cep_pending_potential") == 5 and "CEP" in (meta.get("profile_sources") or [])):
+        expected.remove(5)
+    if {p.get("node_num") for p in pots if p.get("title") and p.get("summary")} != expected:
         gaps.append("missing_operator_potentials")
     return gaps
 
@@ -57,7 +62,8 @@ def _needs_profile_update(data: dict[str, Any]) -> bool:
     ch = data.get("character") or {}
     materials = data.get("materials") or {}
     return (
-        bool(_profile_gaps(data)) or not ch.get("main_stat") or not ch.get("sub_stat")
+        bool(_profile_gaps(data)) or bool((data.get("meta") or {}).get("cep_pending_potential"))
+        or not ch.get("main_stat") or not ch.get("sub_stat")
         or not all(materials.get(k) for k in ("elite_materials", "skill_materials", "mastery_materials"))
     )
 
@@ -353,9 +359,10 @@ class EndfieldAdapter(BaseGameAdapter):
                                     old_json = loaded_old
                             except Exception:
                                 old_json = None
-                        if should_preserve_existing_card(old_json, char_json, game_id=self.game_id):
+                        regressions = card_regressions(old_json, char_json, game_id=self.game_id)
+                        if regressions:
                             raise RuntimeError(
-                                f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
+                                f"新资料存在缺项 ({', '.join(regressions)})，已保留旧卡"
                             )
 
                         pw, ph = render_and_commit_character(

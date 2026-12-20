@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from ...aliases import normalize_key, safe_filename
-from ...dict_cache import load_url_manifest, save_url_manifest, should_preserve_existing_card
+from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, get_runtime_paths
 from ...quality import evaluate_card_quality
@@ -20,6 +20,7 @@ from ...renderer import (
     render_local_cards,
 )
 from ..base import BaseGameAdapter
+from .domestic import fetch_cn_releases, merge_cn_releases
 from .profile import NteProfiles
 from .sources import (
     SCHEMA_VERSION,
@@ -38,8 +39,21 @@ from .sources import (
     http_get_text,
     load_i18n_terms,
     merge_prydwen_catalog_entries,
+    norm_token,
     resolve_prydwen_slug,
 )
+from .station import fetch_station_profile
+
+
+def _merge_catalog(
+    bwiki: list[dict], prydwen: list[dict], terms: dict, *, cache_dir: Path,
+    proxy: str | None, timeout: float = 15.0, persist: bool = False,
+) -> list[dict]:
+    merged = merge_prydwen_catalog_entries(bwiki, prydwen, terms)
+    releases = fetch_cn_releases(
+        http_get_text, proxy=proxy, timeout=timeout, cache=cache_dir / "cn_releases.json", persist=persist,
+    )
+    return merge_cn_releases(merged, releases)
 
 
 def _profile_gaps(data: dict[str, Any]) -> list[str]:
@@ -63,8 +77,34 @@ def _profile_gaps(data: dict[str, Any]) -> list[str]:
 def _needs_profile_update(data: dict[str, Any]) -> bool:
     meta = data.get("meta") or {}
     name = (data.get("character") or {}).get("name")
-    return (not name or meta.get("schema_version") != SCHEMA_VERSION
+    return (not name or meta.get("schema_version") != SCHEMA_VERSION or bool(meta.get("nte_rate_pending"))
+            or bool(meta.get("guide_pending")) or bool(_cn_guide_gaps(data))
             or meta.get("profile_name") != name or bool(_profile_gaps(data)))
+
+
+def _cn_guide_gaps(data: dict[str, Any]) -> list[str]:
+    """国服先行档案转为攻略前，须有实际配装、加点、四人编队和可核实的测算。"""
+    if not (data.get("meta") or {}).get("cn_notice"):
+        return []
+    gaps = []
+    ch = data.get("character") or {}
+    if not (data.get("skills") or {}).get("priority_text"):
+        gaps.append("skill_priority")
+    arcs = (data.get("arcs") or {}).get("items") or []
+    if not any(item.get("name") for item in arcs):
+        gaps.append("arc_recommendation")
+    if not any(item.get("name") for item in (data.get("cartridges") or {}).get("sets") or []):
+        gaps.append("cartridge_set")
+    if not (any(node.get("gain_badge") for node in ch.get("awakenings") or [])
+            or any(item.get("comparison_pct") for item in arcs)):
+        gaps.append("comparison")
+    for team in (data.get("teams") or {}).get("items") or []:
+        members = {m["name"] for m in team.get("members") or [] if m.get("name")}
+        if len(members) == 4 and ch.get("name") in members:
+            break
+    else:
+        gaps.append("full_team")
+    return gaps
 
 
 def is_nte_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
@@ -117,15 +157,19 @@ class NteAdapter(BaseGameAdapter):
         proxy: str | None = None,
         timeout: float = 15.0,
     ) -> list[CatalogEntry]:
-        """阶段一：纯 HTTP 探测 BWIKI + Prydwen 异环角色目录与修订指纹（零 Playwright）。"""
+        """仅通过公开 HTTP 目录与国服开放公告发现角色，不因预告或剧情提前收录。"""
         chars = fetch_bwiki_catalog(proxy=proxy, timeout=timeout)
         if not chars:
             raise RuntimeError("BWIKI 异环角色目录返回为空，中止本轮探测以防基线漂移")
         try:
             prydwen_chars = fetch_prydwen_nte_catalog(proxy=proxy, timeout=timeout)
-            chars = merge_prydwen_catalog_entries(chars, prydwen_chars, load_i18n_terms())
         except Exception:
-            pass
+            prydwen_chars = []
+        gp = get_runtime_paths(auto_migrate=False).for_game(self.game_id)
+        chars = _merge_catalog(
+            chars, prydwen_chars, load_i18n_terms(), cache_dir=gp.data_dir / "cache",
+            proxy=proxy, timeout=timeout,
+        )
         entries: list[CatalogEntry] = []
         for ch in chars:
             entries.append(
@@ -143,15 +187,18 @@ class NteAdapter(BaseGameAdapter):
 
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         """检查配装、配队与技能，防止历史记录中残缺的觉醒组被视为完整。"""
-        missing: list[str] = []
+        missing = _cn_guide_gaps(char_json)
         ch = char_json.get("character") or {}
+        meta = char_json.get("meta") or {}
+        if meta.get("guide_pending"):
+            missing.append("guide_pending")
         if not (char_json.get("skills") or {}).get("priority"):
             missing.append("missing_esper_skills")
-        recorded = (char_json.get("meta") or {}).get("quality_issues") or []
+        recorded = meta.get("quality_issues") or []
         for issue in _profile_gaps(char_json):
             # 兼容无节点组的历史攻略。已写入的节点组必须完整。
             has_group = issue in ("missing_awakenings", "missing_resonances") and ch.get(issue.removeprefix("missing_"))
-            if issue not in missing and (has_group or issue in recorded):
+            if issue not in missing and (has_group or issue in recorded or meta.get("cn_notice")):
                 missing.append(issue)
         if not (char_json.get("arcs") or {}).get("items"):
             missing.append("arcs")
@@ -244,7 +291,11 @@ class NteAdapter(BaseGameAdapter):
             cache_path=game_paths.data_dir / "cache" / "prydwen_arcs.json",
         )
 
-        catalog = merge_prydwen_catalog_entries(bwiki_catalog, prydwen_chars, terms)
+        cache_dir = game_paths.data_dir / "cache"
+        catalog = _merge_catalog(
+            bwiki_catalog, prydwen_chars, terms, cache_dir=cache_dir, proxy=proxy, persist=True,
+        )
+        print(f"[INIT] Merged {len(catalog)} NTE characters including verified CN releases.")
         dicts = build_nte_dictionaries(
             catalog,
             bwiki_arcs,
@@ -333,7 +384,7 @@ class NteAdapter(BaseGameAdapter):
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (page_id={ch.get('entry_id')})...")
                     try:
                         bwiki_detail: dict[str, Any] = {}
-                        if not str(ch.get("entry_id") or "").startswith("prydwen:"):
+                        if not str(ch.get("entry_id") or "").startswith(("prydwen:", "cn:")):
                             try:
                                 bwiki_detail = fetch_bwiki_char_detail(name, proxy=proxy)
                             except Exception as e:
@@ -345,6 +396,13 @@ class NteAdapter(BaseGameAdapter):
                             # 新增图鉴只负责补充资料，原有中文词典的强制校验仍在初始化阶段执行。
                             print(f"  -> [WARN] NTE DB 资料不可用，回退其他来源 {name} ({exc})")
                             profile = {}
+                        if not profile:
+                            profile = fetch_station_profile(name, http_get_text, proxy=proxy, cache_dir=cache_dir)
+                            if profile:
+                                try:
+                                    profile["arc_icon"] = profiles.arc_class_icon(profile.get("arc_compat", ""))
+                                except Exception as exc:
+                                    print(f"  -> [WARN] {name} 的弧盘类型图标暂不可用 ({exc})")
                         gamekee_detail: dict[str, Any] = {}
                         gk_cid = (gk_index.get("chars_by_name") or {}).get(name, 0)
                         if gk_cid and not profile:
@@ -356,12 +414,24 @@ class NteAdapter(BaseGameAdapter):
                         prydwen_data: dict[str, Any] = {}
                         prydwen_err = ""
                         p_slug = resolve_prydwen_slug(name, ch, prydwen_chars, terms)
+                        if not p_slug and profile.get("en_name"):
+                            # 尚无静态译名时，要求中英双语档案与目录精确唯一对应。
+                            en = norm_token(profile["en_name"])
+                            matches = [it["slug"] for it in prydwen_chars if it.get("slug") and en
+                                       and norm_token(it.get("name") or it["slug"]) == en]
+                            if len(matches) == 1 and dicts["char_en_to_zh"].get(norm_token(matches[0]), name) == name:
+                                p_slug = matches[0]
+                                dicts["char_en_to_zh"][norm_token(p_slug)] = name
                         if p_slug:
                             try:
                                 prydwen_data = fetch_prydwen_nte_character(p_slug, proxy=proxy)
                                 if (prydwen_data.get("character") or {}).get("slug") != p_slug:
                                     prydwen_data = {}
                                     raise ValueError("Prydwen 角色详情与请求不一致")
+                                if any(it.get("slug") == p_slug and it.get("is_upcoming") is True
+                                       for it in prydwen_chars):
+                                    # 详情有时只带角色标识。不能据此解除目录中的预告状态。
+                                    prydwen_data = {"character": prydwen_data["character"]}
                             except Exception as e:
                                 prydwen_err = str(e)
                                 print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
@@ -392,14 +462,19 @@ class NteAdapter(BaseGameAdapter):
                             name,
                             runtime_overrides_dir=root_paths.overrides_dir,
                         )
-                        if (char_json.get("meta") or {}).get("overrides_applied"):
-                            kb_md = build_nte_kb_markdown(char_json)
                         # 所有来源与人工修订合并后才能判断是否适合自动推送。
                         meta = char_json.setdefault("meta", {})
                         meta["degraded"] = False
                         issues = self.evaluate_quality(char_json) + _profile_gaps(char_json)
                         meta["quality_issues"] = issues
                         meta["degraded"] = bool(issues)
+                        if ch.get("cn_notice"):
+                            if not (char_json.get("skills") or {}).get("priority"):
+                                raise RuntimeError("国服已开放，尚无可核实的角色技能，保留旧卡并等待补齐")
+                            if not self.check_guide_readiness(char_json).ready:
+                                meta["guide_pending"] = True
+                        if meta.get("overrides_applied") or meta.get("guide_pending"):
+                            kb_md = build_nte_kb_markdown(char_json)
 
                         old_json: dict[str, Any] | None = None
                         if json_path.is_file() and json_path.stat().st_size > 0:
@@ -409,9 +484,10 @@ class NteAdapter(BaseGameAdapter):
                                     old_json = loaded_old
                             except Exception:
                                 old_json = None
-                        if should_preserve_existing_card(old_json, char_json, game_id=self.game_id):
+                        regressions = card_regressions(old_json, char_json, game_id=self.game_id)
+                        if regressions:
                             raise RuntimeError(
-                                f"新版卡片存在质量缺陷 ({char_json['meta'].get('quality_issues')})，已拒绝覆盖本地完整良品"
+                                f"新资料存在缺项 ({', '.join(regressions)})，已保留旧卡"
                             )
 
                         pw, ph = render_and_commit_character(

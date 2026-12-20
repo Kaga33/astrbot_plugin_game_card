@@ -34,6 +34,7 @@ try:
         LEGACY_ENV_PYTHON,
         PLUGIN_NAME,
         AliasResolver,
+        CachedCardState,
         CycleReport,
         GameCheckReport,
         GameProbePlan,
@@ -47,6 +48,7 @@ try:
         build_help_text,
         can_manage_subscription,
         discover_adapters,
+        is_profile_query,
         migrate_legacy_plugin_data_dir,
         normalize_key,
         parse_subscription_targets,
@@ -54,6 +56,7 @@ try:
         render_help_card_png,
         render_single_json,
         resolve_game_id,
+        safe_filename,
     )
 except ImportError:
     if PLUGIN_DIR not in sys.path:
@@ -65,6 +68,7 @@ except ImportError:
         LEGACY_ENV_PYTHON,
         PLUGIN_NAME,
         AliasResolver,
+        CachedCardState,
         CycleReport,
         GameCheckReport,
         GameProbePlan,
@@ -78,6 +82,7 @@ except ImportError:
         build_help_text,
         can_manage_subscription,
         discover_adapters,
+        is_profile_query,
         migrate_legacy_plugin_data_dir,
         normalize_key,
         parse_subscription_targets,
@@ -85,6 +90,7 @@ except ImportError:
         render_help_card_png,
         render_single_json,
         resolve_game_id,
+        safe_filename,
     )
 
 _LEADING_TAG_PREFIX_PATTERN = r"(?:\s*[\[【][^\]】]{1,64}[\]】])*"
@@ -135,7 +141,6 @@ CARD_DIRECT_QUERY_PATTERN = re.compile(
     rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*[/!！.]?(?:card)\s+(?!(?:help|games|subs|sub|unsub|sync)\b)(.+)$",
     re.IGNORECASE,
 )
-CHAT_NOISE_WORDS = ("有没有", "怎么", "为什么", "什么", "哪里", "吗", "呢")
 _CACHED_SYNC_PYTHON: str | None = None
 _HELP_RENDER_OPTIONS: dict[str, Any] = {
     "type": "png",
@@ -418,6 +423,8 @@ class GameCardPlugin(Star):
         self._render_lock = asyncio.Lock()
         self._render_backoff: dict[tuple[str, str], float] = {}
         self._profile_repairs: dict[str, dict[str, None]] = {}
+        self._profile_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._profile_backoff: dict[tuple[str, str], float] = {}
         self._sync_task: asyncio.Task[Any] | None = None
         self._patrol_task: asyncio.Task[Any] | None = None
         self._sync_proc: asyncio.subprocess.Process | None = None
@@ -608,20 +615,70 @@ class GameCardPlugin(Star):
         matched, _ = await self._lookup_catalog_entry_match(game_id, canonical)
         return matched
 
-    async def _refresh_cached_card(self, game_id: str, card: Path) -> bool:
+    async def _repair_profile(self, game_id: str, card: Path) -> None:
+        """只补当前命中的旧角色。目录探测不持同步锁，失败不推进样式指纹。"""
+        key = (game_id, card.stem)
+        adapter = self._get_adapter(game_id)
+        gp = self.paths.for_game(game_id)
+        try:
+            name, ambiguous = await self._lookup_catalog_entry_match(
+                game_id, card.stem, allow_prefix=False, allow_substring=False,
+            )
+            if not name or ambiguous or safe_filename(name).casefold() != card.stem.casefold():
+                logger.warning(f"[game_card] 旧卡补档未命中同名目录项 ({game_id}/{card.stem})")
+            elif (game_id, name) in self._in_flight_chars or self._is_sync_lock_busy():
+                return
+            elif adapter.cached_card_state(gp, card).repair_on_query:
+                self._in_flight_chars.add((game_id, name))
+                try:
+                    ok, detail = await self._sync_single_char_subprocess(game_id, name)
+                    if not ok:
+                        logger.warning(f"[game_card] 旧卡补档失败 ({game_id}/{name}) {detail}")
+                finally:
+                    self._in_flight_chars.discard((game_id, name))
+        except Exception as exc:
+            logger.warning(f"[game_card] 无法补齐旧卡 ({game_id}/{card.stem}) {exc}")
+        finally:
+            self._profile_tasks.pop(key, None)
+
+        # 退出码为 0 也可能没有更新目标。重新读取同名资料，绝不靠模板版本推断补齐成功。
+        if adapter.cached_card_state(gp, card).repair_on_query:
+            now = time.monotonic()
+            self._profile_backoff = {k: t for k, t in self._profile_backoff.items() if t > now}
+            self._profile_backoff[key] = now + 300
+
+    def _profile_task(self, game_id: str, card: Path) -> tuple[asyncio.Task[None] | None, bool]:
+        key = (game_id, card.stem)
+        if key in self._profile_tasks:
+            return self._profile_tasks[key], False
+        if self._is_sync_lock_busy() or self._profile_backoff.get(key, 0) > time.monotonic():
+            return None, False
+        task = asyncio.create_task(self._repair_profile(game_id, card))
+        self._profile_tasks[key] = task
+        return task, True
+
+    async def _refresh_cached_card(
+        self, game_id: str, card: Path, *, preserve_incomplete: bool = False,
+        state: CachedCardState | None = None,
+    ) -> bool:
         """按需升级已命中的单张旧图。返回 False 表示有明确错配，禁止发送。"""
         adapter = self._get_adapter(game_id)
         if adapter is None:
             return True
         gp = self.paths.for_game(game_id)
         key = (game_id, card.stem)
-        state = adapter.cached_card_state(gp, card)
-        if state.needs_profile and self.enable_auto_sync and game_id in self.enabled_games:
+        state = state or adapter.cached_card_state(gp, card)
+        if not state.needs_profile or state.profile_checked_recently:
+            self._profile_repairs.get(game_id, {}).pop(card.stem, None)
+            self._profile_backoff.pop(key, None)
+        elif self.enable_auto_sync and game_id in self.enabled_games:
             pending = self._profile_repairs.setdefault(game_id, {})
             if len(pending) < 32:
                 pending[card.stem] = None
         if state.mismatched:
             return False
+        if preserve_incomplete and state.needs_profile and card.is_file() and card.stat().st_size:
+            return True
         if ((not state.needs_render and card.is_file() and card.stat().st_size)
                 or self._render_backoff.get(key, 0) > time.monotonic()):
             return True
@@ -816,7 +873,7 @@ class GameCardPlugin(Star):
         allow_substring: bool = False,
         hit: tuple[str, str] | None = None,
     ) -> Any:
-        """统一查图管线：本地卡片 -> 本地 JSON 补绘 -> 阶段一目录命中按需单角色同步 -> 未找到/歧义提示。"""
+        """统一查图管线。命中旧资料先按需补齐，资料完好时只在样式过期或缺图时重绘。"""
         gname = self._adapter_display_map().get(game_id, game_id)
         if hit is not None:
             canonical, card_path = hit
@@ -828,8 +885,28 @@ class GameCardPlugin(Star):
         if card_path:
             local = Path(card_path)
             png = self.paths.for_game(game_id).cards_dir / f"{local.stem}.png" if local.suffix.lower() == ".json" else local
-            if await self._refresh_cached_card(game_id, png):
-                event.stop_event()
+            adapter = self._get_adapter(game_id)
+            state = adapter.cached_card_state(self.paths.for_game(game_id), png) if adapter else None
+            repair = bool(
+                self.enable_on_demand_sync and game_id in self.enabled_games
+                and is_profile_query(raw_name) and not png.is_symlink()
+                and state and state.repair_on_query
+            )
+            announced = False
+            if repair:
+                task, owner = self._profile_task(game_id, png)
+                if task:
+                    if owner:
+                        _, pending = await asyncio.wait({task}, timeout=2.0)
+                        if pending:
+                            event.stop_event()
+                            announced = True
+                            yield event.plain_result(f"正在补齐《{gname}》「{canonical}」的旧卡资料，请稍候…")
+                    await asyncio.shield(task)
+                    state = None  # 等待期间数据可能已变化，发送前按新文件复核。
+            if await self._refresh_cached_card(game_id, png, preserve_incomplete=repair, state=state):
+                if not announced:
+                    event.stop_event()
                 if png.is_file() and png.stat().st_size and not png.is_symlink():
                     logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({png})")
                     yield event.image_result(str(png))
@@ -1164,7 +1241,7 @@ class GameCardPlugin(Star):
                 yield res
             return
 
-        if len(raw_name) > 20 or any(w in raw_name for w in CHAT_NOISE_WORDS):
+        if not is_profile_query(raw_name):
             return
 
         gname = self._adapter_display_map().get(game_id, game_id)
@@ -1664,9 +1741,20 @@ class GameCardPlugin(Star):
             if "[ERROR]" in ln
         ]
         if err_lines:
-            if len(err_lines) > 3:
-                return "；".join(err_lines[:3]) + f"；……共 {len(err_lines)} 项失败"
-            return "；".join(err_lines[:3])
+            if len(err_lines) <= 3:
+                return "；".join(err_lines)
+            # 先列出受影响的角色，再按原因合并。避免只看见前三个失败角色。
+            groups: dict[str, list[str]] = {}
+            for line in err_lines:
+                name, _, reason = line.partition("[ERROR]")[2].strip().partition(":")
+                groups.setdefault(reason.strip(), []).append(name)
+            detail = "；".join(
+                f"[ERROR] {'、'.join(names)}: {reason}" for reason, names in groups.items()
+            )
+            if len(detail) > 460:
+                names = "、".join(name for group in groups.values() for name in group)
+                detail = f"{names[:260]}{'…' if len(names) > 260 else ''}（{'；'.join(groups)[:180]}…）"
+            return f"{detail}，共 {len(err_lines)} 项失败"
         stderr_clean = (stderr_text or "").strip()
         if stderr_clean:
             return stderr_clean[-250:]
@@ -1773,6 +1861,12 @@ class GameCardPlugin(Star):
             logger.error(f"[game_card] 发送同步结果消息失败: {e}")
 
     async def terminate(self) -> None:
+        repairs = list(self._profile_tasks.values())
+        for task in repairs:
+            task.cancel()
+        if repairs:
+            await asyncio.gather(*repairs, return_exceptions=True)
+            self._profile_tasks.clear()
         for task in (self._patrol_task, self._sync_task):
             if task and not task.done():
                 task.cancel()

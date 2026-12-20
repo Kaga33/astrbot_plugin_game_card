@@ -5,7 +5,9 @@ from __future__ import annotations
 import inspect
 import json
 import threading
+import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
@@ -22,9 +24,23 @@ class CachedCardState:
     needs_render: bool = False
     needs_profile: bool = False
     mismatched: bool = False
+    profile_checked_recently: bool = False
+
+    @property
+    def repair_on_query(self) -> bool:
+        return self.needs_profile and not self.mismatched and not self.profile_checked_recently
 
 
 _LOCAL_RENDER_LOCK = threading.Lock()
+_PROFILE_REPAIR_LOCK = threading.Lock()
+_PROFILE_BACKOFF: dict[Path, float] = {}
+
+
+def is_profile_query(name: str) -> bool:
+    """限制自动补档的触发词，仍须按同一游戏的完整姓名复核目录。"""
+    return bool(name and len(name) <= 20 and not any(
+        word in name for word in ("有没有", "怎么", "为什么", "什么", "哪里", "吗", "呢", "/", "\\", "..")
+    ))
 
 
 class BaseGameAdapter(ABC):
@@ -95,9 +111,14 @@ class BaseGameAdapter(ABC):
             if data.keys() <= {"character"}:
                 # 部分旧目录只有供别名匹配的姓名索引，无法据此重建攻略。
                 return CachedCardState()
+            meta = data.get("meta") or {}
+            checked = meta.get("profile_checked_at")
             return CachedCardState(
-                needs_render=(data.get("meta") or {}).get("template_hash") != get_template_hash(self.get_template_path()),
+                needs_render=meta.get("template_hash") != get_template_hash(self.get_template_path()),
                 needs_profile=self.needs_profile_update(data),
+                profile_checked_recently=(
+                    isinstance(checked, (int, float)) and 0 <= time.time() - checked < 4 * 3600
+                ),
             )
         except (OSError, ValueError, TypeError, AttributeError):
             # 只有 PNG、JSON 已损坏或模板暂不可读时，保留旧卡的可用性。
@@ -123,6 +144,32 @@ class BaseGameAdapter(ABC):
                 )
             return target
 
+    def _repair_cached_profile(
+        self, gp: GameRuntimePaths, png: Path, *, proxy: str | None, gate: Callable[[], bool] | None,
+    ) -> CachedCardState:
+        """CLI/API 仅在明确允许联网时进入。用目录全名锁定一个已存在的本地角色。"""
+        with _PROFILE_REPAIR_LOCK:
+            state = self.cached_card_state(gp, png)
+            now = time.monotonic()
+            if not state.repair_on_query or _PROFILE_BACKOFF.get(png, 0) > now:
+                return state
+            if gate is not None and not gate():
+                return state
+            for key in [k for k, due in _PROFILE_BACKOFF.items() if due <= now]:
+                _PROFILE_BACKOFF.pop(key, None)
+            try:
+                names = [e.name for e in self.probe_catalog(proxy=proxy)
+                         if e.name and safe_filename(e.name).casefold() == png.stem.casefold()]
+                if len(names) == 1:
+                    self.sync_all(chars=names, data_dir=gp.root_data_dir, proxy=proxy)
+            except Exception:
+                # 可用的旧 PNG 不能因探测失败或上游临时不可用变成接口错误。
+                pass
+            current = self.cached_card_state(gp, png)
+            if current.repair_on_query:
+                _PROFILE_BACKOFF[png] = time.monotonic() + 300
+            return current
+
     def ensure_character_card(
         self,
         raw_name: str,
@@ -132,8 +179,9 @@ class BaseGameAdapter(ABC):
         allow_online_sync: bool = True,
         data_dir: Path | str | None = None,
         proxy: str | None = None,
+        profile_gate: Callable[[], bool] | None = None,
     ) -> tuple[str, Path]:
-        """CLI/API 通用查卡。命中旧模板时单卡离线重绘，不能因此触发同步。"""
+        """CLI/API 通用查卡。资料缺项才尝试补档，单纯换版仅离线重绘。"""
         paths = get_runtime_paths(data_dir)
         gp = paths.for_game(self.game_id)
         resolver = self.get_resolver(runtime_paths=paths)
@@ -148,20 +196,24 @@ class BaseGameAdapter(ABC):
         if force_sync and not allow_online_sync:
             raise PermissionError("当前未允许在线抓取同步")
         if not force_sync and hit is not None:
-            has_png = hit.suffix.lower() == ".png"
-            if has_png:
-                state = self.cached_card_state(gp, hit)
-                if state.mismatched:
-                    raise ValueError(f"「{name}」的本地资料与角色不符，请单独同步该角色。")
-                if not force_render and not state.needs_render:
-                    return name, hit
+            png = gp.cards_dir / f"{hit.stem}.png"
+            state = self.cached_card_state(gp, png)
+            attempted = (state.repair_on_query and allow_online_sync and not force_render
+                         and is_profile_query(raw_name) and not png.is_symlink())
+            if attempted:
+                state = self._repair_cached_profile(gp, png, proxy=proxy, gate=profile_gate)
+            if state.mismatched:
+                raise ValueError(f"「{name}」的本地资料与角色不符，请单独同步该角色。")
+            has_png = png.is_file() and not png.is_symlink() and png.stat().st_size > 0
+            if has_png and not force_render and (not state.needs_render or (attempted and state.needs_profile)):
+                return name, png
             try:
                 return name, self.render_cached_stem(gp, hit.stem, force=force_render)
             except Exception:
-                if (force_render or not has_png or not hit.is_file() or not hit.stat().st_size
-                        or self.cached_card_state(gp, hit).mismatched):
+                if (force_render or not has_png or not png.is_file() or not png.stat().st_size
+                        or self.cached_card_state(gp, png).mismatched):
                     raise
-                return name, hit
+                return name, png
         if allow_online_sync:
             self.sync_all(chars=[name], force=force_sync, data_dir=paths.data_dir, proxy=proxy)
             resolved, result = resolver.resolve_card_path(name, cards_dir=gp.cards_dir)

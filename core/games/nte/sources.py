@@ -19,6 +19,7 @@ from ...aliases import safe_filename
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
+    first_asset_url,
     is_retryable_http_error,
     load_cached_dict,
     resolve_rsc_value,
@@ -29,6 +30,7 @@ from ...dict_cache import (
 from ...paths import GameRuntimePaths
 from ...quality import detect_english_leak, evaluate_card_quality, has_cjk
 from .profile import BASE_URL as NTE_DB_URL, SKILL_SLOTS
+from .station import STATION
 
 BWIKI_API_URL = "https://wiki.biligame.com/yh/api.php"
 BWIKI_REFERER = "https://wiki.biligame.com/yh/"
@@ -1020,10 +1022,10 @@ def parse_prydwen_nte_catalog(html: str) -> list[dict[str, Any]]:
     if found:
         return found
 
-    # Fallback: extract character slugs from href links
+    # 链接只能辅助匹配已由其他来源确认的名字，不能证明实装。
     raw = set(re.findall(r"/neverness-to-everness/characters/([a-z0-9-]+)", html or ""))
     return [
-        {"slug": s, "is_upcoming": False}
+        {"slug": s}
         for s in sorted(s for s in raw if not re.match(r"^\d{10,}-", s))
     ]
 
@@ -1040,7 +1042,7 @@ def fetch_prydwen_nte_catalog(*, proxy: str | None = None, timeout: float = 20.0
                     timeout=timeout,
                 )
                 items = parse_prydwen_nte_catalog(html)
-                if items and any("is_upcoming" in it for it in items):
+                if items and any(type(it.get("is_upcoming")) is bool for it in items):
                     return items
                 if url == PRYDWEN_CHARS_URL and items:
                     return items
@@ -1062,7 +1064,7 @@ def merge_prydwen_catalog_entries(
     prydwen_chars: Sequence[dict[str, Any] | str],
     terms: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """将 Prydwen 已实装但 BWIKI 尚未建档的角色合入目录（过滤 is_upcoming=True）。"""
+    """只允许 Prydwen 明确标为已实装的角色独立入目录。"""
     merged = [dict(op) for op in bwiki_catalog]
     seen_norm = {norm_token(op.get("name", "")) for op in merged if norm_token(op.get("name", ""))}
     override_by_norm: dict[str, str] = {}
@@ -1073,18 +1075,11 @@ def merge_prydwen_catalog_entries(
             override_by_norm[nk] = cjk
 
     for item in prydwen_chars:
-        if isinstance(item, str):
-            slug = item.strip()
-            is_upcoming = False
-            upd = ""
-        elif isinstance(item, dict):
-            slug = str(item.get("slug") or "").strip()
-            is_upcoming = bool(item.get("is_upcoming"))
-            upd = str(item.get("updatedAt") or "")
-        else:
+        if not isinstance(item, dict) or item.get("is_upcoming") is not False:
             continue
-
-        if not slug or is_upcoming:
+        slug = str(item.get("slug") or "").strip()
+        upd = str(item.get("updatedAt") or "")
+        if not re.fullmatch(r"[a-z0-9-]+", slug):
             continue
         zh_name = override_by_norm.get(norm_token(slug), "")
         if not zh_name:
@@ -1462,6 +1457,8 @@ def _resolve_char_info(
 
 
 def _asset_referer(url: str) -> str:
+    if url.startswith(STATION + "/"):
+        return STATION + "/"
     if url.startswith(NTE_DB_URL + "/"):
         return NTE_DB_URL + "/"
     if "prydwen.gg" in url:
@@ -1604,6 +1601,7 @@ def assemble_nte_character(
         prefer_full: bool = False,
         redownload_if_untracked: bool | None = None,
     ) -> None:
+        raw_url, fallback_url = first_asset_url(raw_url), first_asset_url(fallback_url)
         if not raw_url:
             raw_url, fallback_url = fallback_url, ""
         if not raw_url or game_paths is None:
@@ -1624,7 +1622,7 @@ def assemble_nte_character(
     char_name = clean_cjk_name(catalog_char.get("name") or bwiki_detail.get("name") or "")
     profile = profile or {}
     if profile and profile.get("name") != char_name:
-        raise ValueError("NTE DB 角色与目录不一致")
+        raise ValueError("角色档案与目录不一致")
     if bwiki_detail.get("name") and clean_cjk_name(bwiki_detail["name"]) != char_name:
         bwiki_detail = {}
     if profile or (gamekee_detail.get("name") and gamekee_detail["name"] != char_name):
@@ -1637,6 +1635,9 @@ def assemble_nte_character(
     p_name = (dicts.get("char_en_to_zh") or {}).get(norm_token(p_char.get("slug") or ""))
     if p_name and p_name != char_name:
         raise ValueError("Prydwen 角色与目录不一致")
+    if p_char.get("is_upcoming"):
+        # 国服已实装但国际服仍在预告时，详情仅供取同一角色的立绘和基础标识。
+        prydwen_data = {"character": p_char}
 
     # 稀有度 (S=5 / A=4)
     rarity_grade = _known_grade(
@@ -1658,12 +1659,12 @@ def assemble_nte_character(
     role = (tags[0] if tags else "") or bwiki_detail.get("role") or catalog_char.get("role") or ""
     if not role and p_role_en:
         role = (terms.get("roles") or {}).get(p_role_en, "")
-    arc_compat = bwiki_detail.get("arc_compat") or ""
+    arc_compat = profile.get("arc_compat") or bwiki_detail.get("arc_compat") or ""
     if not arc_compat and p_char.get("arcCompatibility"):
         arc_compat = (terms.get("arc_classes") or {}).get(str(p_char["arcCompatibility"]), "")
 
-    version = str(p_char.get("release_patch") or "").strip()
-    en_name = str(p_char.get("name") or "").upper()
+    version = str(profile.get("version") or p_char.get("release_patch") or "").strip()
+    en_name = str(profile.get("en_name") or p_char.get("name") or "").upper()
     if not en_name:
         for k, zh in (terms.get("character_overrides") or {}).items():
             if zh == char_name and (k[:1].isupper() or " " in k):
@@ -1691,17 +1692,17 @@ def assemble_nte_character(
     alt_map: dict[str, str] = imgs.get("alt_map") or {}
     p_slug = str(p_char.get("slug") or catalog_char.get("prydwen_slug") or "").strip()
 
-    p_full_img = str(p_char.get("fullImage") or "").strip()
+    p_full_img = first_asset_url(p_char.get("fullImage"))
     if not p_full_img and p_slug:
         p_full_img = f"{PRYDWEN_CDN_BASE}/characters/{p_slug}_full.webp"
     bw_portrait = str(imgs.get("portrait_url") or "").strip()
-    p_small_img = str(p_char.get("thumbnailUrl") or "").strip() or (
+    p_small_img = first_asset_url(p_char.get("thumbnailUrl")) or (
         f"{PRYDWEN_CDN_BASE}/characters/{p_slug}_small.webp" if p_slug else ""
     )
 
     portrait_url = p_full_img or profile.get("portrait") or bw_portrait
     portrait_fb = profile.get("portrait") or bw_portrait
-    avatar_url = catalog_char.get("icon_url") or p_small_img or portrait_url
+    avatar_url = profile.get("avatar") or catalog_char.get("icon_url") or p_small_img or portrait_url
 
     char_assets: dict[str, Any] = {}
     _bind_asset(
@@ -1738,7 +1739,8 @@ def assemble_nte_character(
         prefer_full=True,
     )
 
-    role_en_key = p_role_en.lower() if p_role_en in ("Damage", "Buff", "Survival") else ""
+    role_en_key = next((key.lower() for key, value in (terms.get("roles") or {}).items()
+                        if value == role and key in ("Damage", "Buff", "Survival")), "")
     role_cdn = f"{PRYDWEN_CDN_BASE}/icons/role_{role_en_key}.webp" if role_en_key else ""
     role_hash = hashlib.md5((role or role_en_key or "none").encode("utf-8")).hexdigest()[:8]
     _bind_asset(
@@ -1789,7 +1791,7 @@ def assemble_nte_character(
     if raw_arc_recs:
         build = "Default" if any(r.get("type") == "Default" for r in raw_arc_recs) else raw_arc_recs[0].get("type")
         raw_arc_recs = [r for r in raw_arc_recs if r.get("type") == build]
-    arc_icon = ""
+    arc_icon = profile.get("arc_icon") or ""
     raw_arc_recs.sort(key=lambda r: -_parse_pct_float(r.get("percentage") or r.get("percentage_solo")))
     for ar in raw_arc_recs:
         en_arc = str(ar.get("arc") or "").strip()
@@ -1852,6 +1854,7 @@ def assemble_nte_character(
             "rarity": a_rar,
             "rarity_grade": a_grade,
             "tier": tier_label,
+            **({"comparison_pct": pct} if arc_items and pct > 0 else {}),
             "atk_max": str(p_arc.get("atk") or ""),
             "main_stat": stat_str,
             "arc_class": a_class,
@@ -2059,7 +2062,7 @@ def assemble_nte_character(
         if len(resolved_members) < 2 or resolved_members[0]["name"] != char_name:
             return
         t_key = tuple(sorted(m["name"] for m in resolved_members))
-        if t_key in seen_team_keys:
+        if t_key in seen_team_keys or (catalog_char.get("cn_notice") and len(set(t_key)) != 4):
             return
         seen_team_keys.add(t_key)
 
@@ -2081,7 +2084,7 @@ def assemble_nte_character(
         if len(team_items) >= 4:
             break
 
-    if not team_items and prydwen_data.get("synergies"):
+    if not team_items and not catalog_char.get("cn_notice") and prydwen_data.get("synergies"):
         syn_slugs = [
             str(s.get("synergy") or "").strip()
             for s in prydwen_data["synergies"]
@@ -2108,9 +2111,14 @@ def assemble_nte_character(
             "fetched_at": fetched_at,
             "profile_name": profile.get("name") or gamekee_detail.get("name") or bwiki_detail.get("name") or "",
             "profile_sources": [label for label, used in (
-                ("NTE DB", profile), ("BWIKI", bwiki_detail or carts_by_name),
+                ("异环官网", catalog_char.get("cn_notice")),
+                ("NTE DB", profile and (not profile.get("station") or profile.get("arc_icon"))),
+                ("异环信息站", profile.get("station") or profile.get("rate_source")),
+                ("BWIKI", bwiki_detail or (carts_by_name and cart_sets)),
                 ("GAMEKEE", gamekee_detail), ("PRYDWEN", prydwen_data),
             ) if used],
+            **({"nte_rate_pending": True} if profile.get("rate_pending") else {}),
+            **({"cn_notice": catalog_char["cn_notice"]} if catalog_char.get("cn_notice") else {}),
         },
         "character": {
             "name": char_name,
@@ -2185,32 +2193,37 @@ def build_nte_kb_markdown(card_json: dict[str, Any]) -> str:
     lines = [
         f"# {ch.get('name', '')}（异环角色一图流）",
         "",
+        "国服角色档案 · 攻略资料待补全" if (card_json.get("meta") or {}).get("guide_pending") else "",
         f"- **稀有度**：{ch['rarity_grade']}级" if ch.get("rarity_grade") else "",
         f"- **异能属性**：{ch.get('element', '')}",
         f"- **战斗定位 / 弧盘适配**：{ch.get('role', '')} / {ch.get('arc_compat', '')}",
         ch.get("role_comment", ""),
-        "",
-        "## 自选觉醒解析",
-        ch.get("awakening_summary", ""),
     ]
+    if ch.get("awakenings") or ch.get("resonance_note"):
+        lines.extend(["", "## 自选觉醒解析", ch.get("awakening_summary", "")])
     for aw in ch.get("awakenings") or []:
         rec = "【推荐】" if aw.get("recommended") else ""
         lines.append(f"- **{aw.get('node')} · {aw.get('title')}** {aw.get('gain_badge', '')}{rec}：{aw.get('summary', '')}")
     if ch.get("resonance_note"):
         lines.append(f"- **共鸣加成**：{ch.get('resonance_note')}")
 
-    lines.extend(["", "## 弧盘推荐", f"- 推荐顺序：{arcs.get('order_text', '')}"])
+    if arcs.get("items"):
+        lines.extend(["", "## 弧盘推荐", f"- 推荐顺序：{arcs.get('order_text', '')}"])
     for a in arcs.get("items") or []:
         lines.append(f"- **{a.get('name')}**（{a.get('tier', '')}）：{a.get('main_stat', '')} | {a.get('note', '')}")
 
-    lines.extend(["", "## 技能加点", f"- 加点优先级：{sk.get('priority_text', '')}"])
+    if sk.get("priority_text"):
+        lines.extend(["", "## 技能加点", f"- 加点优先级：{sk['priority_text']}"])
+    elif sk.get("priority") or sk.get("passives") or sk.get("trait_summary"):
+        lines.extend(["", "## 异能技能说明"])
     for skill in (sk.get("priority") or []) + (sk.get("passives") or []):
         label = " · ".join(x for x in (skill.get("slot", "被动"), skill.get("name"), skill.get("level_target")) if x)
         lines.append(f"- **{label}** {skill.get('summary', '')}".rstrip())
     if sk.get("trait_summary"):
         lines.append(f"- 核心特性 **{sk.get('trait_name', '')}**：{sk.get('trait_summary')}")
 
-    lines.extend(["", "## 空幕卡带与词条"])
+    if ct.get("sets") or ct.get("main_stats") or ct.get("sub_stats"):
+        lines.extend(["", "## 空幕卡带与词条"])
     for cs in ct.get("sets") or []:
         lines.append(f"- **{cs.get('name')}**（{cs.get('tag', '')}）：2件 {cs.get('two_pc', '')} / 4件 {cs.get('four_pc', '')}")
     if ct.get("main_stats"):
@@ -2218,7 +2231,8 @@ def build_nte_kb_markdown(card_json: dict[str, Any]) -> str:
     if ct.get("sub_stats"):
         lines.append("- 空幕副词条：" + " > ".join(ct["sub_stats"]))
 
-    lines.extend(["", "## 4 人异能环合配队"])
+    if tm.get("items"):
+        lines.extend(["", "## 4 人异能环合配队"])
     for t in tm.get("items") or []:
         lines.append(f"- **{t.get('name')}**（{t.get('tag', '')}）{t.get('note', '')}")
 

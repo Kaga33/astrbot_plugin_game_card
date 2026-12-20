@@ -231,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
             "allow_online_sync": not args.offline,
             "data_dir": paths.data_dir,
         }
-        if args.proxy and adapter.game_id != DEFAULT_GAME_ID:
+        if args.proxy:
             kwargs["proxy"] = args.proxy
         canonical, card_path = adapter.ensure_character_card(args.name, **kwargs)
     except Exception as e:

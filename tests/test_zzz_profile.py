@@ -6,13 +6,14 @@ import json
 import tempfile
 import unittest
 import urllib.error
+from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
-from core.dict_cache import should_preserve_existing_card
+from core.dict_cache import AssetLocalizer, card_regressions, first_asset_url, should_preserve_existing_card
 from core.games.zzz import sources
 from core.games.zzz.adapter import ZzzAdapter, is_zzz_char_missing_data
-from core.paths import TEMPLATES_DIR
+from core.paths import RuntimePaths, TEMPLATES_DIR
 from core.renderer import create_jinja_env
 
 
@@ -136,6 +137,56 @@ class TestZzzProfile(unittest.TestCase):
         self.assertEqual(get.call_count, 1)
         self.assertEqual({m["name"]: m["count"] for m in complete["skill_materials"]},
                          {"丁尼": 1905000, "基础以太芯片": 15, "高维数据": 60})
+
+    def test_core_skill_enhancement_is_not_another_active_attack(self):
+        zh = _page("狛野真斗", _module("代理人技能", "agent_talent", [
+            {"title": "普通攻击", "materials": [{"ep_id": 32, "amount": 500000}]},
+        ]))
+        en = _page("Komano Manato", _module("Agent Skills", "agent_talent", [
+            {"title": "Core Skill Enhancement", "icon_url": "core.png", "materials": [
+                {"ep_id": 32, "amount": 405000}, {"ep_id": 930, "amount": 9}, {"ep_id": 931, "amount": 60},
+            ]},
+        ]))
+        materials = {str(i): {"name": name} for i, name in [(32, "丁尼"), (930, "秽红晶刺"), (931, "高维数据：蚀梦残铁")]}
+        with mock.patch.object(sources, "http_get_json", side_effect=[zh, en]) as get:
+            detail = sources.fetch_hoyowiki_agent_detail("1229", materials_by_ep_id=materials)
+        self.assertEqual(get.call_count, 2)
+        self.assertEqual(detail["skills_info"]["核心技"]["icon_url"], "core.png")
+        self.assertEqual({m["name"]: m["count"] for m in detail["skill_materials"]},
+                         {"丁尼": 1905000, "秽红晶刺": 9, "高维数据：蚀梦残铁": 60})
+
+    def test_core_cost_recovery_requires_all_six_stages_and_simplified_item_ids(self):
+        zh = _page("凯撒·金", _module("代理人技能", "agent_talent", [
+            {"title": "普通攻击", "materials": [{"ep_id": 32, "amount": 500000}]},
+        ]))
+        en = _page("Caesar King")
+        stages = [[{"ep_id": ep, "amount": n, "name": "不可采信"} for ep, n in zip((32, 393, 394), entry)]
+                  for entry in [(5000,), (12000, 2), (28000, 4), (60000, 9, 2), (100000, 15, 3), (200000, 30, 4)]]
+        tw = _page("凱撒·金", _module("代理人技能", "agent_talent", [
+            {"title": "核心技", "materials": stages},
+        ]), menu_id="8", desc="此處不應拼入簡中資料")
+        materials = {str(i): {"name": name} for i, name in [(32, "丁尼"), (393, "高维数据"), (394, "猩红引擎")]}
+
+        def fetch(last):
+            with mock.patch.object(sources, "http_get_json", side_effect=[zh, en, last]) as get:
+                result = sources.fetch_hoyowiki_agent_detail("1229", materials_by_ep_id=materials)
+                self.assertEqual(get.call_args.kwargs["headers"]["x-rpc-language"], "zh-tw")
+                return result
+
+        result = fetch(tw)
+        self.assertNotIn("此處", str(result))
+        self.assertEqual({m["name"]: m["count"] for m in result["skill_materials"]},
+                         {"丁尼": 1905000, "高维数据": 60, "猩红引擎": 9})
+        unavailable = urllib.error.HTTPError("url", 404, "not found", {}, None)
+        for bad in (unavailable, _page("他人"), _page("凯撒·金", id="1230")):
+            self.assertFalse(fetch(bad)["skill_material_groups"]["core"])
+        tw["data"]["page"]["name"] = "其他人"
+        self.assertFalse(fetch(tw)["skill_material_groups"]["core"])
+        tw["data"]["page"]["name"] = "凱撒·金"
+        stages[-1][-1]["ep_id"] = 9999
+        self.assertFalse(fetch(tw)["skill_material_groups"]["core"])
+        stages.pop()
+        self.assertFalse(fetch(tw)["skill_material_groups"]["core"])
 
     def test_partial_icons_and_bilingual_material_groups(self):
         zh_nodes = [
@@ -275,6 +326,166 @@ class TestZzzProfile(unittest.TestCase):
         self.assertEqual(data["graduation_stats"]["items"][0]["label"], "CRIT Damage")
         self.assertTrue(adapter.needs_profile_update(data))
         self.assertFalse(adapter.needs_profile_update(context))
+
+    def test_nested_benchmark_explanations_are_not_values_and_alternatives_stay_distinct(self):
+        body = (
+            '<ul><li><p>CRIT RATE: <b>max. 50%</b> (in stat screen)</p>'
+            '<ul><li><p>Notes: always prioritize 3000 ATK.</p></li></ul></li>'
+            '<li><p>CRIT DMG: <b>160% - 200%+</b></p><p>Extra English paragraph.</p></li>'
+            '<li>Option 1 (Anomaly teams):<ul><li>Anomaly Proficiency: 250 - 300+</li></ul></li>'
+            '<li>Option 2 (Crit teams):<ul><li>CRIT RATE: 50 - 60%+</li></ul></li></ul>'
+        )
+        stats = sources._endgame_stats(body)
+        card, _ = sources.assemble_zzz_character(self.agent, {}, {"endgameItems": stats}, {}, {}, self.terms)
+        rows = card["graduation_stats"]["items"]
+        self.assertEqual([x["value"] for x in rows], ["最高 50%", "160% - 200%+", "250 - 300+", "50 - 60%+"])
+        self.assertEqual([x["sub"] for x in rows[-2:]], ["异常队", "暴击队"])
+        self.assertEqual(rows[2]["label"], "异常精通")
+        self.assertFalse(any("english_leak" in i for i in card["meta"]["quality_issues"]))
+        rows[1]["value"] = "English explanation"
+        self.assertIn("english_leak:graduation_value", ZzzAdapter().evaluate_quality(card))
+
+    def test_preview_ignores_rsc_placeholders_and_does_not_invent_recommendations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+            gp.ensure_dirs()
+            invalid = [None, "$undefined", "$NaN", "http://[", "/image.png", "file:///image.png",
+                       "https://img.test:none/avatar.png", "https://bad host/image", 5]
+            local = AssetLocalizer(gp, download_fn=mock.Mock())
+            for value in invalid:
+                target = {}
+                local.bind(target, "icon", value, "assets/bad.png")
+                self.assertEqual(target["icon"], "")
+            local.flush()
+            local.download_fn.assert_not_called()
+            self.assertEqual(first_asset_url(*invalid, "https://example.test/ok.png"), "https://example.test/ok.png")
+            agent = {**self.agent, "icon_url": "https://example.test/portrait.png"}
+            data = {"character": {"fullImage": "$undefined", "upcoming": True}}
+
+            def download(url, dest, **_):
+                self.assertEqual(url, agent["icon_url"])
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"avatar")
+                return True
+
+            with mock.patch.object(sources, "_download_image_png", side_effect=download):
+                card, kb = sources.assemble_zzz_character(agent, {}, data, {}, {}, self.terms, game_paths=gp)
+            ch = card["character"]
+            self.assertTrue(ch["avatar_local"])
+            self.assertEqual(ch["portrait_stand_local"], ch["avatar_local"])
+            self.assertFalse(ch["show_bg_splash"])
+            self.assertTrue(ZzzAdapter().needs_profile_update(card))
+            self.assertFalse(ZzzAdapter().check_guide_readiness(card).ready)
+            self.assertTrue(card["meta"]["guide_pending"])
+            self.assertNotIn("优先级", kb)
+            self.assertNotIn("意象影画 1", kb)
+            html = create_jinja_env(TEMPLATES_DIR).get_template("card_zzz.html").render(**card)
+            self.assertIn("攻略待补充", html)
+            self.assertIn("AGENT PROFILE", html)
+            for text in ("攻略收集中", "技能加点推荐", "关键影画简评", "暂无", "$undefined"):
+                self.assertNotIn(text, html)
+
+            stand = "assets/chars/知更鸟/stand.png"
+            (gp.data_dir / stand).write_bytes(b"existing stand")
+            agent["content_id"] = "120"
+            previous = {"character": {"name": "知更鸟", "portrait_stand_local": stand}, "meta": {"entry_id": "120"}}
+            for identity, expected in (("120", stand), ("121", ch["avatar_local"])):
+                previous["meta"]["entry_id"] = identity
+                with mock.patch.object(sources, "_download_image_png", side_effect=download):
+                    upgraded, _ = sources.assemble_zzz_character(
+                        agent, {}, data, {}, {}, self.terms, game_paths=gp, previous_card=previous,
+                    )
+                self.assertEqual(upgraded["character"]["portrait_stand_local"], expected)
+                self.assertEqual((gp.data_dir / stand).read_bytes(), b"existing stand")
+
+    def test_pending_agent_uses_only_tracked_badges_with_the_same_labels(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+            gp.ensure_dirs()
+            urls = {"element_icon_url": "https://example.test/element.png",
+                    "specialty_icon_url": "https://example.test/spec.png"}
+            manifest = {}
+
+            def download(url, dest, **_):
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(b"badge")
+                return True
+
+            def build(agent, detail):
+                return sources.assemble_zzz_character(
+                    agent, detail, {}, {}, {}, self.terms, game_paths=gp, url_manifest=manifest,
+                )[0]["character"]
+
+            with mock.patch.object(sources, "_download_image_png", side_effect=download) as fetch:
+                known = build(self.agent, urls)
+                reused = build({**self.agent, "name": "新代理人", "element": "冰"}, {})
+                self.assertTrue(known["specialty_icon_local"])
+                self.assertEqual(reused["specialty_icon_local"], known["specialty_icon_local"])
+                self.assertFalse(reused["element_icon_local"])
+                manifest.clear()
+                self.assertFalse(build(self.agent, {})["specialty_icon_local"])
+                self.assertEqual(fetch.call_count, 2)
+
+    def test_old_guide_without_pending_flag_checks_entire_groups(self):
+        complete = {
+            "meta": {"schema_version": 2, "entry_id": "120"}, "character": {
+                "name": "知更鸟", "mindscapes": [{"title": f"乐章{i}"} for i in range(6)]},
+            "materials": {"ascension_60": [{}], "skill_upgrade": [{}]}, "skills": {"priority": [{}]},
+            "drive_discs": {"four_pc": [{}]}, "w_engines": {"items": [{}]}, "teams": {"items": [{}]},
+        }
+        adapter = ZzzAdapter()
+        self.assertFalse(adapter.needs_profile_update(complete))
+        old = deepcopy(complete)
+        old["character"]["mindscape_summary"] = "推荐关键影画：6画（A级推荐逐步补高影画）。"
+        self.assertTrue(adapter.needs_profile_update(old))
+        for key in ("skills", "w_engines", "teams", "drive_discs", "materials"):
+            self.assertTrue(adapter.needs_profile_update({**complete, key: {}}))
+        complete["materials"].pop("skill_upgrade")
+        self.assertTrue(adapter.needs_profile_update(complete))
+
+    def test_domestic_details_require_id_and_name_and_only_fill_verified_nodes(self):
+        agent = {**self.agent, "content_id": "222"}
+        table = {"header": ["影画名称", "效果展示"],
+                 "row": [[f"LEVEL{i}<br>乐章{i}", f"生效{i}秒"] for i in reversed(range(1, 7))]}
+        page = {"id": 222, "name": self.agent["name"], "modules": [{"name": "角色印象", "components": [
+            {"component_id": "collapse_panel", "data": json.dumps({"rich_text": "「这是一句引语。」"})},
+            {"component_id": "double_col_table", "data": json.dumps({"tables": [table]})},
+        ]}]}
+        with mock.patch.object(sources, "http_get_json", return_value={"retcode": 0, "data": {"page": page}}) as get:
+            extra = sources.fetch_obc_profile(agent)
+            self.assertEqual(get.call_args.kwargs["headers"]["x-rpc-wiki_app"], "zzz")
+        self.assertEqual(extra["quote"], "「这是一句引语。」")
+        base = {"mindscapes": [{"node_num": 1, "icon_url": "1.png", "title": "意象影画 1"},
+                              {"node_num": 2, "title": "原文", "summary": "原效果"}]}
+        result = sources.merge_obc_profile(base, extra)
+        self.assertEqual(result["mindscapes"][0]["icon_url"], "1.png")
+        self.assertEqual(result["mindscapes"][0]["title"], "乐章1")
+        self.assertEqual(result["mindscapes"][1]["title"], "原文")
+        self.assertEqual(result["mindscapes"][5]["summary"], "生效6秒")
+        for diff in ({"id": 223}, {"name": "其他游戏条目"}, {"beta": True}):
+            self.assertEqual(sources._obc_profile({**page, **diff}, agent), {})
+        table["row"][0] = table["row"][1]
+        page["modules"][0]["components"][1]["data"] = json.dumps({"tables": [table]})
+        self.assertNotIn("mindscapes", sources._obc_profile(page, agent))
+
+    def test_legacy_partial_marker_accepts_only_verifiably_identical_materials(self):
+        old = {"meta": {"schema_version": 2, "game_id": "zzz"}, "character": {"name": "卡芙卡"},
+               "materials": {"skill_upgrade": [{"name": "丁尼", "count": 100, "icon_local": "m.png"},
+                                                {"name": "芯片", "count": 5, "icon_local": "s.png"}]}}
+        new = deepcopy(old)
+        new["meta"].update(schema_version=3, hoyowiki_materials_partial=["skill_upgrade"])
+        new["materials"]["skill_upgrade"].reverse()
+        self.assertEqual(card_regressions(old, new, game_id="zzz"), [])
+        self.assertTrue(ZzzAdapter().needs_profile_update(new))
+        for diff in ({"count": 0}, {"count": 4}, {"name": "其他芯片"}, {"icon_local": ""}):
+            bad = deepcopy(new)
+            bad["materials"]["skill_upgrade"][0].update(diff)
+            self.assertIn("coverage_lost:materials_complete:skill_upgrade", card_regressions(old, bad))
+        bad = deepcopy(new)
+        bad["materials"]["skill_upgrade"].pop()
+        self.assertTrue(should_preserve_existing_card(old, bad, game_id="zzz"))
+        old["meta"]["schema_version"] = 3
+        self.assertTrue(should_preserve_existing_card(old, new, game_id="zzz"))
 
     def test_transient_image_failure_retries_once(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sources, "build_opener") as build, \
