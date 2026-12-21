@@ -15,21 +15,19 @@ from html import unescape
 from pathlib import Path
 from typing import Any, TypeVar
 
-from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
+from ...aliases import safe_filename
+from ...bwiki import is_bwiki_retryable_error, iter_bwiki_pages, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
+    first_asset_url,
     is_retryable_http_error,
     load_cached_dict,
-    load_url_manifest,
     resolve_rsc_value,
     save_cached_dict,
-    save_url_manifest,
-    seed_url_manifest_entry,
-    should_redownload_asset,
     trim_transparent_image,
-    update_url_manifest_entry,
 )
 from ...paths import GameRuntimePaths
+from ...storage import staging_file
 from ...quality import evaluate_card_quality, has_cjk
 
 BWIKI_API_URL = "https://wiki.biligame.com/zmd/api.php"
@@ -223,7 +221,8 @@ def parse_bwiki_operator_revisions(payload: dict[str, Any]) -> dict[str, dict[st
 
 
 def fetch_bwiki_operator_revisions(*, proxy: str | None = None, timeout: float = 20.0) -> dict[str, dict[str, str]]:
-    payload = bwiki_get_json(
+    pages = iter_bwiki_pages(
+        bwiki_get_json,
         {
             "action": "query",
             "generator": "categorymembers",
@@ -235,7 +234,10 @@ def fetch_bwiki_operator_revisions(*, proxy: str | None = None, timeout: float =
         proxy=proxy,
         timeout=timeout,
     )
-    return parse_bwiki_operator_revisions(payload)
+    records = {}
+    for page in pages:
+        records.update(parse_bwiki_operator_revisions(page))
+    return records
 
 
 def _extract_img_url_from_tag(tag_html: str) -> str:
@@ -253,7 +255,7 @@ def _extract_img_url_from_tag(tag_html: str) -> str:
 
 def _upgrade_bwiki_thumb_url(url: str, *, prefer_full: bool = False) -> tuple[str, str]:
     """将小尺寸 BWIKI 缩略图升级为高清/原图链接，并返回 (首选URL, 回退URL)。"""
-    raw = str(url or "").strip()
+    raw = first_asset_url(url)
     if not raw:
         return "", ""
     if "/images/zmd/thumb/" in raw:
@@ -589,6 +591,12 @@ def _extract_operator_template_fields(wikitext: str) -> dict[str, str]:
     if current_key is not None and current_key not in fields:
         fields[current_key] = "\n".join(buf).strip()
     return fields
+
+
+def profile_text(value: Any) -> str:
+    """过滤未公布的资料，避免占位内容覆盖其他来源的可靠字段。"""
+    text = str(value or "").strip()
+    return "" if re.fullmatch(r"(?:[?？\s]+|待补(?:充|全)?|暂无|潜能\s*[1-5])", text) else text
 
 
 def parse_bwiki_operator_wikitext(wikitext: str) -> dict[str, Any]:
@@ -1073,106 +1081,43 @@ def _download_image_png(
     url: str,
     dest_path: Path,
     *,
-    fallback_url: str = "",
     referer: str = BWIKI_REFERER,
     proxy: str | None = None,
     timeout: float = 12.0,
     force: bool = False,
     trim_alpha: bool = False,
 ) -> bool:
-    if not url and not fallback_url:
+    if not url:
         return False
     if not force and dest_path.is_file() and dest_path.stat().st_size > 0:
         return True
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    opener = build_opener(proxy)
-    for candidate in [u for u in (url, fallback_url) if u]:
-        try:
-            req = urllib.request.Request(
-                candidate,
-                headers={"User-Agent": DEFAULT_UA, "Referer": referer or _asset_referer(candidate)},
-            )
-            for attempt in range(2):
-                try:
-                    with opener.open(req, timeout=timeout) as resp:
-                        raw = resp.read()
-                    break
-                except Exception as exc:
-                    if attempt or not is_retryable_http_error(exc):
-                        raise
-                    time.sleep(1.5)
-            tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
-            from PIL import Image
-
-            with Image.open(io.BytesIO(raw)) as im:
-                if trim_alpha:
-                    im = trim_transparent_image(im)
-                if im.mode not in ("RGB", "RGBA"):
-                    im = im.convert("RGBA")
-                im.save(tmp_path, format="PNG")
-            tmp_path.replace(dest_path)
-            if dest_path.is_file() and dest_path.stat().st_size > 0:
-                return True
-        except Exception:
-            continue
-    return False
-
-
-def _localize_asset(
-    url: str,
-    rel_path: str,
-    game_paths: GameRuntimePaths | None,
-    *,
-    prefer_full: bool = False,
-    proxy: str | None = None,
-    url_manifest: dict[str, str] | None = None,
-    failed_urls: set[str] | None = None,
-    redownload_if_untracked: bool | None = None,
-) -> str:
-    if not url or game_paths is None:
-        return ""
-    primary, fallback = _upgrade_bwiki_thumb_url(url, prefer_full=prefer_full)
-    dest = game_paths.data_dir / rel_path
-    existing_ok = dest.is_file() and dest.stat().st_size > 0
-    if failed_urls is not None and primary in failed_urls:
-        return rel_path if existing_ok else ""
-    manifest_path = game_paths.assets_dir / ".url_manifest.json"
-    local_manifest = url_manifest if url_manifest is not None else load_url_manifest(manifest_path)
-    if redownload_if_untracked is None:
-        redownload_if_untracked = rel_path.endswith(("/portrait.png", "/stand.png"))
-    need_download = should_redownload_asset(
-        dest,
-        primary,
-        local_manifest,
-        rel_path,
-        redownload_if_untracked=redownload_if_untracked,
-    )
-    if not need_download and existing_ok:
-        seed_url_manifest_entry(local_manifest, rel_path, primary)
-        if url_manifest is None:
-            save_url_manifest(manifest_path, local_manifest)
-        return rel_path
-    ok = _download_image_png(
-        primary,
-        dest,
-        fallback_url=fallback if fallback != primary else "",
-        referer=_asset_referer(primary),
-        proxy=proxy,
-        force=need_download,
-    )
-    if ok:
-        update_url_manifest_entry(
-            None if url_manifest is not None else manifest_path,
-            local_manifest,
-            rel_path,
-            primary,
+    try:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        opener = build_opener(proxy)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": DEFAULT_UA, "Referer": referer or _asset_referer(url)},
         )
-        return rel_path
-    if failed_urls is not None:
-        failed_urls.add(primary)
-    if existing_ok:
-        return rel_path
-    return ""
+        for attempt in range(2):
+            try:
+                with opener.open(req, timeout=timeout) as resp:
+                    raw = resp.read()
+                break
+            except Exception as exc:
+                if attempt or not is_retryable_http_error(exc):
+                    raise
+                time.sleep(1.5)
+        from PIL import Image
+
+        with Image.open(io.BytesIO(raw)) as im:
+            if trim_alpha:
+                im = trim_transparent_image(im)
+            if im.mode not in ("RGB", "RGBA"):
+                im = im.convert("RGBA")
+            with staging_file(dest_path) as tmp_path:
+                im.save(tmp_path, format="PNG")
+        return True
+    except Exception:
+        return False
 
 
 def _infer_material_rarity(name: str) -> int:
@@ -1471,7 +1416,7 @@ def assemble_endfield_character(
     """零 Token 合并 Layer A (BWIKI) + Layer B (Prydwen) 数据为终末地标准 JSON 与 KB Markdown。"""
     bwiki_detail = bwiki_detail if isinstance(bwiki_detail, dict) else {}
     prydwen_data = prydwen_data if isinstance(prydwen_data, dict) else {}
-    fallback_urls: dict[str, str] = {}
+    fallbacks: list[tuple[dict, str, str, list[str], str]] = []
     localizer = AssetLocalizer(
         game_paths,
         url_manifest=url_manifest,
@@ -1479,7 +1424,6 @@ def assemble_endfield_character(
         download_fn=lambda u, d, force=False: _download_image_png(
             u,
             d,
-            fallback_url=fallback_urls.get(u, ""),
             referer=_asset_referer(u),
             proxy=proxy,
             force=force,
@@ -1494,14 +1438,17 @@ def assemble_endfield_character(
         rel_path: str,
         *,
         prefer_full: bool = False,
+        alternatives: Sequence[str] = (),
         redownload_if_untracked: bool | None = None,
     ) -> None:
         if not raw_url or game_paths is None:
             target[field_key] = ""
             return
         primary, fallback = _upgrade_bwiki_thumb_url(raw_url, prefer_full=prefer_full)
-        if fallback and fallback != primary:
-            fallback_urls[primary] = fallback
+        # 立绘优先尝试所有同角色高清来源，最后才回退 BWIKI 小图。
+        choices = list(dict.fromkeys(u for u in (*alternatives, fallback) if u and u != primary))
+        if choices:
+            fallbacks.append((target, field_key, primary, choices, rel_path))
         localizer.bind(
             target,
             field_key,
@@ -1513,7 +1460,7 @@ def assemble_endfield_character(
     char_name = clean_cjk_name(catalog_op.get("name") or bwiki_detail.get("name") or "")
     if bwiki_detail.get("name") and clean_cjk_name(bwiki_detail["name"]) != char_name:
         raise ValueError("终末地干员资料与目录名称不一致")
-    sname = re.sub(r'[\\/:*?"<>|]+', "_", char_name).strip()
+    sname = safe_filename(char_name)
     p_char = prydwen_data.get("character")
     if not isinstance(p_char, dict):
         p_char = {}
@@ -1568,11 +1515,14 @@ def assemble_endfield_character(
 
     # 整身立绘优先于头像。CEP 提供高清透明图，缺页或解码失败时保留 Prydwen 原图回退。
     prydwen_portrait = str(p_char.get("fullImageUrl") or "")
-    portrait_url = imgs.get("portrait_url") or imgs.get("cep_portrait_url") or prydwen_portrait
+    portraits = [u for url in (imgs.get("portrait_url"), imgs.get("cep_portrait_url"), prydwen_portrait)
+                 if (u := first_asset_url(url))]
+    portrait_url = portraits[0] if portraits else ""
     avatar_url = catalog_op.get("icon_url") or str(p_char.get("thumbnailUrl") or "") or portrait_url
 
     char_assets: dict[str, Any] = {}
-    _bind_asset(char_assets, "portrait_local", portrait_url, f"assets/chars/{sname}/portrait.png", prefer_full=True)
+    _bind_asset(char_assets, "portrait_local", portrait_url, f"assets/chars/{sname}/portrait.png",
+                prefer_full=True, alternatives=portraits[1:])
     _bind_asset(char_assets, "avatar_local", avatar_url, f"assets/chars/{sname}/avatar.png")
 
     for kind, field, label, prefix in (
@@ -1589,12 +1539,12 @@ def assemble_endfield_character(
     by_idx = {p["node_num"]: p for p in bwiki_detail.get("potentials") or [] if p.get("node_num")}
     for idx in range(1, 6):
         src = by_idx.get(idx, {})
-        title = src.get("title") or ""
-        if not title or title == f"潜能 {idx}" or re.fullmatch(r"[?？]+", title):
+        title = profile_text(src.get("title"))
+        if not title:
             continue
         node: dict[str, Any] = {
             "node": f"{idx}潜", "node_num": idx, "title": title,
-            "summary": src.get("summary") or "", "recommended": False,
+            "summary": profile_text(src.get("summary")), "recommended": False,
         }
         _bind_asset(node, "icon_local", src.get("image_url", ""), f"assets/chars/{sname}/potential_{idx}.png")
         _bind_asset(
@@ -1604,7 +1554,11 @@ def assemble_endfield_character(
         potentials.append(node)
     calcs = prydwen_data.get("dupeCalcs")
     potential_summary = _potential_comparison(calcs, potentials) if isinstance(calcs, dict) and len(potentials) == 5 else ""
-    pending_fifth = bwiki_detail.get("cep_pending_potential") == 5 and len(potentials) == 4
+    pending_fifth = (
+        char_name == "管理员" and bwiki_detail.get("operator_id") == "chr_9000_endmin"
+        and bwiki_detail.get("cep_pending_potential") == 5 and "CEP" in (bwiki_detail.get("profile_sources") or [])
+        and {p["node_num"] for p in potentials if p["summary"]} == {1, 2, 3, 4} and len(potentials) == 4
+    )
     if pending_fifth:
         potential_summary = "图鉴暂未公开管理员第 5 潜的名称与效果，以下列出已公开的 4 项。"
 
@@ -1814,7 +1768,7 @@ def assemble_endfield_character(
             gs_item: dict[str, Any] = {
                 "name": zh_set,
                 "tag": tag_txt,
-                "three_pc": eff_zh or "匹配干员核心输出/辅助循环的 3 件套方案。",
+                "three_pc": eff_zh,
                 "icon_local": "",
             }
             _bind_asset(
@@ -1863,7 +1817,7 @@ def assemble_endfield_character(
             if not slug_or_name:
                 continue
             info = _resolve_operator_info(slug_or_name, dicts, global_chars_by_slug, terms)
-            m_sname = re.sub(r'[\\/:*?"<>|]+', "_", info["name"]).strip()
+            m_sname = safe_filename(info["name"])
             wp_zh = ""
             if wp_en:
                 mapped_wp = (dicts.get("wp_en_to_zh") or {}).get(norm_token(wp_en), "")
@@ -1974,10 +1928,18 @@ def assemble_endfield_character(
     )
 
     localizer.flush(save_manifest=(url_manifest is None))
-    if game_paths and not char_assets.get("portrait_local") and prydwen_portrait and prydwen_portrait != portrait_url:
-        # 回退图用自己的 URL 指纹，确保下次同步能重试高清源。
-        _bind_asset(char_assets, "portrait_local", prydwen_portrait, f"assets/chars/{sname}/portrait.png")
+    # 立绘和头像可能共用同一 URL。按本轮实际失败的目标回退，避免缩略图覆盖已成功的原图。
+    while fallbacks:
+        remaining = []
+        for target, field, primary, choices, rel_path in fallbacks:
+            if (rel_path, primary) not in localizer.failed_jobs:
+                continue
+            url, *rest = choices
+            localizer.bind(target, field, url, rel_path, redownload_if_untracked=True)
+            if rest:
+                remaining.append((target, field, url, rest, rel_path))
         localizer.flush(save_manifest=(url_manifest is None))
+        fallbacks = remaining
 
     profile_sources = list(bwiki_detail.get("profile_sources") or (["BWIKI"] if bwiki_detail else []))
     if prydwen_data:
@@ -2033,14 +1995,14 @@ def assemble_endfield_character(
             "combo_trigger": bwiki_detail.get("combo_trigger") or "",
         },
         "graduation_stats": {
-            "note": "展示 90 级满突破基础面板与推荐主副能力方向。",
+            "note": "90 级满突破基础面板。" if grad_items else "",
             "items": grad_items,
         },
         "gear": {
             "sets": gear_sets,
             "pieces": gear_pieces,
             "stat_focus": stat_focus,
-            "note": "装备推荐按 3 件同套组触发核心效果并搭配最佳散件属性。",
+            "note": "3 件同套组可触发套装效果。" if gear_sets else "",
         },
         "teams": {
             "general_note": "",
@@ -2082,11 +2044,19 @@ def build_endfield_kb_markdown(card_json: dict[str, Any]) -> str:
         gain = f"（{p['gain_text']}）" if p.get("gain_text") else ""
         lines.append(f"- **{p.get('node')} · {p.get('title')}**{rec}{gain}：{p.get('summary', '')}")
 
-    lines.extend(["", "## 武器与基质推荐", f"- 推荐顺序：{wp.get('order_text', '')}", f"- {wp.get('essence_guide', '')}"])
+    if wp.get("items") or wp.get("essence_guide"):
+        lines.extend(["", "## 武器与基质推荐"])
+        if wp.get("order_text"):
+            lines.append(f"- 推荐顺序：{wp['order_text']}")
+        if wp.get("essence_guide"):
+            lines.append(f"- {wp['essence_guide']}")
     for w in wp.get("items") or []:
         lines.append(f"- **{w.get('name')}**（{w.get('tier', '')}）：{w.get('main_stat', '')} | {w.get('note', '')}")
 
-    lines.extend(["", "## 技能与天赋", f"- 加点优先级：{sk.get('priority_text', '')}"])
+    if any(sk.get(k) for k in ("priority_text", "priority", "talents", "combo_trigger")):
+        lines.extend(["", "## 技能与天赋"])
+        if sk.get("priority_text"):
+            lines.append(f"- 加点优先级：{sk['priority_text']}")
     for skill in sk.get("priority") or []:
         if skill.get("name") and skill["name"] != skill.get("slot"):
             lines.append(f"- {skill['slot']} · {skill['name']}")
@@ -2095,13 +2065,15 @@ def build_endfield_kb_markdown(card_json: dict[str, Any]) -> str:
     for tl in sk.get("talents") or []:
         lines.append(f"- 天赋 **{tl.get('name')}**：{tl.get('summary', '')}")
 
-    lines.extend(["", "## 装备套装与词条"])
+    if gr.get("sets") or gr.get("stat_focus"):
+        lines.extend(["", "## 装备套装与词条"])
     for gs in gr.get("sets") or []:
         lines.append(f"- **{gs.get('name')}**（{gs.get('tag', '')}）：{gs.get('three_pc', '')}")
     if gr.get("stat_focus"):
         lines.append("- 首选装备与武器词条：" + " · ".join(gr["stat_focus"]))
 
-    lines.extend(["", "## 4 人连携配队"])
+    if tm.get("items"):
+        lines.extend(["", "## 4 人连携配队"])
     for t in tm.get("items") or []:
         lines.append(f"- **{t.get('name')}**（{t.get('tag', '')}）：{t.get('note', '')}")
 

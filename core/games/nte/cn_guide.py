@@ -135,7 +135,8 @@ def _validate(plan: dict, entry: dict, profile: dict, catalog: dict) -> None:
                 or type(arc["attack"]) is not int or not 0 < arc["attack"] < 10000
                 or not _text(arc["stat"], 20) or not _text(arc["note"])
                 or ("image" in arc and not re.fullmatch(r"Fork_[a-zA-Z0-9_]+\.png", arc["image"]))
-                or ("station" in arc and not _text(arc["station"], 28))):
+                or ("station" in arc and (not _text(arc["station"], 28)
+                                         or "/" in arc["station"] or arc["station"] in {".", ".."}))):
             raise ValueError("弧盘数据无效")
     video = plan["arc_video"]
     if (not re.fullmatch(r"BV[A-Za-z0-9]{10}", video["id"]) or not _text(video["author"], 24)
@@ -244,13 +245,13 @@ def _references(plan: dict) -> list[dict]:
         {"label": f"异环战力云 V{plan['benchmark']['version']} · 单项觉醒模拟", "url": _CALCULATOR},
         {"label": f"{video['author']} · 弧盘对比",
          "url": f"https://www.bilibili.com/video/{video['id']}/?t={video['second']}"},
-        {"label": "异环信息站 · 角色档案", "url": f"{STATION}/{quote(plan['name'])}"},
+        {"label": "异环信息站 · 角色档案", "url": f"{STATION}/{quote(plan['name'], safe='')}"},
         {"label": "Everness · 角色图鉴", "url": f"{everness.SITE}/zh-Hans/espers/{plan['everness_id']}"},
         {"label": "Everness · 空幕卡带", "url": f"{everness.SITE}/zh-Hans/modules"},
     ]
     for arc in plan["arcs"]:
         if arc.get("station"):
-            refs.append({"label": f"异环信息站 · {arc['name']}", "url": f"{STATION}/{quote(arc['station'])}"})
+            refs.append({"label": f"异环信息站 · {arc['name']}", "url": f"{STATION}/{quote(arc['station'], safe='')}"})
     for article in plan["articles"]:
         refs.append({"label": f"TapTap {article['author']} · {article['usage']}",
                      "url": "https://www.taptap.cn/moment/" + article["id"]})

@@ -14,7 +14,7 @@ from typing import Any
 
 from ...dict_cache import is_retryable_http_error, load_cached_dict, save_cached_dict
 from ...quality import has_cjk
-from .sources import _extract_rsc_payload_text, clean_html_text, http_get_text
+from .sources import _extract_rsc_payload_text, clean_html_text, http_get_text, profile_text
 
 CEP_HOST = "https://end.canmoe.com"
 CEP_INDEX = f"{CEP_HOST}/zh-CN/wiki/characters"
@@ -51,10 +51,19 @@ def parse_cep_index(page: str) -> dict[str, str]:
     """仅信任简中站干员目录的 JSON-LD，重名不猜测。"""
     index: dict[str, set[str]] = {}
     for payload in re.findall(r'<script\b[^>]*type="application/ld\+json"[^>]*>(.*?)</script>', page, re.S):
-        for node in json.loads(payload).get("@graph", []):
-            for item in node.get("mainEntity", {}).get("itemListElement", []):
-                match = re.fullmatch(re.escape(CEP_INDEX) + f"/({_OPERATOR_ID})", item.get("url", ""))
-                name = item.get("name", "").strip()
+        try:
+            root = json.loads(payload)
+        except ValueError:
+            continue
+        for _, node in _records(root):
+            entity = node.get("mainEntity")
+            if not isinstance(entity, dict) or not isinstance(entity.get("itemListElement"), list):
+                continue
+            for item in entity["itemListElement"]:
+                if not isinstance(item, dict):
+                    continue
+                match = re.fullmatch(re.escape(CEP_INDEX) + f"/({_OPERATOR_ID})", str(item.get("url") or ""))
+                name = str(item.get("name") or "").strip()
                 if match and has_cjk(name):
                     index.setdefault(name, set()).add(match[1])
     return {name: next(iter(ids)) for name, ids in index.items() if len(ids) == 1}
@@ -133,12 +142,14 @@ def _materials(
                     continue
                 names[code] = label
                 icons[label] = f"{CEP_HOST}/images/items/{icon}.avif"
-                if item.get("rarity") in (1, 2, 3, 4, 5, 6):
+                if type(item.get("rarity")) is int and 1 <= item["rarity"] <= 6:
                     rarities[label] = item["rarity"]
             row = record.get("materials")
-            if stage in {"1", "2", "3", "4"} and isinstance(row, list) and row and isinstance(row[0], dict):
-                if row[0].get("itemId", "").startswith("item_char_break_stage_"):
-                    promotions[stage] = [(v.get("itemId"), v.get("count")) for v in row] if stage not in promotions else []
+            if (stage in {"1", "2", "3", "4"} and isinstance(row, list)
+                    and any(isinstance(v, dict) and str(v.get("itemId")).startswith("item_char_break_stage_")
+                            for v in row)):
+                valid = stage not in promotions and all(isinstance(v, dict) for v in row)
+                promotions[stage] = [(v.get("itemId"), v.get("count")) for v in row] if valid else []
             skill = record.get("skillId", "")
             if not skill.startswith(operator_id + "_"):
                 continue
@@ -199,7 +210,7 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
             if (endmin and section == "potentials" and re.fullmatch(r"潜能等级\s*5", label)
                     and title_text == desc == "？？？"):
                 pending_fifth = True
-            if not has_cjk(title_text):
+            if not has_cjk(title_text) or not profile_text(title_text):
                 continue
             if section == "skills" and label in _SLOTS:
                 slot = _SLOTS[label]
@@ -231,7 +242,7 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
         "tags": list(dict.fromkeys(tags)), "talents": list(talents.values()),
         "potentials": list(potentials.values()), "material_counts": materials,
         **({"cep_pending_potential": 5} if pending_fifth and potentials.keys() == {1, 2, 3, 4}
-           and all(p["summary"] for p in potentials.values()) else {}),
+           and all(profile_text(p["summary"]) for p in potentials.values()) else {}),
         "material_rarities": rarities,
         "images": {"skill_icons": icons, "item_icons": item_icons, "cep_portrait_url": portrait},
     }
@@ -299,15 +310,24 @@ def supplement_operator(
         if title and title != terms.get("skills", {}).get(slot):
             skills[slot] = title
     result["skills_by_slot"] = skills
+    talents = {t["name"]: t for t in profile.get("talents", [])}
+    for talent in bwiki.get("talents", []):
+        title = profile_text(talent.get("name"))
+        if title and (profile_text(talent.get("summary")) or title not in talents):
+            talents[title] = talent
+    result["talents"] = list(talents.values())
     potentials = {p["node_num"]: p.copy() for p in profile.get("potentials", [])}
     for p in bwiki.get("potentials", []):
         idx = p["node_num"]
+        title, summary = profile_text(p.get("title")), profile_text(p.get("summary"))
+        if idx == 5 and result.get("cep_pending_potential") == 5:
+            if not (title and summary):
+                continue
+            result.pop("cep_pending_potential")
         node = potentials.setdefault(idx, {"node_num": idx})
-        if p.get("title") and p["title"] != f"潜能 {idx}":
-            node["title"] = p["title"]
-        if p.get("summary"):
-            node["summary"] = p["summary"]
+        if title:
+            node["title"] = title
+        if summary:
+            node["summary"] = summary
     result["potentials"] = list(potentials.values())
-    if potentials.get(5, {}).get("title") and potentials[5].get("summary"):
-        result.pop("cep_pending_potential", None)
     return result

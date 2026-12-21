@@ -107,7 +107,9 @@ class TestZzzProfile(unittest.TestCase):
         card, md = sources.assemble_zzz_character(self.agent, detail, {}, {}, {}, self.terms)
         self.assertNotIn("hoyowiki_materials_partial", card["meta"])
         self.assertIn("高维数据 × 60", md)
-        self.assertFalse(ZzzAdapter().needs_profile_update(card))
+        # 材料已完备，但无加点和配队依据，仍是待补攻略。
+        self.assertTrue(card["meta"]["guide_pending"])
+        self.assertTrue(ZzzAdapter().needs_profile_update(card))
         with mock.patch.object(sources, "http_get_json", side_effect=[zh, ValueError("unavailable")]):
             incomplete = sources.fetch_hoyowiki_agent_detail("1229", materials_by_ep_id=mats)
         partial, md = sources.assemble_zzz_character(self.agent, incomplete, {}, {}, {}, self.terms)
@@ -137,6 +139,33 @@ class TestZzzProfile(unittest.TestCase):
         self.assertEqual(get.call_count, 1)
         self.assertEqual({m["name"]: m["count"] for m in complete["skill_materials"]},
                          {"丁尼": 1905000, "基础以太芯片": 15, "高维数据": 60})
+
+    def test_conflicting_costs_and_unrelated_rows_cannot_clear_partial_status(self):
+        def parse(skills):
+            page = _page("知更鸟", _module("代理人技能", "agent_talent", skills))
+            return sources.parse_hoyowiki_agent_detail(page)
+
+        zh = parse([
+            {"title": "普通攻击", "materials": [{"name": "丁尼", "amount": 10}, "broken"]},
+            {"title": "闪避", "materials": [{"name": "丁尼", "amount": 10}]},
+        ])
+        self.assertIn("active", zh["incomplete_material_groups"])
+        for en_rows in (
+            [{"name": "丁尼", "amount": 20}, {"name": "芯片", "amount": 5}],
+            [{"name": "芯片", "amount": 5}],
+        ):
+            merged = deepcopy(zh)
+            en = parse([{"title": "普通攻击", "materials": en_rows}])
+            sources._merge_bilingual_materials(merged, en)
+            self.assertIn("active", merged["incomplete_material_groups"])
+            self.assertEqual(merged["skill_material_groups"]["active"]["丁尼"]["count"], 30)
+
+    def test_bwiki_checks_response_identity_before_using_fallback(self):
+        with mock.patch.object(sources, "wait_bwiki_slot"):
+            for title, expected in (("知更鸟", "阵营名"), ("星见雅", ""), ("", "")):
+                fake = {"parse": {"wikitext": {"*": "|阵营=阵营名"}, "title": title}}
+                with mock.patch.object(sources, "http_get_json", return_value=fake):
+                    self.assertEqual(sources.fetch_bwiki_agent_fallback("知更鸟").get("faction", ""), expected)
 
     def test_core_skill_enhancement_is_not_another_active_attack(self):
         zh = _page("狛野真斗", _module("代理人技能", "agent_talent", [
@@ -305,7 +334,7 @@ class TestZzzProfile(unittest.TestCase):
         data["meta"]["schema_version"] = sources.SCHEMA_VERSION
         self.assertFalse(adapter.needs_profile_update(data))
         with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "card.json"
+            path = Path(tmp) / "知更鸟.json"
             path.write_text(json.dumps(data), encoding="utf-8")
             self.assertTrue(is_zzz_char_missing_data(path, "old"))
             nodes[4]["icon_local"] = "icon.png"

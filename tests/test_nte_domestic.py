@@ -87,6 +87,22 @@ class TestNteDomestic(unittest.TestCase):
         self.assertFalse(released_characters(future, NOTICE, NOW))
         self.assertEqual(released_characters(future, NOTICE, datetime(2027, 1, 7, 2, tzinfo=timezone.utc))[0]["name"], "妮夏")
 
+    def test_year_rollover_delay_scope_and_version_notice_priority(self):
+        later = datetime(2027, 3, 1, tzinfo=timezone.utc)
+        for posted, date in (("20261130", "1月2日"), ("20261229", "2月1日")):
+            page = ARTICLE.replace("12月17日版本更新后", date + "10:00")
+            rows = released_characters(page, NOTICE.replace("20261216", posted), later)
+            self.assertTrue(rows[0]["start"].startswith("2027-"))
+        index = INDEX + "".join(
+            f'<a href="{NEWS}202612{day}/1.html"><h2>《异环》12月{day}日停服维护公告</h2></a>'
+            for day in (18, 19)
+        ) + f'<a href="{NEWS}20261219/2.html"><h2>延迟开服公告</h2></a>'
+        http = Mock(side_effect=lambda url, **kw: {NEWS + "index.html": index, NOTICE: ARTICLE}.get(url, ""))
+        args = dict(proxy=None, cache=self.cache / "cn_releases.json", timeout=1)
+        self.assertEqual(fetch_cn_releases(http, **args, now=NOW + timedelta(days=2)),
+                         released_characters(ARTICLE, NOTICE, NOW))
+        self.assertEqual(http.call_count, 3)
+
     def test_only_verified_releases_persist_and_no_network_on_other_hosts(self):
         http = Mock(side_effect=lambda url, **kw: {NEWS + "index.html": INDEX, NOTICE: ARTICLE}[url])
         args = dict(proxy=None, cache=self.cache / "cn_releases.json", now=NOW, timeout=1)
@@ -200,6 +216,21 @@ class TestNteDomestic(unittest.TestCase):
             self.assertNotIn("技能加点", text)
         detail["character"].pop("is_upcoming")
         self.assertFalse(self._sync_profile(detail)[0]["arcs"]["items"])
+        for catalog in ([{"slug": "nitsa"}], [{"slug": "nitsa", "is_upcoming": None}]):
+            card, _ = self._sync_profile(detail, catalog)
+            self.assertFalse(card["arcs"]["items"])
+            self.assertTrue(self.game.block_incomplete_push(card))
+        card.update(arcs={}, graduation_stats={}, teams={})
+        self.assertIn("妮夏", create_jinja_env().get_template("card_nte.html").render(**card))
+
+    def test_complete_profile_without_guide_is_blocked_even_without_pending_marker(self):
+        card, _ = self._sync_profile({}, [])
+        self.assertFalse(adapter._profile_gaps(card))
+        card["meta"].pop("guide_pending")
+        card["meta"].pop("cn_notice")
+        self.assertFalse(card["meta"]["degraded"])
+        self.assertTrue(self.game.block_incomplete_push(card))
+        self.assertEqual(self.game.check_guide_readiness(card).missing_fields, ["arcs", "cartridges", "teams"])
 
     def test_profile_becomes_a_guide_only_with_a_full_team_and_comparison(self):
         detail = {
@@ -224,6 +255,7 @@ class TestNteDomestic(unittest.TestCase):
         guide, md = self._sync_profile(detail, catalog)
         self.assertFalse(self.game.needs_profile_update(guide))
         self.assertTrue(self.game.check_guide_readiness(guide).ready)
+        self.assertFalse(self.game.block_incomplete_push(guide))
         self.assertNotIn("国服角色档案", md)
         self.assertFalse(card_regressions(partial, guide, game_id="nte"))
         self.assertIn("coverage_lost:guide", card_regressions(guide, unmeasured, game_id="nte"))
@@ -242,12 +274,17 @@ class TestNteDomestic(unittest.TestCase):
 
         def sync(_adapter, names, **kwargs):
             self.assertEqual(names, ["妮夏"])
+            card["meta"]["fetched_at"] = str(int(card["meta"].get("fetched_at", "0")) + 1)
+            card["meta"]["catalog_update_at"] = catalog_version
             jp.write_text(json.dumps(card), encoding="utf-8")
             (self.paths.cards_dir / "妮夏.png").write_bytes(b"fixture")
             return {"returncode": 0}
 
         sched = UpdateScheduler(runtime_paths=self.root, adapters=[self.game], push_state=state, sync_executor=sync)
+        catalog_version = ""
         def run(item, day):
+            nonlocal catalog_version
+            catalog_version = item.update_at if item else ""
             entries = [initial, item] if item else [initial]
             with patch.object(self.game, "probe_catalog", return_value=entries):
                 return sched.run_game_cycle(self.game, now=NOW + timedelta(days=day), push_readiness_required=False)

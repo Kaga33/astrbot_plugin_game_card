@@ -53,15 +53,16 @@ def _sample_ww_char(complete: bool = True) -> dict:
             "camp_icon_local": "",
             "resonance_chains": [
                 {
-                    "node": "1链",
-                    "node_num": 1,
-                    "title": "节点1",
+                    "node": f"{i}链",
+                    "node_num": i,
+                    "title": f"节点{i}",
                     "summary": "示例",
                     "recommended": True,
                     "icon_local": "",
                 }
+                for i in range(1, 7)
             ],
-            "chain_summary": "0链核心机制完整。",
+            "chain_summary": "样本共鸣链说明",
         },
         "weapons": {
             "order_text": "赫奕流明 > 千古洑流",
@@ -98,7 +99,7 @@ def _sample_ww_char(complete: bool = True) -> dict:
             "main_echo": {"name": "燎照之骑", "cost": 4, "tier": "怒涛级", "note": "热熔加成", "icon_local": ""} if complete else {"name": ""},
             "cost_plan": "43311",
             "cost_slots": [4, 3, 3, 1, 1],
-            "cost_note": "毕业：43311",
+            "cost_note": "组合 43311",
             "main_stats": [{"cost": "4C", "stat": "暴击/暴伤"}] if complete else [],
             "sub_stats": ["双暴", "攻击"],
         },

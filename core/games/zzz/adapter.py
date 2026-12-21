@@ -14,7 +14,7 @@ from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, GameRuntimePaths, get_runtime_paths
-from ...quality import detect_english_leak, evaluate_card_quality
+from ...quality import detect_english_leak, evaluate_card_quality, has_profile_mismatch
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -35,6 +35,8 @@ from .sources import (
     fetch_obc_profile,
     fetch_prydwen_catalog_slugs,
     fetch_prydwen_character,
+    full_team,
+    guide_gaps,
     load_i18n_terms,
     merge_obc_profile,
     norm_token,
@@ -42,11 +44,48 @@ from .sources import (
 )
 
 
+def _legacy_recommendations(data: dict[str, Any]) -> bool:
+    """旧版会给未提供加点的角色按固定顺序填等级，并按角色等级猜音擎等级。"""
+    meta = data.get("meta") or {}
+    if meta.get("zzz_guide_version") or meta.get("overrides_applied"):
+        return False
+    skills = data.get("skills") or {}
+    character = data.get("character") or {}
+    return bool(
+        str(character.get("mindscape_summary") or "").startswith("推荐关键影画：")
+        or any(isinstance(g, dict) and g.get("label") == "初始双暴面板"
+               for g in (data.get("graduation_stats") or {}).get("items") or [])
+        or skills.get("priority_text") or any(
+            isinstance(s, dict) and (s.get("rank") or s.get("level_target"))
+            for s in skills.get("priority") or []
+        ) or any(
+            isinstance(w, dict) and w.get("rarity_grade")
+            for w in (data.get("w_engines") or {}).get("items") or []
+        )
+    )
+
+
+def _refresh_override_status(card: dict[str, Any]) -> None:
+    """覆盖后从编辑过的字段重算，不继承合并前的质量结论。"""
+    meta = card.setdefault("meta", {})
+    meta.pop("degraded", None)
+    meta.pop("quality_issues", None)
+    if guide_gaps(card):
+        meta["guide_pending"] = True
+    else:
+        meta.pop("guide_pending", None)
+    issues = evaluate_card_quality("zzz", card)
+    meta["quality_issues"] = issues
+    meta["degraded"] = bool(issues)
+
+
 def _has_profile_gaps(data: dict[str, Any], *, check_icons: bool = False) -> bool:
     """资料缺口与样式过期分开判断。没有独立影画背景也能使用现有角色资料。"""
     meta = data.get("meta") or {}
     ch = data.get("character") or {}
     nodes = ch.get("mindscapes") or []
+    if _legacy_recommendations(data) or (meta.get("zzz_guide_version") and guide_gaps(data)):
+        return True
     if meta.get("hoyowiki_materials_pending") or meta.get("hoyowiki_materials_partial") or meta.get("guide_pending"):
         return True
     # v2 按稀有度预填影画建议，即使六个标题齐全，也没有按角色核实收益与核心技消耗。
@@ -84,6 +123,8 @@ def is_zzz_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
         data = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception:
         return True
+    if not isinstance(data, dict) or has_profile_mismatch("zzz", data, file_stem=json_path.stem):
+        return True
     meta = data.get("meta") or {}
     if meta.get("template_hash") != expected_template_hash or _has_profile_gaps(data, check_icons=True):
         return True
@@ -120,10 +161,45 @@ class ZzzAdapter(BaseGameAdapter):
     def prepare_render_context(
         self, render_ctx: dict[str, Any], *, game_paths: GameRuntimePaths | None = None,
     ) -> dict[str, Any]:
-        """离线重绘旧卡时仅翻译展示用的词条，原 JSON 留给后续资料补齐判断。"""
+        """旧卡重绘隐藏无法核实的推荐，保留原 JSON 供后续资料补齐。"""
         render_ctx = super().prepare_render_context(render_ctx, game_paths=game_paths)
-        if (render_ctx.get("meta") or {}).get("schema_version") != SCHEMA_VERSION:
+        legacy = _legacy_recommendations(render_ctx)
+        translate_legacy = legacy or (render_ctx.get("meta") or {}).get("schema_version") != SCHEMA_VERSION
+        if translate_legacy:
             render_ctx = deepcopy(render_ctx)
+        if legacy:
+            render_ctx.setdefault("meta", {})["guide_pending"] = True
+            skills = render_ctx.get("skills") or {}
+            skills["priority_text"] = ""
+            for item in skills.get("priority") or []:
+                if isinstance(item, dict):
+                    item.update(rank=None, level_target="")
+            for weapon in (render_ctx.get("w_engines") or {}).get("items") or []:
+                if isinstance(weapon, dict):
+                    weapon.update(rarity=0, rarity_grade="", tier="")
+            for bangboo in (render_ctx.get("bangboos") or {}).get("items") or []:
+                if isinstance(bangboo, dict):
+                    bangboo["rarity"] = ""
+            stats = render_ctx.get("graduation_stats") or {}
+            if stats.get("items"):
+                stats["items"] = [g for g in stats["items"] if isinstance(g, dict) and g.get("label") != "初始双暴面板"
+                                  and g.get("value") != "-"]
+                stats["base_only"] = all(g.get("sub") == "满级突破基础白值" for g in stats["items"])
+            character = render_ctx.get("character") or {}
+            teams = render_ctx.get("teams") or {}
+            if teams.get("items"):
+                teams["items"] = [t for t in teams["items"] if isinstance(t, dict)
+                                  and full_team(t.get("members"), character.get("name"))]
+                for team in teams["items"]:
+                    if detect_english_leak(team.get("note")):
+                        team["note"] = ""
+            character.update(rarity=0, rarity_grade="")
+            if str(character.get("mindscape_summary") or "").startswith("推荐关键影画："):
+                character["mindscape_summary"] = ""
+                for node in character.get("mindscapes") or []:
+                    if isinstance(node, dict):
+                        node["recommended"] = False
+        if translate_legacy:
             terms = load_i18n_terms()
 
             def translate(value: Any) -> Any:
@@ -159,7 +235,7 @@ class ZzzAdapter(BaseGameAdapter):
                     entry_id=str(agent.get("content_id") or ""),
                     name=str(agent.get("name") or ""),
                     update_at=str(agent.get("update_at") or ""),
-                    rarity=int(agent.get("rarity") or 5),
+                    rarity=int(agent.get("rarity") or 0),
                     element=str(agent.get("element") or ""),
                     icon_url=str(agent.get("icon_url") or ""),
                     raw=agent,
@@ -169,24 +245,18 @@ class ZzzAdapter(BaseGameAdapter):
             raise RuntimeError("米游社观测枢绝区零代理人目录返回为空，中止本轮探测")
         return entries
 
+    def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
+        return _legacy_recommendations(char_json)
+
+    def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
+        return bool(super().block_incomplete_push(char_json) or self.evaluate_quality(char_json)
+                    or _legacy_recommendations(char_json) or guide_gaps(char_json))
+
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         """校验绝区零音擎、驱动盘与配队核心攻略字段是否就绪。"""
-        missing: list[str] = []
-        if (char_json.get("meta") or {}).get("guide_pending"):
+        missing = guide_gaps(char_json)
+        if (char_json.get("meta") or {}).get("guide_pending") or _legacy_recommendations(char_json):
             missing.append("guide_pending")
-        engines = (char_json.get("w_engines") or {}).get("items") or []
-        if not engines:
-            missing.append("w_engines")
-
-        discs = char_json.get("drive_discs") or {}
-        has_disc = bool((discs.get("four_pc") or []) or (discs.get("main_stats") or []))
-        if not has_disc:
-            missing.append("drive_discs")
-
-        teams = char_json.get("teams") or {}
-        has_team = bool((teams.get("items") or []) or (teams.get("general_note") or "").strip())
-        if not has_team:
-            missing.append("teams")
 
         for issue in self.evaluate_quality(char_json):
             if issue not in missing:
@@ -298,6 +368,7 @@ class ZzzAdapter(BaseGameAdapter):
                 render_page = browser.new_page(
                     viewport={"width": 900, "height": 1200},
                     device_scale_factor=2,
+                    offline=True,
                 )
 
                 for idx, agent in enumerate(targets):
@@ -316,7 +387,9 @@ class ZzzAdapter(BaseGameAdapter):
                                 if (
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
+                                    and str(meta.get("entry_id") or "") == str(agent.get("content_id") or "")
                                     and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not has_profile_mismatch(self.game_id, old, file_stem=sname)
                                     and not _has_profile_gaps(old)
                                     and not self.evaluate_quality(old)
                                 ):
@@ -360,7 +433,7 @@ class ZzzAdapter(BaseGameAdapter):
                             except Exception as e:
                                 print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
 
-                        if ((prydwen_data.get("character") or {}).get("upcoming") is True
+                        if ((not prydwen_data or (prydwen_data.get("character") or {}).get("upcoming") is True)
                                 and not any(m.get("summary") for m in hoyo_detail.get("mindscapes") or [])):
                             try:
                                 extra = fetch_obc_profile(agent, proxy=proxy)
@@ -398,10 +471,8 @@ class ZzzAdapter(BaseGameAdapter):
                             runtime_overrides_dir=root_paths.overrides_dir,
                         )
                         if (char_json.get("meta") or {}).get("overrides_applied"):
+                            _refresh_override_status(char_json)
                             kb_md = build_zzz_kb_markdown(char_json)
-                            issues = self.evaluate_quality(char_json)
-                            char_json.setdefault("meta", {})["quality_issues"] = issues
-                            char_json["meta"]["degraded"] = bool(issues)
 
                         regressions = card_regressions(old_json, char_json, game_id=self.game_id)
                         if regressions:

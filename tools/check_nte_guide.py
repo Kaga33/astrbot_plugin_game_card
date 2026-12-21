@@ -8,12 +8,15 @@ import json
 import re
 from datetime import date, datetime
 from http.client import HTTPException
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from urllib.parse import quote
 
-from core.games.nte import cn_guide
+from core.games.nte import cn_guide, everness
 from core.games.nte.adapter import NteAdapter
 from core.games.nte.domestic import CN_TIME, _NOTICE, released_characters
-from core.games.nte.sources import http_get_text
+from core.games.nte.profile import NteProfiles
+from core.games.nte.sources import http_get_text, load_i18n_terms
 from core.games.nte.station import STATION, parse_station_profile
 
 
@@ -64,8 +67,18 @@ def check(name: str) -> None:
         raise ValueError("阶段一目录尚未确认该角色")
     station = http_get_text(f"{STATION}/{quote(name, safe='')}", max_bytes=4_000_000)
     profile = parse_station_profile(station, name)
+    # 维护者复核只用本次公开响应，不写入插件运行目录或复用其旧缓存。
+    with TemporaryDirectory() as tmp:
+        cache_dir = Path(tmp)
+        everness.enrich_station_profile(profile, load_i18n_terms(), http_get_text, cache_dir=cache_dir, proxy=None)
+        if not profile.get("everness_id") or profile["everness_id"] != plan["everness_id"]:
+            raise ValueError("Everness 无法核实角色 ID")
+        profiles = NteProfiles(cache_dir, http_get_text)
+        profiles.load_roster()
+        for teammate, icon in profiles.teammate_icons().items():
+            catalog[teammate] = {**catalog.get(teammate, {}), "team_icon": icon}
     cn_guide._validate(plan, entry, profile, catalog)
-    print(f"[OK] {name} 的开放公告、档案、测算结构和编队成员匹配")
+    print(f"[OK] {name} 的开放公告、档案、图鉴 ID、测算结构和编队成员匹配")
     checked = date.fromisoformat(plan["checked"])
     for article in plan["articles"]:
         url = "https://www.taptap.cn/moment/" + article["id"]
@@ -83,7 +96,7 @@ def main():
     args = parser.parse_args()
     try:
         check(args.name)
-    except (OSError, HTTPException, ValueError, TypeError, AttributeError, KeyError) as exc:
+    except (OSError, HTTPException, ValueError, TypeError, AttributeError, KeyError, RuntimeError) as exc:
         parser.error(str(exc))
 
 

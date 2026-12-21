@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import io
+import tempfile
+from copy import deepcopy
 import json
 import re
 from collections import OrderedDict
@@ -11,19 +14,21 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+from ...aliases import normalize_key
 from ...dict_cache import (
+    first_asset_url,
+    trim_transparent_image,
     load_url_manifest,
-    save_url_manifest,
-    seed_url_manifest_entry,
     should_redownload_asset,
     update_url_manifest_entry,
 )
 from ...paths import DEFAULT_GAME_ID, GameRuntimePaths, RuntimePaths, get_runtime_paths
-from ...quality import evaluate_card_quality
+from ...quality import evaluate_card_quality, has_profile_mismatch
 
 HOME_URL = "https://wiki.kurobbs.com/mc/home"
 CATALOGUE_API_URL = "https://api.kurobbs.com/wiki/core/catalogue/item/getPage"
 SCHEMA_VERSION = 2
+WW_SOURCE_REVISION = 1
 
 ELEMENT_KEY_MAP = {
     "衍射": "spectro",
@@ -43,24 +48,15 @@ SKILL_ATTR_MAP = {
     "7": "湮灭",
 }
 
-MATERIAL_RARITY_KEYWORDS = [
-    (5, ["全频", "回音", "异构", "忆中沉金", "岁时", "冥扉", "鸢尾", "深洋"]),
-    (4, ["高频", "残响", "极化", "指尖", "选择", "谎言", "碑文", "金羊毛", "海蚀碎晶"]),
-    (3, ["中频", "余音", "活性", "贝币"]),
-    (2, ["低频", "缺损", "惰性"]),
-]
-
+# 保留 core.syncer 兼容导出的变量及三元组结构。技能名只用于定位槽位。
+MATERIAL_RARITY_KEYWORDS: list[tuple[int, list[str]]] = []
 CANONICAL_SKILLS = [
-    ("固有技能", "全解锁", "固有技能"),
-    ("共鸣回路", "Lv.10", "共鸣回路"),
-    ("共鸣解放", "Lv.8~10", "共鸣解放"),
-    ("变奏技能", "Lv.8~10", "变奏技能"),
-    ("共鸣技能", "Lv.6~8", "共鸣技能"),
-    ("常态攻击", "Lv.1~6", "常态攻击"),
+    (name, "", name) for name in ("固有技能", "共鸣回路", "共鸣解放", "变奏技能", "共鸣技能", "常态攻击")
 ]
+_LEGACY_ORDER = "固有技能 > 共鸣回路 > 共鸣解放 > 共鸣技能 > 变奏技能 > 常态攻击"
 
 
-def safe_int(val: Any, default: int = 5) -> int:
+def safe_int(val: Any, default: int = 0) -> int:
     try:
         return int(val)
     except (TypeError, ValueError):
@@ -147,19 +143,9 @@ def html_to_markdown(html: str) -> str:
     return "\n".join(cleaned).strip()
 
 
-def infer_rarity(name: str, default: int = 3) -> int:
-    if any(k in name for k in ("全频", "回音", "异构")):
-        return 5
-    if any(k in name for k in ("高频", "残响", "极化")):
-        return 4
-    if any(k in name for k in ("中频", "余音", "活性")):
-        return 3
-    if any(k in name for k in ("低频", "缺损", "惰性")):
-        return 2
-    for r, kws in MATERIAL_RARITY_KEYWORDS:
-        if any(k in name for k in kws):
-            return r
-    return default
+def parse_rarity(value: Any) -> int:
+    stars = safe_int(value)
+    return stars if not isinstance(value, (bool, float)) and 1 <= stars <= 5 else 0
 
 
 def _resolve_ww_paths(runtime_paths: RuntimePaths | GameRuntimePaths | None) -> GameRuntimePaths:
@@ -176,26 +162,22 @@ def download_image(
     *,
     data_dir: Path | None = None,
 ) -> tuple[str, tuple[int, int] | None]:
+    from PIL import Image
+
+    url = first_asset_url(url)
     if not url:
         return "", None
-    target_path.parent.mkdir(parents=True, exist_ok=True)
     base_dir = Path(data_dir).resolve() if data_dir is not None else get_runtime_paths().for_game(DEFAULT_GAME_ID).data_dir.resolve()
     try:
         rel_key = target_path.resolve().relative_to(base_dir).as_posix()
     except ValueError:
-        rel_key = target_path.name
+        return "", None
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path = base_dir / "assets" / ".url_manifest.json"
     manifest = load_url_manifest(manifest_path)
-
-    redownload_if_untracked = "portrait" in target_path.name
-    downloaded = False
-    if should_redownload_asset(
-        target_path,
-        url,
-        manifest,
-        rel_key,
-        redownload_if_untracked=redownload_if_untracked,
-    ):
+    need_download = should_redownload_asset(target_path, url, manifest, rel_key)
+    if need_download:
+        tmp_path = None
         try:
             resp = context.request.get(
                 url,
@@ -209,38 +191,41 @@ def download_image(
                 timeout=30000,
             )
             if not resp.ok:
-                print(f"  [WARN] Image HTTP {resp.status}: {url}")
-                if not (target_path.exists() and target_path.stat().st_size > 0):
-                    return "", None
-            else:
-                tmp_path = target_path.with_name(f".{target_path.name}.tmp")
-                tmp_path.write_bytes(resp.body())
-                tmp_path.replace(target_path)
-                update_url_manifest_entry(manifest_path, manifest, rel_key, url)
-                downloaded = True
-        except Exception as e:
-            print(f"  [WARN] Image download failed ({url}): {e}")
-            if not (target_path.exists() and target_path.stat().st_size > 0):
+                raise RuntimeError(f"HTTP {resp.status}")
+            raw = resp.body()
+            # verify 校验容器，load 还会发现截断的像素数据。两步均成功后才允许替换旧图。
+            with Image.open(io.BytesIO(raw)) as im:
+                im.verify()
+            with Image.open(io.BytesIO(raw)) as im:
+                im.load()
+                if target_path.stem == "portrait_stand":
+                    trimmed = trim_transparent_image(im)
+                    if trimmed.size != im.size:
+                        buf = io.BytesIO()
+                        trimmed.save(buf, format="WEBP" if target_path.suffix == ".webp" else "PNG", lossless=True)
+                        raw = buf.getvalue()
+            with tempfile.NamedTemporaryFile(dir=target_path.parent, delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(raw)
+            tmp_path.replace(target_path)
+            update_url_manifest_entry(manifest_path, manifest, rel_key, url)
+        except Exception as exc:
+            print(f"  [WARN] Image download failed ({target_path.name}): {exc}")
+            # 只有稳定槽位的旧素材可以继续使用。保留原指纹，下轮仍会重试。
+            if not target_path.is_file():
                 return "", None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     try:
-        from PIL import Image
-
         with Image.open(target_path) as img:
-            img.verify()
-        with Image.open(target_path) as img:
-            size = img.size
-    except Exception as e:
-        print(f"  [WARN] Invalid image {target_path}: {e}")
+            img.load()
+            return rel_key, img.size
+    except (OSError, ValueError):
+        # 已缓存文件损坏时，下次同步必须重下。
         target_path.unlink(missing_ok=True)
         return "", None
-
-    if not downloaded and rel_key not in manifest:
-        seed_url_manifest_entry(manifest, rel_key, url)
-        save_url_manifest(manifest_path, manifest)
-
-    rel = target_path.resolve().relative_to(base_dir).as_posix()
-    return rel, size
 
 
 def url_ext(url: str) -> str:
@@ -256,10 +241,11 @@ def download_shared(
     *,
     runtime_paths: RuntimePaths | GameRuntimePaths | None = None,
 ) -> tuple[str, tuple[int, int] | None]:
+    url = first_asset_url(url)
     if not url:
         return "", None
     paths = _resolve_ww_paths(runtime_paths)
-    h = hashlib.md5(url.split("?")[0].encode("utf-8")).hexdigest()[:12]
+    h = hashlib.md5(url.encode("utf-8")).hexdigest()[:12]
     return download_image(
         context,
         url,
@@ -276,7 +262,8 @@ def download_char_asset(
     *,
     runtime_paths: RuntimePaths | GameRuntimePaths | None = None,
 ) -> tuple[str, tuple[int, int] | None]:
-    if not url:
+    url = first_asset_url(url)
+    if not url or not re.fullmatch(r"[0-9]+", str(entry_id)):
         return "", None
     paths = _resolve_ww_paths(runtime_paths)
     return download_image(
@@ -307,44 +294,169 @@ def fetch_api_on_goto(
                     pass
 
     page.on("response", on_resp)
-    page.goto(url, wait_until="domcontentloaded", timeout=60000)
     try:
-        page.wait_for_load_state("networkidle", timeout=18000)
-    except Exception:
-        pass
-    page.wait_for_timeout(1200)
-    page.remove_listener("response", on_resp)
-    return captured
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        try:
+            page.wait_for_load_state("networkidle", timeout=18000)
+        except Exception:
+            pass
+        page.wait_for_timeout(1200)
+        return captured
+    finally:
+        page.remove_listener("response", on_resp)
+
+
+def _success(payload: Any) -> bool:
+    return (isinstance(payload, dict) and payload.get("success") is not False
+            and str(payload.get("code", 200)) in ("0", "200"))
+
+
+def catalogue_page(
+    payload: dict[str, Any], *, expected_page: int | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    if not _success(payload):
+        raise RuntimeError("库街区目录接口返回错误")
+    results = (payload.get("data") or {}).get("results") or {}
+    records = results.get("records") or []
+    if not isinstance(records, list) or not records:
+        raise RuntimeError("库街区目录缺页或目录为空")
+    total = safe_int(results.get("total"), -1)
+    if total < len(records) or any(not isinstance(row, dict) for row in records):
+        raise RuntimeError("库街区目录分页计数或记录格式无效")
+    if expected_page is not None:
+        if safe_int(results.get("current", expected_page)) != expected_page:
+            raise RuntimeError("库街区目录分页不完整，返回页码不符")
+        # 库街区可以忽略请求的 limit=100，以响应中的 size 为准。
+        if "size" in results:
+            size = safe_int(results["size"])
+            expected_count = min(size, total - (expected_page - 1) * size)
+            if size <= 0 or len(records) != expected_count:
+                raise RuntimeError("库街区目录分页不完整，返回条数不符")
+            if "pages" in results and safe_int(results["pages"]) != (total + size - 1) // size:
+                raise RuntimeError("库街区目录分页不完整，总页数不符")
+    return records, total
+
+
+def _catalogue_item(row: dict[str, Any]) -> dict[str, Any]:
+    """部分武器用同站网页链接代替 entryId。目录行自己的 id 不是条目号。"""
+    name = str(row.get("name") or "").strip()
+    if not name or row.get("invalid"):
+        raise RuntimeError("库街区目录含无效项目")
+    content = row.get("content") or {}
+    link = content.get("linkConfig") or {}
+    if row.get("entryId"):
+        if link.get("entryId") and str(link["entryId"]) != str(row["entryId"]):
+            raise RuntimeError(f"库街区目录「{name}」条目 ID 冲突")
+        return row
+    url = content.get("linkUrl") or ""
+    match = re.fullmatch(r"https://wiki\.kurobbs\.com/mc/item/([1-9][0-9]*)/?", url)
+    if (not match or content.get("linkType") != 2 or link.get("linkType") != 2
+            or link.get("linkUrl") != url or link.get("entryId") or content.get("title") != name):
+        raise RuntimeError(f"库街区目录「{name}」缺少可核实的条目 ID")
+    return {**row, "entryId": match[1], "_linked_item": True}
+
+
+def _request_catalogue(context, sid: int, page_num: int) -> dict[str, Any]:
+    resp = context.request.post(
+        CATALOGUE_API_URL,
+        headers={
+            "wiki_type": "9", "source": "h5", "Referer": "https://wiki.kurobbs.com/",
+            "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+        },
+        data=f"catalogueId={sid}&page={page_num}&limit=100",
+        timeout=15000,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"库街区目录请求失败 HTTP {resp.status}")
+    return resp.json()
 
 
 def fetch_catalogue_records(page, fid: int, sid: int, min_expected: int = 1) -> list[dict[str, Any]]:
-    url = f"https://wiki.kurobbs.com/mc/catalogue/list?fid={fid}&sid={sid}"
-    for _ in range(3):
-        res_api = fetch_api_on_goto(
-            page, url, ("catalogue/item/getPage",), post_contains=f"catalogueId={sid}"
-        )
-        for r in res_api.get("catalogue/item/getPage") or []:
-            recs = (r.get("data") or {}).get("results", {}).get("records", [])
-            if len(recs) >= min_expected:
-                return recs
-        page.wait_for_timeout(1500)
-    raise RuntimeError(f"Failed to fetch catalogue records for fid={fid}, sid={sid}")
+    """阶段二沿用页面会话，直接分页读取目录，不能把首屏列表当作完整目录。"""
+    records: dict[str, dict[str, Any]] = {}
+    total = 0
+    for num in range(1, 51):
+        for attempt in range(3):
+            try:
+                batch, count = catalogue_page(_request_catalogue(page.context, sid, num), expected_page=num)
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                page.wait_for_timeout(1500)
+        if total and total != count:
+            raise RuntimeError(f"库街区目录 {fid}/{sid} 翻页时总数变化")
+        total = count
+        for row in batch:
+            rec = _catalogue_item(row)
+            eid = str(rec["entryId"])
+            if eid in records:
+                raise RuntimeError(f"库街区目录 {fid}/{sid} 含重复或冲突的 ID {eid}")
+            records[eid] = rec
+        if len(records) == total and total >= min_expected:
+            return list(records.values())
+        if len(records) >= total:
+            break
+    raise RuntimeError(f"库街区目录 {fid}/{sid} 不完整，仅收到 {len(records)}/{total} 项")
 
 
 def fetch_entry_cached(page, entry_id: str, cache: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """同一页面会连续导航，延迟到达的上一条响应不能进入当前 ID 的缓存。"""
     eid = str(entry_id)
-    if eid in cache:
-        return cache[eid]
+    if not re.fullmatch(r"[0-9]+", eid):
+        raise ValueError("库街区条目 ID 无效")
+    cached = cache.get(eid) or {}
+    if str(cached.get("entryId") or cached.get("id")) == eid and cached.get("name"):
+        return cached
     resps = fetch_api_on_goto(page, f"https://wiki.kurobbs.com/mc/item/{eid}", ("getEntryDetail",))
-    items = resps.get("getEntryDetail") or []
-    data = items[0].get("data") if items and isinstance(items[0], dict) else {}
-    cache[eid] = data or {}
-    return cache[eid]
+    for item in resps.get("getEntryDetail") or []:
+        if not _success(item):
+            continue
+        data = item.get("data")
+        if not isinstance(data, dict) or str(data.get("entryId") or data.get("id")) != eid:
+            continue
+        if not data.get("name") or not (data.get("content") or {}).get("modules"):
+            continue
+        cache[eid] = data
+        return data
+    return {}
+
+
+def _weapon_detail(page, wid: str, row: dict[str, Any], cache: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    detail = fetch_entry_cached(page, wid, cache) if wid else {}
+    if row.get("_linked_item") and (detail.get("orgFullName") or "").split(">")[-1].strip() != "武器":
+        raise ValueError(f"武器 {wid} 的链接目标无法核实")
+    if row and detail and normalize_key(row.get("name")) != normalize_key(detail.get("name")):
+        raise ValueError(f"武器 {wid} 的目录与详情不一致")
+    return detail
+
+
+def _check_character_entry(entry: dict[str, Any], eid: str, name: str, *, topic: bool = False) -> None:
+    if not entry or str(entry.get("entryId") or entry.get("id")) != eid:
+        raise ValueError(f"库街区条目 {eid} 缺失或 ID 不符")
+    if not (entry.get("content") or {}).get("modules"):
+        raise ValueError(f"库街区条目 {eid} 未完成")
+    expected = {normalize_key(name)}
+    if topic and "漂泊者" in name:
+        expected.add(normalize_key(name.replace("-男-", "-").replace("-女-", "-")))
+    title = normalize_key(entry.get("name"))
+    if topic:
+        # 专题名可带栏目名，但不能用任意子串匹配（如不同形态、后缀或联名专题）。
+        label = r"(?:鸣潮|wiki|共鸣者|角色|养成|攻略|专题页?|一图流|图鉴|图文|[|丨：:/])+"
+        title = re.sub(rf"^{label}|{label}$", "", title)
+    role = (find_component(entry, comp_type="role-component") or {}).get("role") or {}
+    # 实际角色组件使用 title，部分旧页面使用 name。任一明确身份都须吻合。
+    if title not in expected or any(
+        role.get(key) and normalize_key(role[key]) not in expected for key in ("name", "title")
+    ):
+        raise ValueError(f"库街区条目 {eid} 与「{name}」身份不符")
+    if not topic and not any(role.get(key) for key in ("info", "figures", "roleDescription", "subtitle")):
+        raise ValueError(f"库街区条目 {eid} 缺少角色档案")
 
 
 def find_component(entry: dict[str, Any], *, comp_type: str | None = None, title: str | None = None) -> dict[str, Any] | None:
-    for m in entry.get("content", {}).get("modules", []):
-        for cp in m.get("components", []):
+    for m in (entry.get("content") or {}).get("modules") or []:
+        for cp in m.get("components") or []:
             if comp_type and cp.get("type") == comp_type:
                 return cp
             if title and cp.get("title") == title:
@@ -353,7 +465,7 @@ def find_component(entry: dict[str, Any], *, comp_type: str | None = None, title
 
 
 def find_module(entry: dict[str, Any], keyword: str) -> dict[str, Any] | None:
-    for m in entry.get("content", {}).get("modules", []):
+    for m in (entry.get("content") or {}).get("modules") or []:
         if keyword in (m.get("title") or ""):
             return m
     return None
@@ -408,26 +520,12 @@ def aggregate_materials(
             {
                 "name": name,
                 "count": info["count"],
-                "rarity": infer_rarity(name),
+                "rarity": 0,
                 "icon_local": local_path,
             }
         )
-    result.sort(key=lambda x: (1 if "贝币" in x["name"] else 0, -x["rarity"]))
+    result.sort(key=lambda x: "贝币" in x["name"])
     return result
-
-
-def build_chain_summary(chains: list[dict[str, Any]]) -> str:
-    if not chains:
-        return "暂无共鸣链解析数据。"
-    parts = ["0链核心机制完整"]
-    for c in chains:
-        if not c["recommended"]:
-            continue
-        first_sent = re.split(r"[。；]", c["summary"])[0].strip()
-        if len(first_sent) > 42:
-            first_sent = first_sent[:40] + "…"
-        parts.append(f"{c['node']}({first_sent})")
-    return "；".join(parts[:5]) + "。"
 
 
 def find_topic_id(
@@ -438,9 +536,9 @@ def find_topic_id(
     guide_cat_map: dict[str, int],
 ) -> str | None:
     """从详情页全模块或攻略目录树中定位角色专题页 entryId。"""
-    for mod in detail_entry.get("content", {}).get("modules", []):
+    for mod in (detail_entry.get("content") or {}).get("modules") or []:
         m_title = mod.get("title") or ""
-        for cp in mod.get("components", []):
+        for cp in mod.get("components") or []:
             chunks = [cp.get("content") or ""]
             for tab in cp.get("tabs") or []:
                 chunks.append(tab.get("content") or "")
@@ -466,19 +564,9 @@ def find_topic_id(
         return None
 
     try:
-        resp = context.request.post(
-            CATALOGUE_API_URL,
-            headers={
-                "wiki_type": "9",
-                "source": "h5",
-                "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-                "Referer": "https://wiki.kurobbs.com/",
-            },
-            data=f"catalogueId={cid}&page=1&limit=100",
-            timeout=15000,
-        )
-        if resp.ok:
-            recs = (resp.json().get("data") or {}).get("results", {}).get("records", [])
+        payload = _request_catalogue(context, cid, 1)
+        if _success(payload):
+            recs, _ = catalogue_page(payload)
             valid = [r for r in recs if r.get("entryId") and str(r.get("entryId")) != entry_id]
             for r in valid:
                 rname = r.get("name") or ""
@@ -499,30 +587,113 @@ def is_char_missing_data(json_path: Path, template_hash: str) -> bool:
         d = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception:
         return True
-    return (not isinstance(d, dict) or (d.get("meta") or {}).get("template_hash") != template_hash
-            or has_profile_gaps(d))
+    if not isinstance(d, dict) or has_profile_mismatch(DEFAULT_GAME_ID, d, file_stem=json_path.stem):
+        return True
+    meta = d.get("meta") or {}
+    return meta.get("schema_version") != SCHEMA_VERSION or has_profile_gaps(d)
+
+
+def needs_recommendation_review(data: dict[str, Any]) -> bool:
+    """只对含旧解析器默认值特征的资料发起补查，不依据模板是否已重绘。"""
+    meta = data.get("meta") or {}
+    if meta.get("ww_source_revision") or meta.get("overrides_applied"):
+        return False
+    ch = data.get("character") or {}
+    weapons = data.get("weapons") or {}
+    return bool(
+        (ch.get("chain_summary") or "").startswith("0链核心机制完整")
+        or (data.get("skills") or {}).get("priority_text") == _LEGACY_ORDER
+        or (data.get("echoes") or {}).get("cost_note") == "毕业：43311"
+        or (weapons.get("note") or "").startswith("默认按1阶谐振计算")
+        or (meta.get("source_detail_url") and (ch.get("rarity") == 5 or ch.get("element") == "衍射"))
+        or any(row.get("label") in {"核心主词条", "双暴 / 词条重心", "90级满突破面板"}
+               for row in (data.get("graduation_stats") or {}).get("items") or [])
+    )
+
+
+def verified_legacy_view(data: dict[str, Any]) -> dict[str, Any]:
+    """去除旧解析器合成的字段。只处理展示/比较用副本，不改动已存档的 JSON。"""
+    meta = data.get("meta") or {}
+    if meta.get("ww_source_revision") or meta.get("overrides_applied"):
+        return data
+    out = deepcopy(data)
+    ch = out.get("character") or {}
+    if (ch.get("chain_summary") or "").startswith("0链核心机制完整"):
+        ch["chain_summary"] = ""
+        for node in ch.get("resonance_chains") or []:
+            node["recommended"] = False
+    skills = out.get("skills") or {}
+    if skills.get("priority_text") == _LEGACY_ORDER:
+        skills["priority_text"] = ""
+    for sk in skills.get("priority") or []:
+        sk["level_target"] = ""
+        if not sk.get("name") or sk["name"] not in (skills.get("priority_text") or ""):
+            sk["rank"] = None
+    if skills.get("priority"):
+        skills["priority"] = [sk for sk in skills["priority"] if sk.get("rank") or sk.get("icon_local")]
+    echoes = out.get("echoes") or {}
+    if echoes.get("cost_note") == "毕业：43311":
+        echoes.update(cost_plan="", cost_note="", cost_slots=[])
+    stats = out.get("graduation_stats") or {}
+    if stats.get("items"):
+        stats["items"] = [
+            row for row in stats["items"]
+            if row.get("label") not in {"核心主词条", "双暴 / 词条重心", "90级满突破面板"}
+            and row.get("value") != "视队伍循环"
+        ]
+    weapons = out.get("weapons") or {}
+    if (weapons.get("note") or "").startswith("默认按1阶谐振计算"):
+        weapons["note"] = ""
+        for weapon in weapons.get("items") or []:
+            weapon.update(tier="", rarity=0)
+    teams = out.get("teams") or {}
+    if teams.get("items"):
+        teams["items"] = [team for team in teams["items"] if len(team.get("members") or []) > 1]
+        for team in teams["items"]:
+            for member in team["members"]:
+                member["role"] = re.sub(r"^5★ · ", "", member.get("role") or "")
+    if meta.get("source_detail_url"):
+        # 旧解析器在目录缺星级/属性时写死五星、衍射。历史文件没有标识区分这两种来源。
+        if ch.get("rarity") == 5:
+            ch["rarity"] = 0
+        if ch.get("element") == "衍射":
+            ch.update(element="", element_key="default")
+        for group in (out.get("materials") or {}).values():
+            if isinstance(group, list):
+                for mat in group:
+                    mat["rarity"] = 0
+    return out
+
+
+def guide_gaps(data: dict[str, Any]) -> list[str]:
+    """资料缺口和推送共用判断，模板摘要不参与。"""
+    d = verified_legacy_view(data)
+    missing = ["unverified_recommendations"] if needs_recommendation_review(data) else []
+    if not any(w.get("name") for w in (d.get("weapons") or {}).get("items") or []):
+        missing.append("weapons")
+    echoes = d.get("echoes") or {}
+    if not (echoes.get("sets") or (echoes.get("main_echo") or {}).get("name") or echoes.get("main_stats")):
+        missing.append("echoes")
+    teams = d.get("teams") or {}
+    if not (any(len(team.get("members") or []) >= 2 for team in teams.get("items") or [])
+            or (teams.get("general_note") or "").strip()):
+        missing.append("teams")
+    skills = d.get("skills") or {}
+    if not (skills.get("priority") and (skills.get("priority_text") or any(
+        item.get("rank") for item in skills["priority"]
+    ))):
+        missing.append("skills")
+    chains = (d.get("character") or {}).get("resonance_chains") or []
+    known = {node.get("node_num") for node in chains if node.get("title") and node.get("summary")}
+    if len(chains) != 6 or known != set(range(1, 7)):
+        missing.append("resonance_chains")
+    if not all((d.get("materials") or {}).get(k) for k in ("ascension_90", "skill_upgrade")):
+        missing.append("materials")
+    return missing + evaluate_card_quality(DEFAULT_GAME_ID, d)
 
 
 def has_profile_gaps(d: dict[str, Any]) -> bool:
-    """鸣潮的补档只依赖实际内容，不以独立背景或可选图标作为判据。"""
-    weapons = (d.get("weapons") or {}).get("items") or []
-    echoes = d.get("echoes") or {}
-    has_echo = bool(
-        (echoes.get("sets") or [])
-        or (echoes.get("main_echo") or {}).get("name")
-        or (echoes.get("main_stats") or [])
-    )
-    teams = d.get("teams") or {}
-    t_items = teams.get("items") or []
-    t_note = (teams.get("general_note") or "").strip()
-    materials = d.get("materials") or {}
-    return (
-        not weapons or not has_echo or not (t_items or t_note)
-        or not (d.get("skills") or {}).get("priority")
-        or not (d.get("character") or {}).get("resonance_chains")
-        or not all(materials.get(k) for k in ("ascension_90", "skill_upgrade"))
-        or bool(evaluate_card_quality(DEFAULT_GAME_ID, d))
-    )
+    return bool(guide_gaps(d))
 
 
 def parse_character_bundle(
@@ -543,14 +714,17 @@ def parse_character_bundle(
     entry_id = str(rec["entryId"])
     rec_content = rec.get("content") or {}
     rec_update_at = rec_content.get("updateAt")
-    rarity = safe_int(rec_content.get("star"), 5)
+    rarity = parse_rarity(rec_content.get("star"))
 
     detail_url = f"https://wiki.kurobbs.com/mc/item/{entry_id}"
     detail_entry = fetch_entry_cached(page, entry_id, entry_cache)
+    _check_character_entry(detail_entry, entry_id, char_name)
 
     topic_id = find_topic_id(context, detail_entry, char_name, entry_id, guide_cat_map)
     topic_url = f"https://wiki.kurobbs.com/mc/item/{topic_id}" if topic_id else ""
     topic_entry = fetch_entry_cached(page, topic_id, entry_cache) if topic_id else {}
+    if topic_id:
+        _check_character_entry(topic_entry, topic_id, char_name, topic=True)
 
     # 1. Role & Base Info
     detail_role_comp = find_component(detail_entry, comp_type="role-component") or {}
@@ -560,15 +734,16 @@ def parse_character_bundle(
 
     info_map = {}
     for item in (detail_role.get("info") or []) + (topic_role.get("info") or []):
-        txt = item.get("text", "")
+        txt = item.get("text") or ""
         if "：" in txt:
             k, v = txt.split("：", 1)
-            info_map[k.strip()] = v.strip()
+            if v.strip():
+                info_map.setdefault(k.strip(), v.strip())
 
     other_comp = find_component(detail_entry, title="其他信息") or {}
     other_kv = dict(parse_kv_rows(other_comp.get("content") or ""))
 
-    element = info_map.get("属性") or SKILL_ATTR_MAP.get(str(rec_content.get("skillAttr") or ""), "衍射")
+    element = info_map.get("属性") or SKILL_ATTR_MAP.get(str(rec_content.get("skillAttr") or ""), "")
     element_key = ELEMENT_KEY_MAP.get(element, "default")
     weapon_type = info_map.get("武器", "")
     en_name = detail_role.get("subtitle") or topic_role.get("subtitle") or ""
@@ -585,8 +760,8 @@ def parse_character_bundle(
         role_tags.append(info_map["伤害"])
     role_tags = role_tags[:5]
 
-    fig_by_name = {f.get("name"): f for f in (detail_role.get("figures") or [])}
     figs_list = detail_role.get("figures") or topic_role.get("figures") or []
+    fig_by_name = {f.get("name"): f for f in figs_list}
     first_fig_url = figs_list[0].get("url", "") if figs_list else ""
 
     banner_url = (fig_by_name.get("海报立绘") or {}).get("url") or (fig_by_name.get("编队立绘") or {}).get("url") or first_fig_url
@@ -619,18 +794,17 @@ def parse_character_bundle(
                 "node_num": node_num,
                 "title": col0,
                 "summary": col1.replace("\n", " "),
-                "recommended": node_num in (1, 2, 3, 6),
+                "recommended": False,
                 "icon_local": icon_local,
             }
         )
-    chain_summary = build_chain_summary(chain_rows)
 
     # 3. Weapons
     weapon_mod = find_module(topic_entry, "武器推荐")
     weapon_comp = (weapon_mod.get("components") or [{}])[0] if weapon_mod else {}
     weapon_tab0_html = (weapon_comp.get("tabs") or [{}])[0].get("content", "") if weapon_comp.get("tabs") else weapon_comp.get("content", "")
 
-    weapon_trs = re.findall(r"<tr[^>]*>(.*?)</tr>", weapon_tab0_html, flags=re.S)
+    weapon_trs = re.findall(r"<tr[^>]*>(.*?)</tr>", weapon_tab0_html or "", flags=re.S)
     order_text = ""
     weapons_list: list[dict[str, Any]] = []
     seen_w_ids: set[str] = set()
@@ -660,9 +834,11 @@ def parse_character_bundle(
                 short_note = short_note[:82] + "…"
 
             cat_w = weapon_by_id.get(wid) or {}
-            sub_w = fetch_entry_cached(page, wid, entry_cache) if wid else {}
-            w_name = cat_w.get("name") or sub_w.get("name") or skill_title
-            w_rarity = safe_int((cat_w.get("content") or {}).get("star"), 5 if len(weapons_list) == 0 else 4)
+            sub_w = _weapon_detail(page, wid, cat_w, entry_cache)
+            w_name = cat_w.get("name") or sub_w.get("name")
+            if not w_name:
+                continue
+            w_rarity = parse_rarity((cat_w.get("content") or {}).get("star"))
 
             w_atk = ""
             w_substat = ""
@@ -682,7 +858,7 @@ def parse_character_bundle(
                                 m_atk = re.search(r"(\d+)", ln)
                                 if m_atk:
                                     w_atk = m_atk.group(1)
-                            elif ("：" in ln or ":" in ln) and "详细数值" not in ln:
+                            elif not w_substat and ("：" in ln or ":" in ln) and "详细数值" not in ln:
                                 w_substat = ln.replace("：", " ").replace(":", " ").strip()
             if not w_icon_url:
                 im = re.search(r'<img[^>]*src=["\']([^"\']+)["\']', tds[0])
@@ -690,8 +866,7 @@ def parse_character_bundle(
                     w_icon_url = im.group(1)
 
             icon_local, _ = download_shared(context, w_icon_url, "wpn", runtime_paths=paths)
-            idx = len(weapons_list)
-            tier = f"首推武器 · {w_rarity}★" if idx == 0 else f"{'五星' if w_rarity == 5 else '四星' if w_rarity == 4 else '三星'}替代 · {w_rarity}★"
+            tier = f"{w_rarity}★" if w_rarity else ""
             weapons_list.append(
                 {
                     "name": w_name,
@@ -715,13 +890,18 @@ def parse_character_bundle(
                 continue
             seen_w_ids.add(wid)
             clean_label = re.sub(r"^\d+阶", "", label).strip()
-            cat_w = weapon_by_id.get(wid) or weapon_by_name.get(label) or weapon_by_name.get(clean_label) or {}
-            sub_w = fetch_entry_cached(page, wid, entry_cache)
-            w_name = cat_w.get("name") or sub_w.get("name") or label
-            w_rarity = safe_int((cat_w.get("content") or {}).get("star"), 4)
+            cat_w = weapon_by_id.get(wid) or {}
+            sub_w = _weapon_detail(page, wid, cat_w, entry_cache)
+            w_name = cat_w.get("name") or sub_w.get("name") or clean_label
+            w_rarity = parse_rarity((cat_w.get("content") or {}).get("star"))
             w_atk, w_substat, w_desc = "", "", ""
             w_icon_url = (cat_w.get("content") or {}).get("contentUrl") or ""
             if sub_w:
+                if not w_icon_url:
+                    base_cp = find_component(sub_w, title="基础信息") or {}
+                    icon_match = re.search(r'<img[^>]*src=["\']([^"\']+)["\']', base_cp.get("content") or "")
+                    if icon_match:
+                        w_icon_url = icon_match.group(1)
                 desc_cp = find_component(sub_w, title="武器描述") or {}
                 d_lines = clean_html_text(desc_cp.get("content") or "").splitlines()
                 w_desc = " ".join(d_lines[2:4]) if len(d_lines) > 2 else " ".join(d_lines[:2])
@@ -735,7 +915,7 @@ def parse_character_bundle(
                                 m_atk = re.search(r"(\d+)", ln)
                                 if m_atk:
                                     w_atk = m_atk.group(1)
-                            elif ("：" in ln or ":" in ln) and "详细数值" not in ln:
+                            elif not w_substat and ("：" in ln or ":" in ln) and "详细数值" not in ln:
                                 w_substat = ln.replace("：", " ").replace(":", " ").strip()
             icon_local, _ = download_shared(context, w_icon_url, "wpn", runtime_paths=paths)
             weapons_list.append(
@@ -743,7 +923,7 @@ def parse_character_bundle(
                     "name": w_name,
                     "skill_name": "",
                     "rarity": w_rarity,
-                    "tier": f"{'五星' if w_rarity == 5 else '四星' if w_rarity == 4 else '三星'}替代 · {w_rarity}★",
+                    "tier": f"{w_rarity}★" if w_rarity else "",
                     "atk_90": w_atk,
                     "main_stat": w_substat,
                     "note": w_desc or "专题页推荐备选武器",
@@ -755,32 +935,34 @@ def parse_character_bundle(
     # 4. Skills Priority & Lv.90 Benchmark
     growth_comp = find_component(topic_entry, title="角色养成") or {}
     topic_growth_kv = dict(parse_kv_rows(growth_comp.get("content") or ""))
-    priority_text = topic_growth_kv.get("加点推荐", "固有技能 > 共鸣回路 > 共鸣解放 > 共鸣技能 > 变奏技能 > 常态攻击")
+    priority_text = topic_growth_kv.get("加点推荐", "")
 
     skill_intro_comp = find_component(detail_entry, title="技能介绍") or {}
     skill_icon_map: dict[str, str] = {}
+    skill_names: set[str] = set()
     for tab in skill_intro_comp.get("tabs") or []:
-        t_title = tab.get("title", "")
+        t_title = tab.get("title") or ""
+        skill_names.add(t_title)
         imgs = re.findall(r'<img[^>]*src=["\']([^"\']+)["\']', tab.get("content") or "")
         if imgs:
             skill_icon_map[t_title] = imgs[0]
-        if t_title == "共鸣回路":
-            d_imgs = [u for u in imgs if "Icon" in u and u != imgs[0]]
-            if len(d_imgs) >= 1:
-                skill_icon_map["固有技能"] = d_imgs[-1]
 
-    ranked_skills = []
-    for s_name, default_lvl, icon_key in CANONICAL_SKILLS:
-        pos = priority_text.find(s_name)
-        ranked_skills.append((pos if pos >= 0 else 999, s_name, default_lvl, icon_key))
-    ranked_skills.sort(key=lambda x: x[0])
-
+    # 相同优先级共享序号；图鉴只给名称、没有加点依据的技能不显示排名和目标等级。
     skill_priority = []
-    for idx, (_, s_name, default_lvl, icon_key) in enumerate(ranked_skills, start=1):
-        lvl = "全解锁" if s_name == "固有技能" else ("Lv.10" if idx <= 2 else ("Lv.8~10" if idx <= 4 else ("Lv.6~8" if idx == 5 else "Lv.1~6")))
-        url = skill_icon_map.get(icon_key, "")
-        icon_local, _ = download_char_asset(context, entry_id, url, f"skill_{idx}", runtime_paths=paths) if url else ("", None)
-        skill_priority.append({"name": s_name, "rank": idx, "level_target": lvl, "icon_local": icon_local})
+    priority_groups = re.split(r"[＞>]+", priority_text)
+    for slot, (name, _, icon_key) in enumerate(CANONICAL_SKILLS, 1):
+        rank = next((n for n, group in enumerate(priority_groups, 1) if name in group), None)
+        url = skill_icon_map.get(icon_key)
+        if not rank and not url and name not in skill_names:
+            continue
+        icon_local, _ = download_char_asset(
+            context, entry_id, url, f"skill_slot_{slot}", runtime_paths=paths
+        ) if url else ("", None)
+        skill_priority.append({
+            "name": name, "rank": rank if len(priority_groups) > 1 else None,
+            "level_target": "", "icon_local": icon_local,
+        })
+    skill_priority.sort(key=lambda sk: sk["rank"] or 99)
 
     mech_comp = find_component(topic_entry, title="角色机制") or {}
     rotation_text = ""
@@ -804,11 +986,11 @@ def parse_character_bundle(
     echo_comp = (echo_mod.get("components") or [{}])[0] if echo_mod else {}
     echo_tabs = echo_comp.get("tabs") or []
     echo_tab0_html = echo_tabs[0].get("content", "") if echo_tabs else (echo_comp.get("content") or "")
-    echo_kv = dict(parse_kv_rows(echo_tab0_html))
+    echo_kv = dict(parse_kv_rows(echo_tab0_html or ""))
 
-    cost_plan_raw = echo_kv.get("COST分配", "毕业：43311")
+    cost_plan_raw = echo_kv.get("COST分配", "")
     cost_m = re.search(r"([134]{5})", cost_plan_raw)
-    cost_str = cost_m.group(1) if cost_m else "43311"
+    cost_str = cost_m.group(1) if cost_m else ""
 
     main_stats = []
     for ln in echo_kv.get("COST主词条", "").splitlines():
@@ -827,11 +1009,13 @@ def parse_character_bundle(
     for tab in echo_tabs[1:3]:
         t_html = tab.get("content") or ""
         t_lines = clean_html_text(t_html).splitlines()
-        set_name = tab.get("title", "")
+        set_name = tab.get("title") or ""
+        if not set_name:
+            continue
         two_pc = next((ln.split("：", 1)[-1].strip() for ln in t_lines if "二件套" in ln), "")
         five_line = next((ln for ln in t_lines if "五件套" in ln or "三件套" in ln), "")
-        main_pc_label = "3件套" if "三件套" in five_line else "5件套"
-        five_pc = five_line.split("：", 1)[-1].split(":", 1)[-1].strip() if five_line else ""
+        main_pc_label = "3件套" if "三件套" in five_line else ("5件套" if five_line else "")
+        five_pc = re.split(r"[：:]", five_line, maxsplit=1)[-1].strip() if five_line else ""
         if len(five_pc) > 95:
             five_pc = five_pc[:93] + "…"
         imgs = re.findall(r'<img[^>]*src=["\']([^"\']+)["\']', t_html)
@@ -839,7 +1023,7 @@ def parse_character_bundle(
         echo_sets.append(
             {
                 "name": set_name,
-                "pieces": f"{main_pc_label}推荐",
+                "pieces": main_pc_label,
                 "two_pc": two_pc,
                 "five_pc": five_pc,
                 "main_pc_label": main_pc_label,
@@ -849,7 +1033,7 @@ def parse_character_bundle(
 
     all_echo_links = []
     for raw_h in (echo_tab0_html, echo_tabs[1].get("content", "") if len(echo_tabs) > 1 else ""):
-        for eid in re.findall(r'href="https?://wiki\.kurobbs\.com/mc/item/(\d+)"', raw_h):
+        for eid in re.findall(r'href="https?://wiki\.kurobbs\.com/mc/item/(\d+)"', raw_h or ""):
             if eid not in all_echo_links:
                 all_echo_links.append(eid)
 
@@ -887,38 +1071,15 @@ def parse_character_bundle(
         }
         break
 
-    c4_val = next((ms["stat"] for ms in main_stats if "4" in ms["cost"]), "暴击 / 暴伤")
-    c3_val = next((ms["stat"] for ms in main_stats if "3" in ms["cost"]), f"{element}伤害加成")
-    c1_val = next((ms["stat"] for ms in main_stats if "1" in ms["cost"]), "攻击")
-    graduation_stats = {
-        "note": sub_stats_raw or "参考专题页声骸主副词条推荐与90级满突破基础属性。",
-        "items": [
-            {
-                "label": "共鸣效率阈值",
-                "value": er_m.group(1) if er_m else "视队伍循环",
-                "sub": "保证每轮共鸣解放顺畅开启",
-                "highlight": bool(er_m),
-            },
-            {
-                "label": "核心主词条",
-                "value": c4_val[:14],
-                "sub": f"C3: {c3_val[:16]} · C1: {c1_val}",
-                "highlight": True,
-            },
-            {
-                "label": "双暴 / 词条重心",
-                "value": " > ".join(sub_tokens[:2]) if len(sub_tokens) >= 2 else (sub_core or "双暴优先"),
-                "sub": sub_stats_raw[:28] if sub_stats_raw else "优先有效双暴与对应主属性",
-                "highlight": False,
-            },
-            {
-                "label": "90级满突破面板",
-                "value": f"攻{base_atk.group(1) if base_atk else '-'} · 生{base_hp.group(1) if base_hp else '-'}",
-                "sub": f"基础防御 {base_def.group(1) if base_def else '-'} · 初始5%暴/150%暴伤",
-                "highlight": False,
-            },
-        ],
-    }
+    gauges = []
+    if er_m:
+        gauges.append({"label": "共鸣效率阈值", "value": er_m.group(1), "highlight": True})
+    if sub_tokens:
+        gauges.append({"label": "副词条", "value": " > ".join(sub_tokens[:2])})
+    for label, value in (("基础攻击", base_atk), ("基础生命", base_hp), ("基础防御", base_def)):
+        if value:
+            gauges.append({"label": f"90级{label}", "value": value.group(1)})
+    graduation_stats = {"note": sub_stats_raw, "items": gauges}
 
     # 6. Teams
     team_mod = find_module(topic_entry, "编队")
@@ -936,7 +1097,7 @@ def parse_character_bundle(
 
     teams_list = []
     for tab in team_tabs[1:5]:
-        t_title = tab.get("title", "")
+        t_title = tab.get("title") or ""
         kv = dict(parse_kv_rows(tab.get("content") or ""))
         desc_lines = [ln for ln in kv.get("队伍输出流程", "").splitlines() if not ln.startswith("技能缩写")]
         rot_raw = kv.get("循环轴") or kv.get("启动轴") or ""
@@ -951,17 +1112,20 @@ def parse_character_bundle(
                 member_names.append(candidate)
         if char_name not in member_names:
             member_names.insert(0, char_name)
-        member_names = member_names[:3]
+        if len(member_names) not in (2, 3):
+            continue
 
         members = []
         for mn in member_names:
             m_rec = resonator_by_name.get(mn) or {}
             mc = m_rec.get("content") or {}
-            m_star = mc.get("star") or "5"
+            m_star = parse_rarity(mc.get("star"))
             m_elem = SKILL_ATTR_MAP.get(str(mc.get("skillAttr") or ""), "")
             m_av_url = mc.get("contentUrl") or ""
             m_av_local, _ = download_shared(context, m_av_url, "mate", runtime_paths=paths)
-            role_label = info_map.get("定位", "当前角色") if mn == char_name else (f"{m_star}★ · {m_elem}" if m_elem else "推荐队友")
+            role_label = info_map.get("定位", "当前角色") if mn == char_name else " · ".join(
+                filter(None, [f"{m_star}★" if m_star else "", m_elem])
+            )
             members.append({"name": mn, "role": role_label, "avatar_local": m_av_local})
 
         note_str = " ".join(desc_lines)
@@ -998,6 +1162,8 @@ def parse_character_bundle(
         "meta": {
             "game_id": DEFAULT_GAME_ID,
             "entry_id": entry_id,
+            "profile_name": detail_entry["name"],
+            "ww_source_revision": WW_SOURCE_REVISION,
             "topic_id": topic_id or "",
             "source_detail_url": detail_url,
             "source_topic_url": topic_url,
@@ -1027,11 +1193,11 @@ def parse_character_bundle(
             "avatar_local": avatar_local,
             "camp_icon_local": camp_icon_local,
             "resonance_chains": chain_rows,
-            "chain_summary": chain_summary,
+            "chain_summary": "",
         },
         "weapons": {
-            "order_text": order_text or " > ".join(w["name"] for w in weapons_list),
-            "note": "默认按1阶谐振计算；若需查看完整武器被动与各阶数值，可查询对应角色知识库文档。" if weapons_list else "",
+            "order_text": order_text,
+            "note": "",
             "items": weapons_list,
         },
         "skills": {
@@ -1061,13 +1227,16 @@ def parse_character_bundle(
         },
     }
 
+    char_json["meta"]["guide_pending"] = has_profile_gaps(char_json)
+
     # 8. Clean Markdown for KB
     md_lines = [
         f"# {char_name}" + (f"（{en_name}）" if en_name else "") + " - 鸣潮角色攻略",
         "",
+        *(["攻略待补，以下仅列已核实资料。", ""] if char_json["meta"]["guide_pending"] else []),
         "## 基础档案",
-        f"- **星级**：{rarity}★",
-        f"- **属性**：{element}",
+        *([f"- **星级**：{rarity}★"] if rarity else []),
+        *([f"- **属性**：{element}"] if element else []),
         f"- **武器类型**：{weapon_type}",
         f"- **身份/所属**：{char_json['character']['title']}",
         f"- **定位标签**：{' / '.join(role_tags)}",
@@ -1081,12 +1250,12 @@ def parse_character_bundle(
         md_lines.append(f"- **攻略专题**：{topic_url}")
 
     if topic_entry:
-        for mod in topic_entry.get("content", {}).get("modules", []):
+        for mod in (topic_entry.get("content") or {}).get("modules") or []:
             m_title = (mod.get("title") or "").strip()
             if not m_title or "仅供参考" in m_title:
                 continue
             md_lines.extend(["", f"## {m_title}"])
-            for cp in mod.get("components", []):
+            for cp in mod.get("components") or []:
                 if cp.get("type") == "role-component":
                     continue
                 if cp.get("tabs"):

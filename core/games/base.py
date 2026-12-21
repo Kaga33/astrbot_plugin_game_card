@@ -12,8 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from ..aliases import AliasResolver, safe_filename
-from ..models import CatalogEntry, ReadinessResult
+from ..aliases import AliasResolver, GENERIC_QUERY_STOPWORDS, normalize_key, safe_filename
+from ..sync_result import SyncSnapshot
+from ..models import CatalogEntry, ReadinessResult, unique_catalog_entries
 from ..paths import ALIASES_PATH, DEFAULT_GAME_ID, TEMPLATES_DIR, GameRuntimePaths, RuntimePaths, get_runtime_paths
 from ..quality import evaluate_card_quality, has_profile_mismatch
 from ..renderer import get_template_hash, prepare_portrait_assets_for_render, render_single_json
@@ -25,6 +26,7 @@ class CachedCardState:
     needs_profile: bool = False
     mismatched: bool = False
     profile_checked_recently: bool = False
+    review_recommendations: bool = False
 
     @property
     def repair_on_query(self) -> bool:
@@ -38,9 +40,11 @@ _PROFILE_BACKOFF: dict[Path, float] = {}
 
 def is_profile_query(name: str) -> bool:
     """限制自动补档的触发词，仍须按同一游戏的完整姓名复核目录。"""
-    return bool(name and len(name) <= 20 and not any(
+    if not name or len(name) > 20 or normalize_key(name) in GENERIC_QUERY_STOPWORDS:
+        return False
+    return any(c.isalnum() for c in name) and not any(
         word in name for word in ("有没有", "怎么", "为什么", "什么", "哪里", "吗", "呢", "/", "\\", "..")
-    ))
+    )
 
 
 class BaseGameAdapter(ABC):
@@ -97,6 +101,10 @@ class BaseGameAdapter(ABC):
         """旧版资料确有缺口时由适配器标记，不能只因样式变化请求网络。"""
         return False
 
+    def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
+        """旧版固定推荐即使补查失败也要尝试以可核实字段离线重绘。"""
+        return False
+
     def profile_check_is_current(self, char_json: dict[str, Any]) -> bool:
         """仅当命中角色的内置资料发生变化时，允许跳过旧资料的补查冷却。"""
         return True
@@ -117,12 +125,14 @@ class BaseGameAdapter(ABC):
                 return CachedCardState()
             meta = data.get("meta") or {}
             checked = meta.get("profile_checked_at")
+            review = self.needs_recommendation_review(data)
             return CachedCardState(
                 needs_render=meta.get("template_hash") != get_template_hash(self.get_template_path()),
-                needs_profile=self.needs_profile_update(data),
+                needs_profile=review or self.needs_profile_update(data),
+                review_recommendations=review,
                 profile_checked_recently=(
                     isinstance(checked, (int, float)) and 0 <= time.time() - checked < 4 * 3600
-                    and self.profile_check_is_current(data)
+                    and not review and self.profile_check_is_current(data)
                 ),
             )
         except (OSError, ValueError, TypeError, AttributeError):
@@ -163,7 +173,7 @@ class BaseGameAdapter(ABC):
             for key in [k for k, due in _PROFILE_BACKOFF.items() if due <= now]:
                 _PROFILE_BACKOFF.pop(key, None)
             try:
-                names = [e.name for e in self.probe_catalog(proxy=proxy)
+                names = [e.name for e in unique_catalog_entries(self.probe_catalog(proxy=proxy))
                          if e.name and safe_filename(e.name).casefold() == png.stem.casefold()]
                 if len(names) == 1:
                     self.sync_all(chars=names, data_dir=gp.root_data_dir, proxy=proxy)
@@ -210,7 +220,8 @@ class BaseGameAdapter(ABC):
             if state.mismatched:
                 raise ValueError(f"「{name}」的本地资料与角色不符，请单独同步该角色。")
             has_png = png.is_file() and not png.is_symlink() and png.stat().st_size > 0
-            if has_png and not force_render and (not state.needs_render or (attempted and state.needs_profile)):
+            if has_png and not force_render and (not state.needs_render or (
+                    attempted and state.needs_profile and not state.review_recommendations)):
                 return name, png
             try:
                 return name, self.render_cached_stem(gp, hit.stem, force=force_render)
@@ -219,11 +230,32 @@ class BaseGameAdapter(ABC):
                         or self.cached_card_state(gp, png).mismatched):
                     raise
                 return name, png
-        if allow_online_sync:
-            self.sync_all(chars=[name], force=force_sync, data_dir=paths.data_dir, proxy=proxy)
-            resolved, result = resolver.resolve_card_path(name, cards_dir=gp.cards_dir)
-            if result and not self.cached_card_state(gp, result).mismatched:
-                return resolved, result
+        if allow_online_sync and (force_sync or not force_render) and is_profile_query(raw_name):
+            entries = unique_catalog_entries(self.probe_catalog(proxy=proxy))
+            match = resolver.match_candidates(
+                raw_name, [e.name for e in entries if e.name],
+                en_names={e.name: str((e.raw or {}).get("en_name") or "") for e in entries},
+                allow_prefix=True, allow_substring=True,
+            )
+            if match.ambiguous:
+                raise ValueError(f"目录中匹配到多个相似角色：{'、'.join(match.ambiguous)}")
+            if match.canonical:
+                target = match.canonical
+                stem = safe_filename(target)
+                if (not stem or (hit and hit.stem.casefold() != stem.casefold())
+                        or stem.startswith(".")):
+                    raise ValueError("目录无法唯一确认目标角色")
+                with _PROFILE_REPAIR_LOCK:
+                    previous, existing = SyncSnapshot.read(gp, target)
+                    if not force_sync and existing and previous.png_revision and previous.png_revision[1]:
+                        # 另一条同名请求可能已在等待期间完成，复用通过身份复核的新卡。
+                        return target, gp.cards_dir / f"{stem}.png"
+                    stats = self.sync_all(chars=[target], force=force_sync, data_dir=paths.data_dir, proxy=proxy)
+                    current, data = SyncSnapshot.read(gp, target)
+                if ((isinstance(stats, dict) and (stats.get("failed") or stats.get("total") == 0))
+                        or not data or not current.refreshed(previous)):
+                    raise RuntimeError(f"「{target}」未能完成同步，已保留原缓存。")
+                return target, gp.cards_dir / f"{stem}.png"
         raise FileNotFoundError(f"未找到角色「{raw_name}」（归一化：{name}）的可用资料或卡片，请先同步该角色。")
 
     def prepare_render_context(
@@ -265,6 +297,10 @@ class BaseGameAdapter(ABC):
     @abstractmethod
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         """攻略就绪门控：判断角色攻略核心字段是否齐备，可用于自动推送。"""
+
+    def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
+        """在宽松模式和重启恢复中同样生效。"""
+        return bool((char_json.get("meta") or {}).get("guide_pending"))
 
     def evaluate_quality(self, char_json: dict[str, Any]) -> list[str]:
         """统一卡片质量校验钩子：检测英文泄漏、降级标记与关键信息缺失。"""

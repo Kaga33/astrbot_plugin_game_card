@@ -35,7 +35,9 @@ def _iter_adapter_classes() -> list[type[BaseGameAdapter]]:
             try:
                 adapter_mod = importlib.import_module(f"{mod_info.name}.adapter")
                 modules_to_scan = [module, adapter_mod]
-            except ModuleNotFoundError:
+            except ModuleNotFoundError as exc:
+                if exc.name != f"{mod_info.name}.adapter":
+                    raise
                 modules_to_scan = [module]
         else:
             modules_to_scan = [module]

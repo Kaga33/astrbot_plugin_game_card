@@ -53,10 +53,10 @@ _WIN_RESERVED_NAMES = frozenset(
 
 def safe_filename(name: str) -> str:
     """将角色名清洗为安全的文件名（不含路径分隔符、Windows 保留名或非法字符）。"""
-    cleaned = re.sub(r'[\\/:*?"<>|]+', "_", str(name or "")).strip().rstrip(". ")
+    cleaned = re.sub(r'[\x00-\x1f\\/:*?"<>|]+', "_", str(name or "")).strip(". ")
     if not cleaned:
         return ""
-    stem = cleaned.split(".", 1)[0].upper()
+    stem = cleaned.split(".", 1)[0].rstrip().upper()
     if stem in _WIN_RESERVED_NAMES:
         return f"_{cleaned}"
     return cleaned
@@ -238,6 +238,9 @@ class AliasResolver:
         norm_query = normalize_key(query)
         norm_resolved = normalize_key(resolved)
 
+        if not norm_query or not norm_resolved:
+            return MatchResult(None)
+
         # L1: 精确别名或归一化全等命中
         if norm_resolved and norm_resolved in cand_by_norm:
             return MatchResult(cand_by_norm[norm_resolved], match_tier="L1")
@@ -337,6 +340,8 @@ class AliasResolver:
         if resolved_en is None and re.search(r"[A-Za-z]", query):
             if suffix.lower() == ".json":
                 resolved_en = _load_en_names_from_chars_dir(base_dir, stems)
+            elif suffix.lower() == ".png" and fallback_chars_dir is not None:
+                resolved_en = _load_en_names_from_chars_dir(Path(fallback_chars_dir), stems)
             elif suffix.lower() == ".png" and base_dir.name == "cards":
                 resolved_en = _load_en_names_from_chars_dir(base_dir.parent / "chars", stems)
 

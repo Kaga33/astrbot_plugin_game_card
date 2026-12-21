@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import http.client
+import ipaddress
 import json
 import os
 import urllib.error
@@ -15,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .aliases import safe_filename
+from .storage import atomic_write_text
 from .quality import evaluate_card_quality, has_profile_mismatch, nte_guide_gaps
 
 
@@ -61,9 +63,7 @@ def save_cached_dict(cache_path: Path, payload: dict[str, Any]) -> None:
         "saved_at": _now_iso(),
         "data": payload,
     }
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(envelope, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    atomic_write_text(p, json.dumps(envelope, ensure_ascii=False, indent=2))
 
 
 def load_url_manifest(manifest_path: Path) -> dict[str, str]:
@@ -84,9 +84,7 @@ def save_url_manifest(manifest_path: Path, manifest: dict[str, str]) -> None:
     """原子写入资产 URL 指纹映射表。"""
     p = Path(manifest_path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, p)
+    atomic_write_text(p, json.dumps(manifest, ensure_ascii=False, indent=2))
 
 
 def should_redownload_asset(
@@ -160,13 +158,15 @@ def _profile_coverage(data: dict[str, Any], *, compare_counts: bool = True) -> d
                 counts[f"materials_complete:{name}"] = 1
             if all(isinstance(mat, dict) and mat.get("icon_local") for mat in group):
                 counts[f"material_icons:{name}"] = 1
-    for key in ("potentials", "awakenings", "mindscapes", "resonances", "skills"):
+    for key in ("potentials", "awakenings", "mindscapes", "resonances", "resonance_chains", "skills"):
         group = (data.get("skills") or {}).get("priority") if key == "skills" else ch.get(key)
         items = [item for item in group or [] if isinstance(item, dict)]
         counts[f"icons:{key}"] = sum(bool(item.get("icon_local")) for item in items)
         if key == "potentials":
             counts["potential_stages"] = sum(bool(item.get("stage_icon_local")) for item in items)
         if key != "skills":
+            # “意象影画 1”等旧版占位标题没有正文，不能阻止新资料替换。
+            counts[f"titles:{key}"] = sum(bool(item.get("title") and item.get("summary")) for item in items)
             counts[f"text:{key}"] = sum(bool(item.get("summary")) for item in items)
     return counts
 
@@ -231,11 +231,33 @@ def card_regressions(
     if has_profile_mismatch(gid, old_json, file_stem=safe_filename(intended_name)):
         return new_issues
     old_issues = evaluate_card_quality(gid, old_json)
-    reasons: list[str] = []
-    if len(new_issues) > len(old_issues):
-        reasons = [issue for issue in new_issues if issue not in old_issues]
-        if "degraded_sync" in reasons and new_meta.get("quality_issues"):
-            reasons = list(dict.fromkeys([*new_meta["quality_issues"], *reasons]))
+    reasons = [issue for issue in new_issues if issue not in old_issues]
+    if "degraded_sync" in reasons and new_meta.get("quality_issues"):
+        reasons = list(dict.fromkeys([*new_meta["quality_issues"], *reasons]))
+    if gid == "wuthering_waves" and new_meta.get("ww_source_revision") and not old_meta.get("ww_source_revision"):
+        from .games.wuthering_waves.parser import verified_legacy_view
+        old_json = verified_legacy_view(old_json)
+    old_skills = old_json.get("skills") or {}
+    old_order = old_skills.get("priority_text")
+    if (gid == "zzz" and not old_meta.get("zzz_guide_version") and not old_meta.get("overrides_applied")
+            and new_meta.get("zzz_guide_version") and old_order == "核心技 > 普通攻击 > 特殊技 > 连携技"):
+        # 这个固定顺序在旧版缺 skillOrder 时也会生成。保留可核实的技能图标。
+        old_order = ""
+        if not any(sk.get("icon_local") for sk in old_skills.get("priority") or []):
+            old_json = {**old_json, "skills": {}}
+    if old_order and not (new_json.get("skills") or {}).get("priority_text"):
+        reasons.append("coverage_lost:skills:priority_text")
+    if gid == "zzz" and old_meta.get("zzz_guide_version"):
+        if (old_json.get("character") or {}).get("rarity_grade") and not (new_json.get("character") or {}).get("rarity_grade"):
+            reasons.append("coverage_lost:rarity_grade")
+        known = {item.get("name") for item in (old_json.get("w_engines") or {}).get("items") or []
+                 if item.get("rarity_grade")}
+        if any(item.get("name") in known and not item.get("rarity_grade")
+               for item in (new_json.get("w_engines") or {}).get("items") or []):
+            reasons.append("coverage_lost:w_engine_rarity")
+    if (gid in ("zzz", "wuthering_waves") and new_meta.get("guide_pending")
+            and not old_meta.get("guide_pending") and (old_meta.get("zzz_guide_version") or old_meta.get("ww_source_revision"))):
+        reasons.append("coverage_lost:guide")
     if (gid == "nte" and new_meta.get("nte_rate_pending")
             and "异环信息站" in (old_meta.get("profile_sources") or [])):
         reasons.append("coverage_lost:awakening_rate")
@@ -281,7 +303,8 @@ def resolve_rsc_value(
 ) -> Any:
     """解析 Next.js RSC 引用并清洗 '$undefined' 等占位字符串，防止 str.get 崩溃。"""
     cur = val
-    for _ in range(4):
+    seen = set()
+    while True:
         if isinstance(cur, str):
             s = cur.strip()
             if not s or s in ("$undefined", "$NaN", "$Infinity", "$-Infinity"):
@@ -289,16 +312,15 @@ def resolve_rsc_value(
                 break
             if s.startswith("$") and len(s) <= 8:
                 ref_id = s[1:]
-                if ref_id in rsc_lines:
-                    raw_ref = rsc_lines[ref_id].strip()
-                    if raw_ref.startswith(("{", "[")):
+                if ref_id in rsc_lines and ref_id not in seen:
+                    seen.add(ref_id)
+                    cur = rsc_lines[ref_id].strip()
+                    if cur.startswith('"'):
                         try:
-                            cur = json.loads(raw_ref)
-                            continue
-                        except Exception:
-                            pass
-                    cur = raw_ref
-                    break
+                            cur = json.loads(cur)
+                        except ValueError:
+                            cur = None
+                    continue
                 cur = None
                 break
             if s.startswith(("{", "[")):
@@ -324,10 +346,24 @@ def first_asset_url(*candidates: Any) -> str:
     for candidate in candidates:
         if not isinstance(candidate, str):
             continue
+        if any(ord(c) < 32 or ord(c) == 127 for c in candidate):
+            continue
         url = candidate.strip()
+        if url.startswith("//"):
+            url = "https:" + url
         try:
             parsed = urlsplit(url)
-            if (parsed.scheme in {"http", "https"} and parsed.hostname and not parsed.username
+            host = (parsed.hostname or "").rstrip(".").lower()
+            if host == "localhost" or host.endswith(".localhost"):
+                continue
+            try:
+                address = ipaddress.ip_address(host)
+            except ValueError:
+                pass
+            else:
+                if not address.is_global or address.is_multicast:
+                    continue
+            if (parsed.scheme in {"http", "https"} and host and parsed.username is None
                     and not any(ch.isspace() for ch in parsed.netloc) and parsed.port != 0):
                 return url
         except ValueError:
@@ -357,6 +393,7 @@ class AssetLocalizer:
         )
         self.failed_urls: set[str] = failed_urls if failed_urls is not None else set()
         self.download_fn = download_fn
+        self.failed_jobs: set[tuple[str, str]] = set()
         self._jobs: list[tuple[dict[str, Any], str, str, str, bool]] = []
 
     def bind(
@@ -373,11 +410,17 @@ class AssetLocalizer:
         if not url or self.game_paths is None:
             target[field_key] = ""
             return
+        dest = self.game_paths.data_dir / rel_path
+        if (Path(rel_path).is_absolute() or ".." in Path(rel_path).parts or dest.is_symlink()
+                or not dest.resolve().is_relative_to(self.game_paths.assets_dir.resolve())):
+            target[field_key] = ""
+            return
         if redownload_if_untracked is None:
             redownload_if_untracked = rel_path.endswith(("/portrait.png", "/stand.png"))
         self._jobs.append((target, field_key, url, rel_path, redownload_if_untracked))
 
     def flush(self, *, max_workers: int = 6, save_manifest: bool = True) -> None:
+        self.failed_jobs.clear()
         if not self._jobs or self.game_paths is None or self.download_fn is None:
             self._jobs.clear()
             return
@@ -389,9 +432,6 @@ class AssetLocalizer:
                 continue
             dest = self.game_paths.data_dir / rel_path
             existing_ok = dest.is_file() and dest.stat().st_size > 0
-            if url in self.failed_urls:
-                results[rel_path] = rel_path if existing_ok else ""
-                continue
             need_dl = should_redownload_asset(
                 dest,
                 url,
@@ -399,6 +439,10 @@ class AssetLocalizer:
                 rel_path,
                 redownload_if_untracked=untracked_flag,
             )
+            if need_dl and url in self.failed_urls:
+                self.failed_jobs.add((rel_path, url))
+                results[rel_path] = rel_path if existing_ok else ""
+                continue
             if not need_dl and existing_ok:
                 seed_url_manifest_entry(self.url_manifest, rel_path, url)
                 results[rel_path] = rel_path
@@ -409,7 +453,11 @@ class AssetLocalizer:
 
             def _run_one(item: tuple[str, tuple[str, Path, bool]]) -> tuple[str, str, bool]:
                 rel_p, (u, d, force_dl) = item
-                ok = bool(self.download_fn(u, d, force=force_dl))
+                try:
+                    ok = bool(self.download_fn(u, d, force=force_dl)) and d.is_file() and d.stat().st_size > 0
+                except Exception:
+                    # 下载器可由各适配器注入，单张异常不能抹掉同批成功项的指纹。
+                    ok = False
                 return rel_p, u, ok
 
             if max_workers > 1 and len(unique_downloads) > 1:
@@ -428,6 +476,7 @@ class AssetLocalizer:
                     results[rel_p] = rel_p
                 else:
                     self.failed_urls.add(u)
+                    self.failed_jobs.add((rel_p, u))
                     results[rel_p] = rel_p if existing_ok else ""
 
         for target, field_key, _, rel_path, _ in self._jobs:
@@ -466,7 +515,7 @@ def trim_transparent_image(im: Any, *, alpha_threshold: int = 8) -> Any:
 
 
 def trim_portrait_file_if_needed(img_path: Path) -> bool:
-    """对本地立绘 PNG 原地裁剪多余透明留白（幂等，无显著留白时不改写磁盘）。"""
+    """对本地立绘 PNG/WebP 原地裁剪多余透明留白（幂等，无显著留白时不改写磁盘）。"""
     import threading
     from PIL import Image
 
@@ -483,7 +532,10 @@ def trim_portrait_file_if_needed(img_path: Path) -> bool:
                 return False
             if trimmed.mode not in ("RGB", "RGBA"):
                 trimmed = trimmed.convert("RGBA")
-            trimmed.save(tmp_path, format="PNG")
+            if p.suffix.lower() == ".webp":
+                trimmed.save(tmp_path, format="WEBP", lossless=True)
+            else:
+                trimmed.save(tmp_path, format="PNG")
         os.replace(tmp_path, p)
         return True
     except Exception:

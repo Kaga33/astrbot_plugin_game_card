@@ -43,12 +43,6 @@
 {% endblock %}
 
 {% block extra_styles %}
-  .hero-stand {
-    height: max(100%, 700px);
-    width: auto;
-    left: 50%;
-    transform: translate(-50%, calc(100% - 100cqh));
-  }
   .stars {
     color: #f6c945;
     font-size: 16px;
@@ -270,10 +264,20 @@
 {% block root_attrs %}data-element="{{ character.element_key }}"{% endblock %}
 
 {% block content %}
+  {% set weapons = weapons or {} %}
+  {% set weapon_items = weapons.get("items") or [] %}
+  {% set skills = skills or {} %}
+  {% set stats = (graduation_stats or {}).get("items") or [] %}
+  {% set echoes = echoes or {} %}
+  {% set main_echo = echoes.main_echo or {} %}
+  {% set teams = teams or {} %}
+  {% set team_items = teams.get("items") or [] %}
+  {% set materials = materials or {} %}
+  {% set stand = character.portrait_stand_local or character.portrait_local %}
   <!-- 1. SPLIT COMMAND HERO -->
   <header class="command-hero">
     <div class="portrait-pane">
-      {% if character.portrait_local and character.show_bg_splash is not sameas false %}
+      {% if character.portrait_local and character.portrait_local != stand and character.show_bg_splash is not sameas false %}
       <img class="hero-bg-splash" src="{{ character.portrait_local }}" alt="{{ character.name }}背景立绘" />
       {% endif %}
       <div class="portrait-scrim"></div>
@@ -282,11 +286,7 @@
         {% if character.en_name %}<span>{{ character.en_name }}</span>{% endif %}
       </div>
 
-      {% if character.portrait_stand_local %}
-      <div class="hero-stand-wrap">
-        <img class="hero-stand" src="{{ character.portrait_stand_local }}" alt="{{ character.name }}立绘" />
-      </div>
-      {% endif %}
+      {{ portrait_figure(character, stand) }}
 
       <div class="portrait-bottom-cap">
         <span>{{ character.title }}</span>
@@ -301,19 +301,25 @@
         </div>
 
         <div class="hero-badges">
-          <span class="stars {% if character.rarity == 4 %}star-4{% endif %}">{% for _ in range(character.rarity) %}★{% endfor %}</span>
+          {% if character.rarity is integer and character.rarity in (1, 2, 3, 4, 5) %}
+          <span class="stars {% if character.rarity == 4 %}star-4{% endif %}">{% for _ in range(character.rarity|int) %}★{% endfor %}</span>
+          {% endif %}
+          {% if character.element %}
           <span class="meta-pill">
             {% if character.camp_icon_local %}
             <img class="camp-icon" src="{{ character.camp_icon_local }}" alt="" />
             {% endif %}
             <span>{{ character.element }}</span>
           </span>
+          {% endif %}
+          {% if character.weapon_type %}
           <span class="meta-pill weapon-pill">
             {% if character.weapon_type_icon_uri %}
             <span class="weapon-type-icon" style="--weapon-icon: url('{{ character.weapon_type_icon_uri }}');" aria-hidden="true"></span>
             {% endif %}
             <span>{{ character.weapon_type }}</span>
           </span>
+          {% endif %}
         </div>
 
         <div class="hero-name-row">
@@ -324,7 +330,8 @@
         </div>
 
         <div class="hero-tags">
-          {% for tag in character.role_tags %}
+          {% if meta and meta.guide_pending %}<span class="role-tag">攻略待补</span>{% endif %}
+          {% for tag in character.role_tags or [] %}
           <span class="role-tag">{{ tag }}</span>
           {% endfor %}
         </div>
@@ -334,12 +341,13 @@
       <div class="hero-quote">{{ character.role_comment }}</div>
       {% endif %}
 
+      {% if character.resonance_chains %}
       <div class="chain-block">
         <div class="chain-header">
-          <span class="chain-title">关键共鸣链简评</span>
+          <span class="chain-title">共鸣链</span>
           <span class="sec-code">M1 – M6</span>
         </div>
-        <div class="chain-summary-text">{{ character.chain_summary }}</div>
+        {% if character.chain_summary %}<div class="chain-summary-text">{{ character.chain_summary }}</div>{% endif %}
         <div class="chain-matrix">
           {% for c in character.resonance_chains %}
           <div class="chain-node {% if c.recommended %}rec{% endif %}">
@@ -357,9 +365,11 @@
           {% endfor %}
         </div>
       </div>
+      {% endif %}
     </div>
   </header>
 
+  {% if weapon_items %}
   <!-- 2. FULL-WIDTH WEAPONS SHOWCASE -->
   <section class="section">
     <div class="sec-head">
@@ -370,9 +380,8 @@
       <span class="sec-code">{{ weapons.order_text }}</span>
     </div>
 
-    {% if weapons['items'] %}
-      {% set top_w = weapons['items'][0] %}
-      <div class="weapon-primary r{{ top_w.rarity if top_w.rarity in (3, 4, 5) else 4 }}">
+      {% set top_w = weapon_items[0] %}
+      <div class="weapon-primary r{{ top_w.rarity if top_w.rarity in (3, 4, 5) else 0 }}">
         <div class="weapon-icon-box">
           {% if top_w.icon_local %}<img src="{{ top_w.icon_local }}" alt="{{ top_w.name }}" />{% endif %}
           <div class="weapon-rarity-bar"></div>
@@ -380,7 +389,7 @@
         <div class="weapon-info">
           <div class="weapon-top">
             <span class="weapon-name">{{ top_w.name }}</span>
-            <span class="weapon-tier">{{ top_w.tier }}</span>
+            {% if top_w.tier %}<span class="weapon-tier">{{ top_w.tier }}</span>{% endif %}
           </div>
           <div class="weapon-stats">
             {% if top_w.atk_90 %}<span>90级攻击 <strong>{{ top_w.atk_90 }}</strong></span>{% endif %}
@@ -390,11 +399,11 @@
         </div>
       </div>
 
-      {% set alt_weapons = weapons['items'][1:] %}
+      {% set alt_weapons = weapon_items[1:] %}
       {% if alt_weapons %}
       <div class="weapon-alts-grid cols-{{ 1 if alt_weapons|length == 1 else (2 if alt_weapons|length == 2 else 3) }}">
         {% for w in alt_weapons %}
-        <div class="weapon-alt r{{ w.rarity if w.rarity in (3, 4, 5) else 4 }}">
+        <div class="weapon-alt r{{ w.rarity if w.rarity in (3, 4, 5) else 0 }}">
           <div class="weapon-alt-head">
             <div class="weapon-icon-box">
               {% if w.icon_local %}<img src="{{ w.icon_local }}" alt="{{ w.name }}" />{% endif %}
@@ -404,7 +413,7 @@
               <div class="weapon-top">
                 <span class="weapon-name">{{ w.name }}</span>
               </div>
-              <div style="margin-top:4px;"><span class="weapon-tier">{{ w.tier }}</span></div>
+              {% if w.tier %}<div style="margin-top:4px;"><span class="weapon-tier">{{ w.tier }}</span></div>{% endif %}
             </div>
           </div>
           <div class="weapon-stats">
@@ -416,24 +425,23 @@
         {% endfor %}
       </div>
       {% endif %}
-    {% else %}
-    <div class="empty-hint">暂无武器推荐攻略数据</div>
-    {% endif %}
 
     {% if weapons.note %}
     <div class="weapon-footnote">{{ weapons.note }}</div>
     {% endif %}
   </section>
 
-  <!-- 3. TWO-COLUMN: SKILLS (LEFT) & BENCHMARKS (RIGHT) -->
-  <section class="two-col">
+  {% endif %}
+  {% set show_skills = skills.priority or skills.priority_text or skills.rotation %}
+  {% if show_skills and stats %}<section class="two-col">{% endif %}
+  {% if show_skills %}
     <div class="section">
       <div class="sec-head">
         <div class="sec-title-wrap">
           <div class="sec-bar"></div>
-          <h2 class="sec-title">技能加点与手法</h2>
+          <h2 class="sec-title">{{ "技能加点与手法" if skills.priority_text else "技能" }}</h2>
         </div>
-        <span class="sec-code">SKILL PRIORITY</span>
+        <span class="sec-code">{{ "SKILL PRIORITY" if skills.priority_text else "SKILLS" }}</span>
       </div>
 
       {{ skill_panel(skills, 3) }}
@@ -442,29 +450,13 @@
       {% endif %}
     </div>
 
-    <div class="section">
-      <div class="sec-head">
-        <div class="sec-title-wrap">
-          <div class="sec-bar"></div>
-          <h2 class="sec-title">毕业参考面板 &amp; 阈值</h2>
-        </div>
-        <span class="sec-code">LV.90 TARGET</span>
-      </div>
+  {% endif %}
+  {{ stat_panel(stats, "属性与词条参考", "STATS") }}
+  {% if show_skills and stats %}</section>{% endif %}
 
-      <div class="gauge-grid">
-        {% for g in graduation_stats['items'] %}
-        <div class="gauge-card {% if g.highlight %}hi{% endif %}">
-          <div class="gauge-top">
-            <span class="gauge-label">{{ g.label }}</span>
-            <span class="gauge-val">{{ g.value }}</span>
-          </div>
-          <div class="gauge-sub">{{ g.sub }}</div>
-        </div>
-        {% endfor %}
-      </div>
-    </div>
-  </section>
-
+  {% set show_echo = echoes.sets or main_echo.name %}
+  {% set show_terms = echoes.main_stats or echoes.sub_stats or echoes.cost_note or echoes.cost_slots %}
+  {% if show_echo or show_terms %}
   <!-- 4. ECHO CORE BUILD -->
   <section class="section">
     <div class="sec-head">
@@ -472,13 +464,13 @@
         <div class="sec-bar"></div>
         <h2 class="sec-title">声骸核心配置</h2>
       </div>
-      <span class="sec-code">ECHO BUILD // COST {{ echoes.cost_plan }}</span>
+      <span class="sec-code">ECHO BUILD{% if echoes.cost_plan %} // COST {{ echoes.cost_plan }}{% endif %}</span>
     </div>
 
-    {% if echoes.sets or echoes.main_echo.name or echoes.main_stats %}
-    <div class="echo-grid">
+    <div{% if show_echo and show_terms %} class="echo-grid"{% endif %}>
+      {% if show_echo %}
       <div class="echo-left">
-        {% for es in echoes.sets %}
+        {% for es in echoes.sets or [] %}
         <div class="echo-card">
           {% if es.icon_local %}<img class="echo-set-icon" src="{{ es.icon_local }}" alt="{{ es.name }}" />{% endif %}
           <div>
@@ -494,30 +486,35 @@
         </div>
         {% endfor %}
 
-        {% if echoes.main_echo.name %}
+        {% if main_echo.name %}
         <div class="echo-card">
-          {% if echoes.main_echo.icon_local %}<img class="echo-main-icon" src="{{ echoes.main_echo.icon_local }}" alt="{{ echoes.main_echo.name }}" />{% endif %}
+          {% if main_echo.icon_local %}<img class="echo-main-icon" src="{{ main_echo.icon_local }}" alt="{{ main_echo.name }}" />{% endif %}
           <div>
             <div class="echo-head">
-              <span class="echo-name">主声骸：{{ echoes.main_echo.name }}</span>
-              {% if echoes.main_echo.cost %}<span class="echo-tag">COST {{ echoes.main_echo.cost }}{% if echoes.main_echo.tier %} · {{ echoes.main_echo.tier }}{% endif %}</span>{% endif %}
+              <span class="echo-name">主声骸：{{ main_echo.name }}</span>
+              {% if main_echo.cost %}<span class="echo-tag">COST {{ main_echo.cost }}{% if main_echo.tier %} · {{ main_echo.tier }}{% endif %}</span>{% endif %}
             </div>
-            <div class="echo-desc">{{ echoes.main_echo.note }}</div>
+            <div class="echo-desc">{{ main_echo.note }}</div>
           </div>
         </div>
         {% endif %}
       </div>
 
+      {% endif %}
+      {% if show_terms %}
       <div class="echo-right">
+        {% if echoes.cost_note or echoes.cost_slots %}
         <div class="cost-row">
           <span class="cost-title">{{ echoes.cost_note }}</span>
           <div class="cost-slots">
-            {% for c in echoes.cost_slots %}
+            {% for c in echoes.cost_slots or [] %}
             <div class="cost-badge {% if c == 4 %}c4{% elif c == 1 %}c1{% endif %}">C{{ c }}</div>
             {% endfor %}
           </div>
         </div>
 
+        {% endif %}
+        {% if echoes.main_stats %}
         <div class="main-stat-table">
           {% for ms in echoes.main_stats %}
           <div class="ms-row">
@@ -527,6 +524,7 @@
           {% endfor %}
         </div>
 
+        {% endif %}
         {% if echoes.sub_stats %}
         <div class="substat-block">
           <div class="substat-label">副词条优先级</div>
@@ -539,12 +537,12 @@
         </div>
         {% endif %}
       </div>
+      {% endif %}
     </div>
-    {% else %}
-    <div class="empty-hint">暂无声骸推荐配置数据</div>
-    {% endif %}
   </section>
+  {% endif %}
 
+  {% if team_items or teams.general_note %}
   <!-- 5. RECOMMENDED TEAMS -->
   <section class="section">
     <div class="sec-head">
@@ -559,9 +557,9 @@
     <div class="team-general">{{ teams.general_note }}</div>
     {% endif %}
 
-    {% if teams['items'] %}
-    <div class="team-list {% if teams['items']|length == 1 %}single{% endif %}">
-      {% for tm in teams['items'] %}
+    {% if team_items %}
+    <div class="team-list {% if team_items|length == 1 %}single{% endif %}">
+      {% for tm in team_items %}
       <div class="team-card">
         <div class="team-head">
           <span class="team-name">{{ tm.name }}</span>
@@ -569,13 +567,13 @@
         </div>
 
         <div class="avatar-strip">
-          {% for m in tm.members %}
+          {% for m in tm.members or [] %}
           <div class="mate-item {% if m.name == character.name %}is-self{% endif %}">
             <div class="mate-avatar">
               {% if m.avatar_local %}
               <img src="{{ m.avatar_local }}" alt="{{ m.name }}" />
               {% else %}
-              <span>{{ m.name[0] }}</span>
+              <span>{{ (m.name or "")[:1] }}</span>
               {% endif %}
             </div>
             <div class="mate-name">{{ m.name }}</div>
@@ -594,10 +592,9 @@
       </div>
       {% endfor %}
     </div>
-    {% elif not teams.general_note %}
-    <div class="empty-hint">暂无配队推荐数据</div>
     {% endif %}
   </section>
+  {% endif %}
 
   {% if materials.ascension_90 or materials.skill_upgrade %}
   <!-- 6. GAME INVENTORY GRID MATERIALS -->
@@ -620,6 +617,6 @@
 {% block footer %}
   <footer class="footer">
     <span>SOURCE: KUROBBS WUTHERING WAVES WIKI</span>
-    <span>UPDATED {{ meta.fetched_at }} // 900PX @ 2X</span>
+    <span>UPDATED {{ (meta or {}).get("fetched_at", "") }} // 900PX @ 2X</span>
   </footer>
 {% endblock %}

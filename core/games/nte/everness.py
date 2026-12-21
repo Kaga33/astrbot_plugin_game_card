@@ -34,6 +34,8 @@ _STATS = {
 def _stats(esper: dict) -> dict:
     values = {}
     for stat in esper.get("stats") or []:
+        if not isinstance(stat, dict):
+            continue
         key, levels = stat.get("id_stats"), stat.get("values")
         if key not in _STATS or not isinstance(levels, list) or len(levels) != 80:
             continue
@@ -63,11 +65,15 @@ def _match(esper: dict, profile: dict, cid: str, terms: dict) -> tuple[list[tupl
     portrait = re.search(r"/([A-Za-z0-9_]+)_Normal\.png$", profile.get("portrait") or "")
     owner = portrait[1] if portrait else profile.get("en_name") or ""
     for row in esper.get("abilities") or []:
-        kind, name = row["type"], row["name"]
-        if kind == "passive" and row["type_name"] in ("被动技能", "Passive Skill"):
+        if not isinstance(row, dict):
+            continue
+        kind, name, label = row.get("type"), row.get("name"), row.get("type_name")
+        if not all(isinstance(v, str) and v for v in (kind, name, label)):
+            continue
+        if kind == "passive" and label in ("被动技能", "Passive Skill"):
             matches = [p for p in passives if p.get("name") == name]
             suffix = r"Pas[1-9]"
-        elif kind in _SLOTS and _SLOTS[kind] == _LOCAL_SLOTS.get(row["type_name"], row["type_name"]):
+        elif kind in _SLOTS and _SLOTS[kind] == _LOCAL_SLOTS.get(label, label):
             matches = [skills.get(_SLOTS[kind]) or {}]
             suffix = kind
         else:
@@ -87,7 +93,7 @@ def _match(esper: dict, profile: dict, cid: str, terms: dict) -> tuple[list[tupl
         if index not in range(1, 7):
             continue
         key = f"UI/player/YH_UI_juexingICON/{cid}_{index}"
-        rows = [r for r in esper.get("awaken") or [] if r.get("icon") == "/Game/UI/" + key]
+        rows = [r for r in esper.get("awaken") or [] if isinstance(r, dict) and r.get("icon") == "/Game/UI/" + key]
         if len(rows) == 1 and rows[0].get("name") == node.get("title"):
             images.append((node, ASSETS + key + ".webp"))
     if len({id(t) for t, _ in images}) != len(images) or len({u for _, u in images}) != len(images):
@@ -126,7 +132,7 @@ def enrich_station_profile(
             if online:
                 get_text(ref, proxy=proxy, timeout=6, max_bytes=1_000_000, cookie_jar=language)
                 rows = fetch(_LIST, {})["espers"]
-                ids = [r["id"] for r in rows if r.get("name") == name]
+                ids = [r.get("id") for r in rows if isinstance(r, dict) and r.get("name") == name]
                 if not ids:
                     continue
                 if len(ids) != 1 or not isinstance(ids[0], str) or not re.fullmatch(r"[1-9][0-9]{2,7}", ids[0]):

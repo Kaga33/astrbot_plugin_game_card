@@ -12,7 +12,7 @@ from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, get_runtime_paths
-from ...quality import evaluate_card_quality
+from ...quality import has_profile_mismatch, evaluate_card_quality
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -33,6 +33,7 @@ from .sources import (
     fetch_prydwen_endfield_slugs,
     load_i18n_terms,
     merge_prydwen_catalog_entries,
+    profile_text,
     resolve_prydwen_slug,
 )
 
@@ -52,7 +53,8 @@ def _profile_gaps(data: dict[str, Any]) -> list[str]:
     if (ch.get("name") == "管理员" and meta.get("operator_id") == "chr_9000_endmin"
             and meta.get("cep_pending_potential") == 5 and "CEP" in (meta.get("profile_sources") or [])):
         expected.remove(5)
-    if {p.get("node_num") for p in pots if p.get("title") and p.get("summary")} != expected:
+    complete = {p.get("node_num") for p in pots if profile_text(p.get("title")) and profile_text(p.get("summary"))}
+    if complete != expected or len(pots) != len(expected):
         gaps.append("missing_operator_potentials")
     return gaps
 
@@ -77,6 +79,8 @@ def is_endfield_char_missing_data(json_path: Path, expected_template_hash: str) 
     except Exception:
         return True
     if not isinstance(data, dict):
+        return True
+    if has_profile_mismatch("endfield", data, file_stem=json_path.stem):
         return True
     meta = data.get("meta") or {}
     if meta.get("template_hash") != expected_template_hash or _needs_profile_update(data):
@@ -144,9 +148,11 @@ class EndfieldAdapter(BaseGameAdapter):
             )
         return entries
 
-    def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
-        """攻略就绪门控：校验推荐武器、装备套装/词条与配队是否齐全。"""
-        missing: list[str] = []
+    @staticmethod
+    def _guide_gaps(char_json: dict[str, Any]) -> list[str]:
+        missing = _profile_gaps(char_json)
+        if (char_json.get("meta") or {}).get("guide_pending"):
+            missing.append("guide_pending")
         if not (char_json.get("weapons") or {}).get("items"):
             missing.append("weapons")
 
@@ -158,6 +164,14 @@ class EndfieldAdapter(BaseGameAdapter):
         if not ((teams.get("items") or []) or (teams.get("general_note") or "").strip()):
             missing.append("teams")
 
+        return missing
+
+    def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
+        return bool(self._guide_gaps(char_json) or (char_json.get("meta") or {}).get("degraded"))
+
+    def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
+        """攻略就绪门控：校验推荐武器、装备套装/词条与配队是否齐全。"""
+        missing = self._guide_gaps(char_json)
         for issue in self.evaluate_quality(char_json):
             if issue not in missing:
                 missing.append(issue)
@@ -268,6 +282,7 @@ class EndfieldAdapter(BaseGameAdapter):
             browser = p.chromium.launch(**launch_kwargs)
             try:
                 render_page = browser.new_page(
+                    offline=True,
                     viewport={"width": 900, "height": 1200},
                     device_scale_factor=2,
                 )
@@ -289,6 +304,7 @@ class EndfieldAdapter(BaseGameAdapter):
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
                                     and meta.get("schema_version") == SCHEMA_VERSION
+                                    and not has_profile_mismatch(self.game_id, old, file_stem=sname)
                                     and not self.needs_profile_update(old)
                                     and not self.evaluate_quality(old)
                                 ):

@@ -21,6 +21,7 @@ from unittest import mock
 
 import cli
 from api_server import _LAST_ONLINE_SYNC_AT, dispatch_api_request
+from core.renderer import get_template_hash
 from core import (
     CatalogEntry,
     PushStateStore,
@@ -393,7 +394,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     for cname in char_names:
                         sname = safe_filename(cname)
                         (gp.chars_dir / f"{sname}.json").write_text(
-                            json.dumps({"character": {"name": cname, "rarity": 6}}),
+                            json.dumps({"character": {"name": cname, "rarity": 6}, "meta": {"catalog_update_at": "v1"}}),
                             encoding="utf-8",
                         )
                         (gp.cards_dir / f"{sname}.png").write_bytes(b"PNG")
@@ -490,7 +491,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 if names == ["新干员"]:
                     gpath = RuntimePaths.from_data_dir(data_dir).for_game(adapter.game_id)
                     (gpath.chars_dir / "新干员.json").write_text(
-                        json.dumps({"character": {"name": "新干员", "rarity": 6}}),
+                        json.dumps({"character": {"name": "新干员", "rarity": 6}, "meta": {"catalog_update_at": "r1"}}),
                         encoding="utf-8",
                     )
                     (gpath.cards_dir / "新干员.png").write_bytes(b"NEW-PNG")
@@ -522,7 +523,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     render_and_commit_character(
                         None,
                         None,  # type: ignore[arg-type]
-                        {"version": "new"},
+                        {"version": "new", "character": {"name": "星见雅"}},
                         "new md",
                         json_path,
                         md_path,
@@ -544,7 +545,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 size = render_and_commit_character(
                     None,
                     None,  # type: ignore[arg-type]
-                    {"version": "new"},
+                    {"version": "new", "character": {"name": "星见雅"}},
                     "new md",
                     json_path,
                     md_path,
@@ -567,14 +568,15 @@ with tempfile.TemporaryDirectory() as tmp:
                 gp.ensure_dirs()
                 (gp.chars_dir / "坏数据.json").write_text("{broken-json", encoding="utf-8")
 
+            # 在替换模块表之前完成发现，避免缓存的适配器引用已被恢复操作移除的模块。
+            adapters = [get_adapter(gid) for gid in ("wuthering_waves", "zzz", "endfield", "nte")]
             fake_pw_cm = mock.MagicMock()
             fake_browser = mock.MagicMock()
             fake_pw_cm.__enter__.return_value.chromium.launch.return_value = fake_browser
             fake_pw_mod = mock.MagicMock(sync_playwright=mock.MagicMock(return_value=fake_pw_cm))
 
             with mock.patch.dict(sys.modules, {"playwright": mock.MagicMock(), "playwright.sync_api": fake_pw_mod}):
-                for gid in ("wuthering_waves", "zzz", "endfield", "nte"):
-                    adapter = get_adapter(gid)
+                for adapter in adapters:
                     stats = adapter.sync_all(render_only=True, data_dir=paths.data_dir)
                     self.assertEqual(stats["failed"], 1)
 
@@ -814,8 +816,9 @@ with tempfile.TemporaryDirectory() as tmp:
 
         fake_opener = mock.MagicMock(open=mock.MagicMock(side_effect=dup_open))
         with mock.patch("urllib.request.build_opener", return_value=fake_opener):
-            entries = ww.probe_catalog()
-            self.assertEqual(len(entries), 100)
+            # 不能用重复页生成的截断目录建立基线。
+            with self.assertRaisesRegex(RuntimeError, "分页不完整"):
+                ww.probe_catalog()
             self.assertEqual(dup_calls, 2)
 
         # 场景 B：持续返回不同页但超过 max_pages -> 在 max_pages 处停止
@@ -832,8 +835,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
         fake_opener2 = mock.MagicMock(open=mock.MagicMock(side_effect=many_open))
         with mock.patch("urllib.request.build_opener", return_value=fake_opener2):
-            entries2 = ww.probe_catalog(max_pages=3)
-            self.assertEqual(len(entries2), 300)
+            with self.assertRaisesRegex(RuntimeError, "分页不完整"):
+                ww.probe_catalog(max_pages=3)
             self.assertEqual(page_calls, 3)
 
     def test_safe_filename_rewrite_paths_and_card_stop_event(self) -> None:
@@ -937,6 +940,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     sync_calls.append((game_id, char_name))
                     gp = plugin.paths.for_game(game_id)
                     gp.ensure_dirs()
+                    (gp.chars_dir / f"{char_name}.json").write_text(json.dumps({
+                        "character": {"name": char_name},
+                        "meta": {"template_hash": get_template_hash(plugin._get_adapter(game_id).get_template_path()),
+                                 "fetched_at": "2026-12-20 08:00:00"},
+                    }), encoding="utf-8")
                     (gp.cards_dir / f"{char_name}.png").write_bytes(b"NTE-PNG")
                     return True, ""
 
@@ -978,8 +986,10 @@ with tempfile.TemporaryDirectory() as tmp:
                 self.assertEqual(raw_cfg2.save_calls, 0)
 
                 # 移除上面生成的 nte 卡片以测试未启用提示
-                for p in plugin2.paths.for_game("nte").cards_dir.glob("*.png"):
-                    p.unlink()
+                for name in ("Exe", "娜娜莉"):
+                    gp = plugin2.paths.for_game("nte")
+                    (gp.cards_dir / f"{name}.png").unlink()
+                    (gp.chars_dir / f"{name}.json").unlink()
 
                 with mock.patch.object(
                     nte_adapter,

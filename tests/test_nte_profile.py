@@ -211,6 +211,55 @@ class TestNteProfile(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             NteProfiles(cache / "empty", unavailable).fetch("残虹")
 
+    def test_missing_or_broken_table_retries_and_local_write_failure_keeps_data(self):
+        get = Mock(side_effect=[HTTPError("url", 404, "gone", {}, None), json.dumps({"forks": [{"id": "ok"}]})])
+        profiles = NteProfiles(self.paths.data_dir, get)
+        with patch("core.games.nte.profile.load_cached_dict", return_value={"forks": "broken"}):
+            self.assertEqual(profiles._index("forks"), {})
+        self.assertNotIn("core/forks", profiles.tables)
+        with patch("core.games.nte.profile.save_cached_dict", side_effect=OSError("read only")):
+            self.assertEqual(profiles._index("forks"), {"forks": [{"id": "ok"}]})
+        self.assertEqual(profiles._index("forks"), {"forks": [{"id": "ok"}]})
+        self.assertEqual(get.call_count, 2)
+
+    def test_bwiki_identity_and_cartridge_aliases(self):
+        page = {"wikitext": {"*": "{{角色图鉴\n|稀有度=S\n}}"}}
+        with patch.object(sources, "bwiki_get_json", return_value={"parse": page}):
+            self.assertFalse(sources.fetch_bwiki_char_detail("残虹"))
+            page["title"] = " 残 虹 "
+            self.assertEqual(sources.fetch_bwiki_char_detail("残虹")["name"], "残虹")
+            page["wikitext"]["*"] = "{{角色图鉴\n|名称=其他人\n}}"
+            self.assertFalse(sources.fetch_bwiki_char_detail("残虹"))
+        data = {"query": {"pages": {"1": {"title": "卡带甲", "revisions": [{"*": "|卡带名=别名甲\n|TAG=攻击\n"}]}}}}
+        cards = sources.parse_bwiki_cartridge_pages(data)
+        self.assertEqual(cards["卡带甲"]["tag"], "攻击")
+        self.assertEqual(cards["卡带甲"], cards["别名甲"])
+
+    def test_cartridge_title_beats_alias_across_continuation_and_batches(self):
+        def response(title, alias, tag):
+            return {"query": {"pages": {"1": {
+                "title": title, "revisions": [{"*": f"|卡带名={alias}\n|TAG={tag}\n"}],
+            }}}}
+
+        rows = [{"name": f"卡带{i}"} for i in range(31)]
+        first = response("卡带0", "卡带30", "攻击")
+        first["continue"] = {"rvcontinue": "next"}
+        second = response("卡带1", "卡带0", "暴击")
+        third = response("卡带30", "卡带1", "防御")
+        with patch.object(sources, "bwiki_get_json", side_effect=[{}, first, second, third]) as get, \
+             patch.object(sources, "parse_bwiki_cartridge_index", return_value=rows):
+            cards = sources.fetch_bwiki_cartridges_index()
+        self.assertEqual(get.call_args_list[2].args[0]["rvcontinue"], "next")
+        self.assertEqual(get.call_args_list[3].args[0]["titles"], "卡带30")
+        self.assertEqual([cards[f"卡带{i}"]["tag"] for i in (0, 1, 30)], ["攻击", "暴击", "防御"])
+
+    def test_bwiki_catalog_continuation(self):
+        page1 = {"query": {"pages": {"1": {"title": "残虹"}}}, "continue": {"gcmcontinue": "next"}}
+        page2 = {"query": {"pages": {"2": {"title": "妮夏"}}}}
+        with patch.object(sources, "bwiki_get_json", side_effect=[page1, page2]) as get:
+            self.assertEqual(set(sources.fetch_bwiki_char_revisions()), {"残虹", "妮夏"})
+            self.assertEqual(get.call_args.args[0]["gcmcontinue"], "next")
+
     def test_arc_level_and_localized_placeholders(self):
         profiles = NteProfiles(self.paths.data_dir, Mock())
         ref = {"$type": "loc", "key": "name"}
@@ -251,6 +300,29 @@ class TestNteProfile(unittest.TestCase):
         self.assertFalse(nodes[1]["recommended"])
         self.assertIn("个人增益", sources._awakening_comparison(nodes, {"dupe_a1_solo": "9.46"}))
         self.assertEqual(nodes[0]["gain_badge"], "+9.5%")
+
+    def test_shared_thumbnail_only_retries_failed_portrait(self):
+        thumb = "https://example.org/images/yh/thumb/a/ab/n.png/30px-n.png"
+        full = "https://example.org/images/yh/a/ab/n.png"
+        detail = {"name": "残虹", "images": {"portrait_url": thumb}}
+        manifest = {}
+
+        def download(url, dest, **kwargs):
+            if url == full and dest.name == "portrait.png":
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(url, encoding="utf-8")
+            return True
+
+        with patch.object(sources, "_download_image_png", side_effect=download):
+            card, _ = sources.assemble_nte_character(
+                {"name": "残虹"}, detail, {}, {}, {}, sources.load_i18n_terms(),
+                game_paths=self.paths, url_manifest=manifest,
+            )
+        for field, expected in (("portrait_local", thumb), ("avatar_local", full)):
+            rel = card["character"][field]
+            self.assertEqual(manifest[rel], compute_url_hash(expected))
+            self.assertEqual((self.paths.data_dir / rel).read_text(encoding="utf-8"), expected)
 
     def test_alternate_image_uses_its_own_fingerprint_and_retries_primary(self):
         profile = self.parse()

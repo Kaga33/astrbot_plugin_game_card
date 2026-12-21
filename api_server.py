@@ -36,7 +36,6 @@ from core import (
     normalize_key,
 )
 
-_RENDER_LOCK = threading.Lock()
 _SYNC_COOLDOWN_LOCK = threading.Lock()
 _LAST_ONLINE_SYNC_AT: dict[tuple[str, str], float] = {}
 
@@ -45,6 +44,8 @@ def _reserve_online_sync(key: tuple[str, str], cooldown: float) -> int:
     """所有联网入口按同一角色计时。返回需等待的秒数，0 表示已取得本次名额。"""
     with _SYNC_COOLDOWN_LOCK:
         now = time.monotonic()
+        for stale in [k for k, ts in _LAST_ONLINE_SYNC_AT.items() if now - ts >= cooldown]:
+            _LAST_ONLINE_SYNC_AT.pop(stale, None)
         last_ts = _LAST_ONLINE_SYNC_AT.get(key)
         if last_ts is not None and (remaining := cooldown - (now - last_ts)) > 0:
             return max(1, int(remaining) + 1)
@@ -184,7 +185,7 @@ def dispatch_api_request(
         force_sync = (qs.get("sync") or ["0"])[0].lower() in ("1", "true", "yes")
 
         profile_gate = None
-        if allow_online_sync and sync_cooldown_seconds > 0:
+        if allow_online_sync and (not force_render or force_sync) and sync_cooldown_seconds > 0:
             gp = paths.for_game(adapter.game_id)
             resolver = adapter.get_resolver(runtime_paths=paths)
             _, local_card, _ = resolver.resolve_card_match(
@@ -211,18 +212,17 @@ def dispatch_api_request(
                     return not _reserve_online_sync(cd_key, sync_cooldown_seconds)
 
         try:
-            with _RENDER_LOCK:
-                kwargs: dict[str, Any] = {
-                    "force_render": force_render,
-                    "force_sync": force_sync,
-                    "allow_online_sync": allow_online_sync,
-                    "data_dir": paths.data_dir,
-                }
-                if profile_gate is not None:
-                    kwargs["profile_gate"] = profile_gate
-                if proxy:
-                    kwargs["proxy"] = proxy
-                canonical, card_path = adapter.ensure_character_card(raw_name, **kwargs)
+            kwargs: dict[str, Any] = {
+                "force_render": force_render,
+                "force_sync": force_sync,
+                "allow_online_sync": allow_online_sync,
+                "data_dir": paths.data_dir,
+            }
+            if profile_gate is not None:
+                kwargs["profile_gate"] = profile_gate
+            if proxy:
+                kwargs["proxy"] = proxy
+            canonical, card_path = adapter.ensure_character_card(raw_name, **kwargs)
             png_bytes = card_path.read_bytes()
         except FileNotFoundError as e:
             return HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", _json_bytes({"error": str(e)}), {}
@@ -239,7 +239,7 @@ def dispatch_api_request(
             )
 
         extra_headers = {
-            "Cache-Control": "public, max-age=300",
+            "Cache-Control": "private, no-store" if expected_token else "public, max-age=300",
             "X-Game-Id": adapter.game_id,
             "X-Character-Name": quote(canonical),
             "Content-Disposition": f"inline; filename*=UTF-8''{quote(card_path.name)}",
@@ -275,7 +275,18 @@ class CardHttpHandler(BaseHTTPRequestHandler):
     cors_origin: str = "*"
 
     def log_message(self, format: str, *args) -> None:
-        print(f"[HTTP] {self.address_string()} - {format % args}")
+        # 不记录原始请求行，旧客户端可能通过查询参数传入凭据。
+        path = getattr(self, "path", "").split("?", 1)[0]
+        print(f"[HTTP] {self.address_string()} - {self.command} {path!r}")
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(HTTPStatus.NO_CONTENT)
+        if self.cors_origin:
+            self.send_header("Access-Control-Allow-Origin", self.cors_origin)
+            self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Authorization, X-Api-Token")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self) -> None:
         status, content_type, body, extra_headers = dispatch_api_request(

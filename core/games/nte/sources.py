@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from ...aliases import safe_filename
-from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
+from ...bwiki import is_bwiki_retryable_error, iter_bwiki_pages, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
     first_asset_url,
@@ -28,6 +28,7 @@ from ...dict_cache import (
     trim_transparent_image,
 )
 from ...paths import GameRuntimePaths
+from ...storage import staging_file
 from ...quality import detect_english_leak, evaluate_card_quality, has_cjk
 from . import cn_guide, everness
 from .profile import BASE_URL as NTE_DB_URL, SKILL_SLOTS
@@ -257,7 +258,8 @@ def parse_bwiki_char_revisions(payload: dict[str, Any]) -> dict[str, dict[str, s
 
 
 def fetch_bwiki_char_revisions(*, proxy: str | None = None, timeout: float = 20.0) -> dict[str, dict[str, str]]:
-    payload = bwiki_get_json(
+    pages = iter_bwiki_pages(
+        bwiki_get_json,
         {
             "action": "query",
             "generator": "categorymembers",
@@ -269,7 +271,10 @@ def fetch_bwiki_char_revisions(*, proxy: str | None = None, timeout: float = 20.
         proxy=proxy,
         timeout=timeout,
     )
-    return parse_bwiki_char_revisions(payload)
+    records = {}
+    for page in pages:
+        records.update(parse_bwiki_char_revisions(page))
+    return records
 
 
 def _extract_img_url_from_tag(tag_html: str) -> str:
@@ -469,10 +474,12 @@ def _split_cartridge_2_4_effects(raw_desc: str) -> tuple[str, str]:
     return "", cleaned
 
 
-def parse_bwiki_cartridge_pages(payload: dict[str, Any]) -> dict[str, dict[str, str]]:
-    """解析单次 titles=... 批量查询返回的卡带页 wikitext，提取 TAG 与 2/4 件套效果。"""
+def parse_bwiki_cartridge_pages(
+    payload: dict[str, Any], *, into: dict[str, dict[str, str]] | None = None,
+) -> dict[str, dict[str, str]]:
+    """将卡带效果加入跨分页、跨查询批次的同一索引，确保页面标题始终优先于别名。"""
     pages = ((payload.get("query") or {}).get("pages")) or {}
-    out: dict[str, dict[str, str]] = {}
+    out = {} if into is None else into
     for page in pages.values():
         if not isinstance(page, dict):
             continue
@@ -487,12 +494,11 @@ def parse_bwiki_cartridge_pages(payload: dict[str, Any]) -> dict[str, dict[str, 
         name = clean_cjk_name(clean_wikitext_markup(m_name.group(1))) if m_name else title
         tag = clean_wikitext_markup(m_tag.group(1)).strip() if m_tag else ""
         two_pc, four_pc = _split_cartridge_2_4_effects(m_desc.group(1) if m_desc else "")
-        out[name or title] = {
-            "name": name or title,
-            "tag": tag,
-            "two_pc": two_pc,
-            "four_pc": four_pc,
-        }
+        detail = {"name": name or title, "tag": tag, "two_pc": two_pc, "four_pc": four_pc}
+        # 索引按页面标题链接。模板中的别名不能抢占其他卡带的同名页面。
+        out[title] = detail
+        if name:
+            out.setdefault(name, detail)
     return out
 
 
@@ -511,7 +517,8 @@ def fetch_bwiki_cartridges_index(*, proxy: str | None = None, timeout: float = 2
     pages_data: dict[str, dict[str, str]] = {}
     for i in range(0, len(titles), 30):
         batch = titles[i : i + 30]
-        batch_payload = bwiki_get_json(
+        pages = iter_bwiki_pages(
+            bwiki_get_json,
             {
                 "action": "query",
                 "titles": "|".join(batch),
@@ -521,7 +528,8 @@ def fetch_bwiki_cartridges_index(*, proxy: str | None = None, timeout: float = 2
             proxy=proxy,
             timeout=timeout,
         )
-        pages_data.update(parse_bwiki_cartridge_pages(batch_payload))
+        for page in pages:
+            parse_bwiki_cartridge_pages(page, into=pages_data)
 
     out: dict[str, dict[str, Any]] = {}
     for row in idx_rows:
@@ -720,9 +728,11 @@ def fetch_bwiki_char_detail(
             page_title = redir.group(1).strip()
             continue
         parsed = parse_bwiki_char_wikitext(wt)
-        if not parsed or (parsed.get("name") or parse_obj.get("title") or page_title) != char_name:
+        identities = {clean_cjk_name(s) for s in (parsed.get("name"), parse_obj.get("title")) if s}
+        if not parsed or identities != {clean_cjk_name(char_name)}:
             return {}
-        parsed["images"] = parse_bwiki_char_images(html, char_name=char_name)
+        parsed["name"] = clean_cjk_name(char_name)
+        parsed["images"] = parse_bwiki_char_images(html, char_name=parsed["name"])
         return parsed
     return {}
 
@@ -1504,7 +1514,6 @@ def _download_image_png(
             if attempt == 2 or not is_retryable_http_error(exc):
                 return False
             time.sleep(0.5 * 2**attempt)
-    tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
     try:
         from PIL import Image
 
@@ -1513,11 +1522,10 @@ def _download_image_png(
                 im = trim_transparent_image(im)
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGBA")
-            im.save(tmp_path, format="PNG")
-        tmp_path.replace(dest_path)
+            with staging_file(dest_path) as tmp_path:
+                im.save(tmp_path, format="PNG")
         return True
     except Exception:
-        tmp_path.unlink(missing_ok=True)
         return False
 
 
@@ -1651,7 +1659,7 @@ def assemble_nte_character(
         raise ValueError("Prydwen 角色与目录不一致")
     if p_char.get("is_upcoming") or domestic_guide:
         # 只保留同一角色的立绘和基础标识，不拼接两套独立测算的推荐和百分比。
-        prydwen_data = {"character": p_char}
+        prydwen_data = {"character": p_char} if p_char else {}
 
     # 稀有度 (S=5 / A=4)
     rarity_grade = _known_grade(
@@ -2114,10 +2122,10 @@ def assemble_nte_character(
         lookup_arc=lookup_arc, bind=_bind_asset,
     ) if domestic_guide else {}
 
-    # 备选图也要按自己的 URL 记录指纹。已有旧文件时主图仍可能下载失败。
+    # 主图失败后按目标路径单独回退，同一 URL 在另一槽位下载成功时仍保留原图。
     localizer.flush(save_manifest=(url_manifest is None))
     for target, field, primary, fallback, rel_path in fallbacks:
-        if primary in localizer.failed_urls:
+        if (rel_path, primary) in localizer.failed_jobs:
             localizer.bind(target, field, fallback, rel_path, redownload_if_untracked=True)
     localizer.flush(save_manifest=(url_manifest is None))
 

@@ -19,6 +19,7 @@ from core.games.nte.profile import NteProfiles
 from core.games.nte.station import _SLOTS
 from core.quality import evaluate_card_quality
 from core.renderer import create_jinja_env, get_template_hash
+from tools import check_nte_guide
 from tools.check_nte_guide import article_digest
 
 NOTICE = "https://yh.wanmei.com/news/gamebroad/20261216/265608.html"
@@ -130,6 +131,13 @@ class TestDomesticGuide(unittest.TestCase):
         self.assertNotIn("everness_id", self.enrich(_everness_client(_detail(), ("1042", "1078"))))
         self.assertNotIn("everness_id", self.enrich(_everness_client(_detail(), ("1054",))))
 
+    def test_unrelated_broken_ability_does_not_drop_verified_stats_and_icons(self):
+        detail = _detail()
+        expected = everness._match(detail, self.profile, "1078", self.terms)
+        detail["abilities"].extend([None, {}, {"type": "passive"}, {"type": "skill", "name": "封锁"}])
+        self.assertEqual(everness._match(detail, self.profile, "1078", self.terms), expected)
+        self.assertTrue(expected[0] and expected[1])
+
     def test_partial_or_failed_everness_reuses_only_verified_complete_cache(self):
         client = Mock(side_effect=TimeoutError())
         self.assertNotIn("everness_id", self.enrich(client))
@@ -162,6 +170,35 @@ class TestDomesticGuide(unittest.TestCase):
         self.assertFalse(self.load(client, profile={**self.profile, "name": "别的角色"}))
         self.assertFalse(self.load(client, roster={"妮夏": {}}))
         client.assert_not_called()
+
+    def test_station_links_are_single_encoded_page_names(self):
+        self.assertTrue(any(link["url"].endswith("E8%3DQ") for link in cn_guide._references(self.plan)))
+        for name in ("..", "妮夏/其他", "../错误"):
+            self.plan["arcs"][0]["station"] = name
+            with self.assertRaises(ValueError):
+                cn_guide._validate(self.plan, self.entry, self.profile, self.roster)
+
+    def test_maintenance_checks_everness_identity_and_supplements_catalog_from_nte_db(self):
+        release = {"name": "妮夏", "start": "2026-12-17T11:00:00+08:00", "grade": "S"}
+        entries = [CatalogEntry(entry_id="cn:妮夏", name="妮夏", raw=self.entry)]
+        digests = [post["text_sha256"] for post in self.plan["articles"]]
+        with (
+            patch.object(check_nte_guide, "http_get_text", return_value=""),
+            patch.object(check_nte_guide, "released_characters", return_value=[release]),
+            patch.object(adapter.NteAdapter, "probe_catalog", return_value=entries),
+            patch.object(check_nte_guide, "parse_station_profile", return_value=self.profile),
+            patch.object(everness, "enrich_station_profile"),
+            patch.object(NteProfiles, "load_roster"),
+            patch.object(NteProfiles, "teammate_icons", return_value={n: "icon" for n in TEAMMATES}),
+            patch.object(check_nte_guide, "article_digest", side_effect=digests) as digest,
+        ):
+            self.profile["everness_id"] = "1009"
+            with self.assertRaisesRegex(ValueError, "Everness"):
+                check_nte_guide.check("妮夏")
+            digest.assert_not_called()
+            self.profile["everness_id"] = self.plan["everness_id"]
+            check_nte_guide.check("妮夏")
+            self.assertEqual(digest.call_count, len(digests))
 
     def test_only_original_article_author_text_and_dates_count_in_maintenance_check(self):
         source = self.plan["articles"][0]
@@ -243,10 +280,15 @@ class TestDomesticGuide(unittest.TestCase):
                     read.return_value = bad
                     sources.http_get_text("https://example.org/", max_bytes=3)
 
-    def _sync(self, *, primary=None, online=None, on_query=False):
+    def _sync(self, *, primary=None, online=None, on_query=False, prydwen=True):
         def fake_png(page, env, card, out, **kwargs):
             out.write_bytes(b"fixture")
             return 1800, 3200
+
+        def fake_asset(url, dest, **kwargs):
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"fixture")
+            return True
 
         release = {"name": "妮夏", "grade": "S", "start": "2026-12-17T11:00:00+08:00", "notice": NOTICE}
         with (
@@ -254,7 +296,8 @@ class TestDomesticGuide(unittest.TestCase):
             patch.object(adapter, "fetch_bwiki_catalog", return_value=[{"name": "残虹"}]),
             patch.object(adapter, "fetch_cn_releases", return_value=[release]),
             patch.object(adapter, "fetch_bwiki_dictionaries", return_value=([], {})),
-            patch.object(adapter, "fetch_prydwen_nte_catalog", return_value=[{"slug": "nitsa", "is_upcoming": True}]),
+            patch.object(adapter, "fetch_prydwen_nte_catalog", return_value=[
+                {"slug": "nitsa", "is_upcoming": True}] if prydwen else []),
             patch.object(adapter, "fetch_prydwen_nte_arcs", return_value=[]),
             patch.object(adapter, "fetch_prydwen_nte_character", return_value={
                 "character": {"slug": "nitsa"}, "dupeCalcs": {"dupe_a1": "999"},
@@ -268,7 +311,7 @@ class TestDomesticGuide(unittest.TestCase):
             patch.object(NteProfiles, "arc_class_icon", return_value="https://example.org/class.png"),
             patch.object(adapter, "fetch_station_profile", return_value=deepcopy(self.profile)),
             patch.object(adapter, "http_get_text", online or _everness_client(_detail())),
-            patch.object(sources, "_download_image_png", return_value=True),
+            patch.object(sources, "_download_image_png", side_effect=fake_asset),
             patch("core.renderer.render_card_png", side_effect=fake_png),
         ):
             if on_query:
@@ -283,6 +326,12 @@ class TestDomesticGuide(unittest.TestCase):
         card = json.loads((self.paths.chars_dir / "妮夏.json").read_text(encoding="utf-8"))
         md = (self.paths.kb_docs_dir / "妮夏.md").read_text(encoding="utf-8")
         return card, md
+
+    def test_domestic_guide_without_prydwen_has_no_prydwen_attribution(self):
+        card, _ = self._sync(prydwen=False)
+        self.assertNotIn("PRYDWEN", card["meta"]["profile_sources"])
+        self.assertTrue(self.game.check_guide_readiness(card).ready)
+        self.assertFalse(self.game.block_incomplete_push(card))
 
     def test_preview_becomes_verified_guide_with_separate_benchmarks_and_sources(self):
         card, md = self._sync()

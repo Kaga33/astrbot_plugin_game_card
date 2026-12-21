@@ -12,7 +12,7 @@ from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import TEMPLATES_DIR, get_runtime_paths
-from ...quality import evaluate_card_quality, nte_guide_gaps
+from ...quality import has_profile_mismatch, evaluate_card_quality, nte_guide_gaps
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -76,6 +76,20 @@ def _profile_gaps(data: dict[str, Any]) -> list[str]:
     return gaps
 
 
+def _push_profile_gaps(data: dict) -> list[str]:
+    """兼容无节点组的历史攻略，已写入的节点组和国服新档案仍须完整。"""
+    meta = data.get("meta") or {}
+    ch = data.get("character") or {}
+    issues = []
+    for issue in _profile_gaps(data):
+        has_group = issue in ("missing_awakenings", "missing_resonances") and ch.get(issue.removeprefix("missing_"))
+        no_skills = issue == "missing_esper_skills" and not (data.get("skills") or {}).get("priority")
+        if (no_skills or has_group or issue in (meta.get("quality_issues") or [])
+                or meta.get("cn_notice") or meta.get("cn_guide")):
+            issues.append(issue)
+    return issues
+
+
 def _full_profile(profile: dict) -> bool:
     """判断数据源档案是否完整，尚未组装的技能使用英文槽位作为键。"""
     skills = [{"slot": key, "name": item.get("name")} for key, item in (profile.get("skills") or {}).items()]
@@ -126,6 +140,8 @@ def is_nte_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
     try:
         data = json.loads(json_path.read_text(encoding="utf-8"))
     except Exception:
+        return True
+    if has_profile_mismatch("nte", data, file_stem=json_path.stem):
         return True
     meta = data.get("meta") or {}
     if meta.get("template_hash") != expected_template_hash or _needs_profile_update(data):
@@ -200,21 +216,12 @@ class NteAdapter(BaseGameAdapter):
             )
         return entries
 
-    def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
-        """检查配装、配队与技能，防止历史记录中残缺的觉醒组被视为完整。"""
+    @staticmethod
+    def _guide_gaps(char_json: dict[str, Any]) -> list[str]:
         missing = _cn_guide_gaps(char_json)
-        ch = char_json.get("character") or {}
-        meta = char_json.get("meta") or {}
-        if meta.get("guide_pending"):
+        if (char_json.get("meta") or {}).get("guide_pending"):
             missing.append("guide_pending")
-        if not (char_json.get("skills") or {}).get("priority"):
-            missing.append("missing_esper_skills")
-        recorded = meta.get("quality_issues") or []
-        for issue in _profile_gaps(char_json):
-            # 兼容无节点组的历史攻略。已写入的节点组必须完整。
-            has_group = issue in ("missing_awakenings", "missing_resonances") and ch.get(issue.removeprefix("missing_"))
-            if issue not in missing and (has_group or issue in recorded or meta.get("cn_notice")):
-                missing.append(issue)
+        missing.extend(_push_profile_gaps(char_json))
         if not (char_json.get("arcs") or {}).get("items"):
             missing.append("arcs")
 
@@ -226,6 +233,14 @@ class NteAdapter(BaseGameAdapter):
         if not ((teams.get("items") or []) or (teams.get("general_note") or "").strip()):
             missing.append("teams")
 
+        return missing
+
+    def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
+        return bool(self._guide_gaps(char_json) or (char_json.get("meta") or {}).get("degraded"))
+
+    def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
+        """检查配装、配队与技能，防止历史记录中残缺的觉醒组被视为完整。"""
+        missing = self._guide_gaps(char_json)
         for issue in self.evaluate_quality(char_json):
             if issue not in missing:
                 missing.append(issue)
@@ -367,6 +382,7 @@ class NteAdapter(BaseGameAdapter):
             browser = p.chromium.launch(**launch_kwargs)
             try:
                 render_page = browser.new_page(
+                    offline=True,
                     viewport={"width": 900, "height": 1200},
                     device_scale_factor=2,
                 )
@@ -387,6 +403,7 @@ class NteAdapter(BaseGameAdapter):
                                 if (
                                     meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
+                                    and not has_profile_mismatch(self.game_id, old, file_stem=sname)
                                     and not self.needs_profile_update(old)
                                     and not self.evaluate_quality(old)
                                 ):
@@ -442,9 +459,10 @@ class NteAdapter(BaseGameAdapter):
                                 if (prydwen_data.get("character") or {}).get("slug") != p_slug:
                                     prydwen_data = {}
                                     raise ValueError("Prydwen 角色详情与请求不一致")
-                                if any(it.get("slug") == p_slug and it.get("is_upcoming") is True
-                                       for it in prydwen_chars):
-                                    # 详情有时只带角色标识。不能据此解除目录中的预告状态。
+                                states = [it.get("is_upcoming") for it in prydwen_chars if it.get("slug") == p_slug]
+                                # 链接只能核对角色，国服公告不能替代国际服的正式标记。
+                                confirmed = len(states) == 1 and states[0] is False
+                                if any(v is True for v in states) or (ch.get("cn_notice") and not confirmed):
                                     prydwen_data = {"character": {**prydwen_data["character"], "is_upcoming": True}}
                             except Exception as e:
                                 prydwen_err = str(e)

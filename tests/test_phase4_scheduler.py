@@ -364,6 +364,8 @@ class TestPhase4Scheduler(unittest.TestCase):
                 for cname in char_names:
                     sname = safe_filename(cname)
                     char_payload = {
+                        "meta": {"fetched_at": str(ef.ready_map.get(cname)),
+                                 "catalog_update_at": next(e.update_at for e in ef.catalog if e.name == cname)},
                         "character": {
                             "name": cname,
                             "rarity": 6,
@@ -559,11 +561,19 @@ class TestPhase4Scheduler(unittest.TestCase):
                 plugin.push_state.seed_baseline("endfield", fake_ef.catalog)
                 fake_ef.catalog.append(CatalogEntry(entry_id="11", name="莱万汀", update_at="v1"))
 
+                def sync_fixture(*args, **kwargs):
+                    (gp_ef.chars_dir / "莱万汀.json").write_text(json.dumps({
+                        "character": {"name": "莱万汀", "rarity": 6, "element": "灼热", "op_class": "突击"},
+                        "meta": {"catalog_update_at": "v1", "fetched_at": "2026-12-01 10:00:00"},
+                    }), encoding="utf-8")
+                    (gp_ef.cards_dir / "莱万汀.png").write_bytes(b"PNG-UPDATED")
+                    return {"updated": 1}
+
                 sched = UpdateScheduler(
                     runtime_paths=plugin.paths,
                     push_state=plugin.push_state,
                     adapters=[fake_ef],
-                    sync_executor=lambda *a, **kw: {"updated": 1},
+                    sync_executor=sync_fixture,
                 )
                 with (
                     mock.patch.object(main_mod.asyncio, "to_thread", _inline_to_thread),

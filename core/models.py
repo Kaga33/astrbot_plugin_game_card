@@ -4,16 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
-import re
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .paths import BUNDLED_OVERRIDES_DIR
-
-
-def _safe_filename(name: str) -> str:
-    return re.sub(r'[\\/:*?"<>|]+', "_", str(name or "")).strip()
+from .aliases import normalize_key, safe_filename
+from .paths import BUNDLED_OVERRIDES_DIR, checked_game_id
 
 
 @dataclass(frozen=True)
@@ -27,6 +24,23 @@ class CatalogEntry:
     element: str = ""
     icon_url: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+
+
+def unique_catalog_entries(entries: Sequence[CatalogEntry]) -> list[CatalogEntry]:
+    """同一批目录只允许 ID 和归一化角色名一一对应。跨批次换 ID 由状态机处理。"""
+    by_id: dict[str, CatalogEntry] = {}
+    by_name: dict[str, str] = {}
+    for entry in entries:
+        eid = str(entry.entry_id or entry.name).strip()
+        name = normalize_key(entry.name)
+        if not eid or not name:
+            continue
+        if ((eid in by_id and normalize_key(by_id[eid].name) != name)
+                or (name in by_name and by_name[name] != eid)):
+            raise ValueError(f"目录存在冲突的角色名或 ID：{entry.name}")
+        by_id[eid] = entry
+        by_name[name] = eid
+    return list(by_id.values())
 
 
 @dataclass(frozen=True)
@@ -69,7 +83,8 @@ def apply_char_overrides(
     bundled_overrides_dir: Path = BUNDLED_OVERRIDES_DIR,
 ) -> dict[str, Any]:
     """按优先级依次合并 Layer C 覆盖层（内置 data/overrides -> 运行时 data_dir/overrides）。"""
-    safe_name = _safe_filename(char_name)
+    checked_game_id(game_id)
+    safe_name = safe_filename(char_name)
     if not safe_name:
         return char_json
 
@@ -87,6 +102,8 @@ def apply_char_overrides(
 
     applied_sources: list[str] = []
     for path in candidates:
+        if path.is_symlink() or path.parent.is_symlink() or path.resolve().parent != path.parent.absolute():
+            continue
         patch = _load_json_dict(path)
         if patch is not None:
             result = deep_merge_override(result, patch)

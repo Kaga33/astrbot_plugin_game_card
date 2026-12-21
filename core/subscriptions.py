@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-import os
+import threading
+from functools import wraps
 import re
 import shutil
 from collections.abc import Callable, Sequence
@@ -13,8 +14,9 @@ from pathlib import Path
 from typing import Any
 
 from .aliases import normalize_key
-from .models import CatalogEntry
+from .models import CatalogEntry, unique_catalog_entries
 from .paths import get_runtime_paths
+from .storage import atomic_write_text
 
 _ALL_TOKENS = frozenset({"all", "全部", "所有", "全选", "*"})
 _ADMIN_ROLES = frozenset({"admin", "owner", "administrator", "creator", "群主", "管理员"})
@@ -60,11 +62,20 @@ def _backup_corrupt_file(path: Path) -> Path | None:
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-    os.replace(tmp, target)
+    atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _locked(method):
+    """保护整次状态读写，允许 diff、seed、save 之间嵌套。"""
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self._lock:
+            return method(self, *args, **kwargs)
+    return guarded
+
+
+def _unique_entries(entries: Sequence[CatalogEntry]) -> list[tuple[str, CatalogEntry]]:
+    return [(str(e.entry_id or e.name).strip(), e) for e in unique_catalog_entries(entries)]
 
 
 def can_manage_subscription(
@@ -101,24 +112,23 @@ def _segment_concat_tokens(
 
     # token_pairs 已按规范化长度降序排列: [(norm_alias, game_id), ...]
     n = len(norm_str)
-    memo: dict[int, list[str] | None] = {}
-
-    def _dfs(pos: int) -> list[str] | None:
-        if pos == n:
-            return []
-        if pos in memo:
-            return memo[pos]
-        for alias_norm, gid in token_pairs:
-            if norm_str.startswith(alias_norm, pos):
-                rest = _dfs(pos + len(alias_norm))
-                if rest is not None:
-                    res = [gid, *rest]
-                    memo[pos] = res
-                    return res
-        memo[pos] = None
+    if n > 256:
         return None
-
-    return _dfs(0)
+    suffixes: dict[int, tuple[str, int]] = {}
+    for pos in range(n - 1, -1, -1):
+        for alias, gid in token_pairs:
+            end = pos + len(alias)
+            if alias and (end == n or end in suffixes) and norm_str.startswith(alias, pos):
+                suffixes[pos] = (gid, end)
+                break
+    if 0 not in suffixes:
+        return None
+    result = []
+    pos = 0
+    while pos < n:
+        game_id, pos = suffixes[pos]
+        result.append(game_id)
+    return result
 
 
 def parse_subscription_targets(
@@ -205,17 +215,22 @@ class SubscriptionStore:
         on_corrupt: Callable[[Path, Path | None, str], None] | None = None,
     ):
         self.path = Path(path) if path is not None else get_runtime_paths().subscriptions_path
+        self._lock = threading.RLock()
         self._on_corrupt = on_corrupt
         self.last_corrupt_backup: Path | None = None
         self._data: dict[str, Any] = {"version": self.VERSION, "sessions": {}}
         self.reload()
 
+    @_locked
     def reload(self) -> dict[str, Any]:
-        if self.path.is_file() and self.path.stat().st_size > 0:
+        reset = self.path.is_file()
+        if reset:
             corrupt_reason = ""
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict):
+                if (isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict)
+                        and all(isinstance(rec, dict) and isinstance(rec.get("games", []), list)
+                                for rec in loaded["sessions"].values())):
                     self._data = {
                         "version": int(loaded.get("version") or self.VERSION),
                         "sessions": dict(loaded["sessions"]),
@@ -231,17 +246,24 @@ class SubscriptionStore:
                     self._on_corrupt(self.path, backup, corrupt_reason)
                 except Exception:
                     pass
+            if backup is None:
+                raise OSError(f"状态文件备份失败，保留原文件：{self.path.name}")
         self._data = {"version": self.VERSION, "sessions": {}}
+        if reset:
+            self.save()
         return self._data
 
+    @_locked
     def save(self) -> None:
         _atomic_write_json(self.path, self._data)
 
+    @_locked
     def get_session_games(self, umo: str) -> list[str]:
         rec = (self._data.get("sessions") or {}).get(str(umo), {})
         games = rec.get("games") or []
         return [str(g) for g in games if g]
 
+    @_locked
     def subscribe(
         self,
         umo: str,
@@ -274,6 +296,7 @@ class SubscriptionStore:
             self.save()
         return added, current
 
+    @_locked
     def unsubscribe(
         self,
         umo: str,
@@ -313,6 +336,7 @@ class SubscriptionStore:
 
         return removed, remaining
 
+    @_locked
     def list_subscribers(self, game_id: str) -> list[str]:
         """返回订阅了指定 game_id 的全部会话 umo。"""
         gid = str(game_id).strip()
@@ -325,6 +349,7 @@ class SubscriptionStore:
             if isinstance(rec, dict) and gid in (rec.get("games") or [])
         ]
 
+    @_locked
     def list_all_sessions(self) -> dict[str, dict[str, Any]]:
         return dict(self._data.get("sessions") or {})
 
@@ -389,17 +414,23 @@ class PushStateStore:
         on_corrupt: Callable[[Path, Path | None, str], None] | None = None,
     ):
         self.path = Path(path) if path is not None else get_runtime_paths().push_state_path
+        self._lock = threading.RLock()
         self._on_corrupt = on_corrupt
         self.last_corrupt_backup: Path | None = None
         self._data: dict[str, Any] = {"version": self.VERSION, "games": {}}
         self.reload()
 
+    @_locked
     def reload(self) -> dict[str, Any]:
-        if self.path.is_file() and self.path.stat().st_size > 0:
+        reset = self.path.is_file()
+        if reset:
             corrupt_reason = ""
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
-                if isinstance(loaded, dict) and isinstance(loaded.get("games"), dict):
+                if (isinstance(loaded, dict) and isinstance(loaded.get("games"), dict)
+                        and all(isinstance(node, dict) and isinstance(node.get("entries", {}), dict)
+                                and all(isinstance(rec, dict) for rec in node.get("entries", {}).values())
+                                for node in loaded["games"].values())):
                     self._data = {
                         "version": int(loaded.get("version") or self.VERSION),
                         "games": dict(loaded["games"]),
@@ -415,9 +446,14 @@ class PushStateStore:
                     self._on_corrupt(self.path, backup, corrupt_reason)
                 except Exception:
                     pass
+            if backup is None:
+                raise OSError(f"状态文件备份失败，保留原文件：{self.path.name}")
         self._data = {"version": self.VERSION, "games": {}}
+        if reset:
+            self.save()
         return self._data
 
+    @_locked
     def save(self) -> None:
         _atomic_write_json(self.path, self._data)
 
@@ -435,9 +471,11 @@ class PushStateStore:
         node.setdefault("entries", {})
         return node
 
+    @_locked
     def is_baseline_seeded(self, game_id: str) -> bool:
         return bool(self._game_node(game_id).get("baseline_seeded"))
 
+    @_locked
     def seed_baseline(
         self,
         game_id: str,
@@ -446,11 +484,7 @@ class PushStateStore:
         now: datetime | None = None,
     ) -> int:
         """首次初始化游戏基线：全部既有角色静默标为 seeded，绝不向群聊补推老角色。"""
-        valid_entries: list[tuple[str, CatalogEntry]] = []
-        for entry in entries:
-            eid = str(entry.entry_id or entry.name).strip()
-            if eid:
-                valid_entries.append((eid, entry))
+        valid_entries = _unique_entries(entries)
         if not valid_entries:
             return 0
 
@@ -540,6 +574,7 @@ class PushStateStore:
             self.save()
         return suppressed
 
+    @_locked
     def sanitize_ready_backlog(
         self,
         game_id: str,
@@ -555,6 +590,7 @@ class PushStateStore:
             now=now,
         )
 
+    @_locked
     def diff_catalog(
         self,
         game_id: str,
@@ -569,11 +605,7 @@ class PushStateStore:
         ts = _now_iso(dt_now)
         node = self._game_node(game_id)
 
-        valid_entries: list[tuple[str, CatalogEntry]] = []
-        for entry in entries:
-            eid = str(entry.entry_id or entry.name).strip()
-            if eid:
-                valid_entries.append((eid, entry))
+        valid_entries = _unique_entries(entries)
 
         if not valid_entries:
             return CatalogDiff(
@@ -704,6 +736,7 @@ class PushStateStore:
             anomaly_reseeded_count=anomaly_reseeded,
         )
 
+    @_locked
     def record_sync_outcome(
         self,
         game_id: str,
@@ -749,6 +782,7 @@ class PushStateStore:
         self.save()
         return str(rec["status"])
 
+    @_locked
     def mark_pushed(
         self,
         game_id: str,
@@ -769,6 +803,7 @@ class PushStateStore:
         self.save()
         return True
 
+    @_locked
     def record_push_failure(
         self,
         game_id: str,
@@ -793,6 +828,7 @@ class PushStateStore:
         self.save()
         return fail_count, gave_up
 
+    @_locked
     def get_pending_ready_items(self, game_id: str) -> list[dict[str, Any]]:
         """返回处于 ready 但尚未完成 mark_pushed 的角色记录。"""
         node = self._game_node(game_id)
@@ -803,10 +839,12 @@ class PushStateStore:
             if isinstance(rec, dict) and rec.get("status") == "ready"
         ]
 
+    @_locked
     def list_tracked_games(self) -> list[str]:
         """返回 push_state 中已记录的所有游戏 ID。"""
         return [str(g) for g in (self._data.get("games") or {}).keys() if g]
 
+    @_locked
     def get_game_summary(self, game_id: str) -> dict[str, Any]:
         """汇总指定游戏的基线状态与各状态条目计数。"""
         node = self._game_node(game_id)

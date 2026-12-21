@@ -32,6 +32,7 @@ data/temp/
 
 # Editor & agent ignore files
 .antigravityignore
+.oil-ui/
 
 # Downloaded character/material images (auto-fetched on sync)
 assets/chars/

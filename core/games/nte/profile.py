@@ -251,12 +251,18 @@ class NteProfiles:
             if attempt < 2:
                 time.sleep(0.5 * 2**attempt)
         if result:
-            save_cached_dict(file, result)
+            try:
+                save_cached_dict(file, result)
+            except OSError as exc:
+                print(f"[WARN] NTE DB {key} 缓存写入失败: {exc}")
         else:
             cached = load_cached_dict(file) or {}
-            if validate(cached):
-                result = cached
-        if shared:
+            try:
+                if cached and validate(cached):
+                    result = cached
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
+                pass
+        if shared and result:
             self.tables[key] = result
         return result
 
@@ -286,11 +292,22 @@ class NteProfiles:
             return rate
         return ""
 
-    def fetch(self, name: str) -> dict:
+    def _index(self, name: str) -> dict:
+        def valid(data: dict) -> bool:
+            rows = data.get(name)
+            return isinstance(rows, list) and bool(rows) and all(isinstance(row, dict) for row in rows)
+
+        return self._load(f"core/{name}", valid)
+
+    def load_roster(self) -> tuple[dict, dict]:
         locale = self._load("locales/zh-CN", lambda d: any(k.startswith("ST_Player.") for k in d))
-        catalog = self._load("core/characters", lambda d: d.get("characters"))
+        catalog = self._index("characters")
         if not locale or not catalog:
             raise RuntimeError("NTE DB 简中词典或角色索引在线及缓存均不可用")
+        return locale, catalog
+
+    def fetch(self, name: str) -> dict:
+        locale, catalog = self.load_roster()
         target = "零" if name == "异能者·零" else name
         ids = [c.get("id") for c in catalog["characters"] if c.get("implementationStatusRaw") == "implemented"
                and _zh(c.get("name"), locale) == target]
@@ -329,7 +346,7 @@ class NteProfiles:
         locale = self.tables.get("locales/zh-CN") or {}
         if not locale or not label:
             return ""
-        entries = self._load("core/forks", lambda d: d.get("forks")).get("forks") or []
+        entries = self._index("forks").get("forks") or []
         icons = {_asset(a.get("forkTypeIcon"), "forks/types") for a in entries
                  if _zh(a.get("forkType"), locale) == label}
         icons.discard("")
@@ -338,7 +355,7 @@ class NteProfiles:
     def arc(self, name: str, level: str) -> dict:
         """按中文全名与混频等级取弧盘效果，避免把混频 1 的描述配到混频 5。"""
         locale = self.tables.get("locales/zh-CN") or {}
-        entries = self._load("core/forks", lambda d: d.get("forks")).get("forks") or []
+        entries = self._index("forks").get("forks") or []
         matches = [a for a in entries if _zh(a.get("name"), locale) == name]
         if len(matches) != 1 or not re.fullmatch(r"fork_\w+", matches[0].get("id") or ""):
             return {}

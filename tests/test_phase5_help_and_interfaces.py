@@ -13,6 +13,7 @@ from unittest import mock
 
 from api_server import dispatch_api_request
 from cli import main as cli_main
+from core.renderer import get_template_hash
 from core import (
     CatalogEntry,
     RuntimePaths,
@@ -33,6 +34,7 @@ from tests.test_phase4_scheduler import (
     _install_astrbot_stubs,
     _restore_modules,
 )
+from tests.test_phase7_reliability import _load_main_module
 
 
 class _FakeContext:
@@ -341,7 +343,8 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                     enable_push=plugin.enable_push,
                 )
                 cached_png = plugin.paths.help_cache_dir / f"help_{expected_key}.png"
-                cached_png.write_bytes(b"HELP-PNG-CACHE")
+                from PIL import Image
+                Image.new("RGB", (2, 2)).save(cached_png)
 
                 async def _inline_to_thread(fn, *args, **kwargs):
                     return fn(*args, **kwargs)
@@ -410,6 +413,11 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                     sync_calls.append((game_id, char_name))
                     gp = plugin.paths.for_game(game_id)
                     gp.ensure_dirs()
+                    (gp.chars_dir / f"{char_name}.json").write_text(json.dumps({
+                        "character": {"name": char_name},
+                        "meta": {"template_hash": get_template_hash(plugin._get_adapter(game_id).get_template_path()),
+                                 "fetched_at": "2026-12-20 08:00:00"},
+                    }), encoding="utf-8")
                     (gp.cards_dir / f"{char_name}.png").write_bytes(b"ON-DEMAND-PNG")
                     return True, ""
 
@@ -551,6 +559,128 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
             finally:
                 sys.modules.pop("game_card_main_p5_ondemand", None)
                 _restore_modules(saved_mods)
+
+
+class TestOnDemandCatalogHit(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        module, saved = _load_main_module(Path(tmp.name) / "data", "game_card_catalog_hit")
+        self.module = module
+        self.addCleanup(_restore_modules, saved)
+        self.plugin = module.GameCardPlugin(_FakeContext(), config={"enable_auto_sync": False})
+        self.plugin.enabled_games = ["zzz"]
+        self.gp = self.plugin.paths.for_game("zzz")
+        self.gp.ensure_dirs()
+        self.adapter = self.plugin._get_adapter("zzz")
+        self.entry = CatalogEntry("test", "双生", raw={"en_name": "TwinStar"})
+        self.png = self.gp.cards_dir / "双生.png"
+        self.jp = self.gp.chars_dir / "双生.json"
+        probe = mock.patch.object(self.adapter, "probe_catalog", return_value=[self.entry])
+        self.probe = probe.start()
+        self.addCleanup(probe.stop)
+        sync = mock.patch.object(self.plugin, "_sync_single_char_subprocess", return_value=(True, ""))
+        self.sync = sync.start()
+        self.addCleanup(sync.stop)
+
+    async def query(self, text="/card zzz TwinStar"):
+        event = _FakeEvent(umo="group:test", message_str=text)
+        return [item async for item in self.plugin.on_card_direct_query(event)]
+
+    async def test_games_subscriptions_and_manual_sync_scope(self):
+        event = _FakeEvent(umo="group:test", message_str="/card sync zzz fix", is_admin=True)
+        self.png.write_bytes(b"cached")
+        self.plugin.sub_store.subscribe(event.unified_msg_origin, ["zzz"])
+        games = [r async for r in self.plugin.card_games(event)]
+        self.assertIn("绝区零 (zzz) [已启用]｜本地卡片：1 张", games[0][1])
+        status = [r async for r in self.plugin.card_subs(event)]
+        self.assertIn("绝区零", status[0][1].splitlines()[0])
+        self.assertIn("自动巡检：关闭", status[0][1])
+        with mock.patch.object(self.plugin, "_run_multi_sync_background") as run:
+            reply = [r async for r in self.plugin.card_sync(event)]
+            self.assertIn("残缺修复同步", reply[0][1])
+            await self.plugin._sync_task
+            run.assert_awaited_once_with(umo=event.unified_msg_origin, game_ids=["zzz"], force=False, fix_missing=True)
+
+    async def test_external_help_renderer_caches_python_and_cleans_up(self):
+        from PIL import Image
+        configured = self.plugin.paths.data_dir / "external-python"
+        configured.touch()
+        self.plugin.sync_python_path = str(configured)
+        target = self.plugin.paths.help_cache_dir / "result.png"
+        html_paths = []
+        async def launch(*args, **kwargs):
+            html = Path(args[args.index("--render-help-html-file") + 1])
+            self.assertEqual(html.read_text(encoding="utf-8"), "<p>帮助</p>")
+            html_paths.append(html)
+            self.assertEqual(Path(args[args.index("--output") + 1]), target)
+            self.assertEqual(kwargs["env"][self.module.ENV_DATA_DIR], str(self.plugin.paths.data_dir))
+            process = mock.MagicMock(returncode=0 if len(html_paths) == 1 else 1)
+            process.communicate = mock.AsyncMock(return_value=(b"", b""))
+            if process.returncode == 0:
+                Image.new("RGB", (8, 8)).save(target)
+            return process
+
+        with mock.patch.object(self.module, "_python_has_runtime", return_value=True) as check, \
+             mock.patch.object(self.module.asyncio, "create_subprocess_exec", side_effect=launch):
+            self.assertEqual(await self.plugin._render_help_via_subprocess("<p>帮助</p>", target), target)
+            self.assertIsNone(await self.plugin._render_help_via_subprocess("<p>帮助</p>", target))
+            check.assert_called_once_with(str(configured))
+        self.assertEqual(len(set(html_paths)), 2)
+        self.assertFalse(any(path.exists() for path in html_paths))
+        self.assertFalse(self.plugin._active_async_procs)
+
+    async def test_closing_progress_message_allows_retry(self):
+        event = _FakeEvent(umo="group:test")
+        request = self.plugin._reply_card_with_on_demand(event, "zzz", "双生", not_found_text="")
+        self.assertIn("按需联网同步", (await request.__anext__())[1])
+        self.assertIn(("zzz", "双生"), self.plugin._in_flight_chars)
+        await request.aclose()
+        self.assertFalse(self.plugin._in_flight_chars)
+        self.sync.assert_not_awaited()
+        result = await self.query()
+        self.sync.assert_awaited_once_with("zzz", "双生")
+        self.assertIn("失败", result[-1][1])  # 仅退出码成功，无产物
+
+    async def test_exact_cache_written_during_probe_is_reused_for_catalog_alias(self):
+        def probe(**kwargs):
+            self.jp.write_text(json.dumps({
+                "character": {"name": "双生"},
+                "meta": {"template_hash": get_template_hash(self.adapter.get_template_path())},
+            }), encoding="utf-8")
+            self.png.write_bytes(b"complete")
+            return [self.entry]
+
+        self.probe.side_effect = probe
+        for query in ("/card zzz TwinStar", "/card TwinStar"):
+            self.assertEqual(await self.query(query), [("image", str(self.png))])
+        self.probe.assert_called_once()
+        self.sync.assert_not_awaited()
+
+    async def test_catalog_alias_uses_old_profile_repair_and_safe_fallback(self):
+        self.jp.write_text(json.dumps({
+            "character": {"name": "双生", "mindscapes": []}, "meta": {"template_hash": "old"},
+        }), encoding="utf-8")
+        self.png.write_bytes(b"legacy")
+        self.sync.return_value = (False, "offline")
+        self.assertEqual(await self.query(), [("image", str(self.png))])
+        self.sync.assert_awaited_once_with("zzz", "双生")
+        self.assertIn(("zzz", "双生"), self.plugin._profile_backoff)
+
+    async def test_catalog_alias_never_reuses_nearby_or_mismatched_cache(self):
+        (self.gp.cards_dir / "双生姐.png").write_bytes(b"nearby")
+        self.jp.write_text(json.dumps({"character": {"name": "双生姐"}}), encoding="utf-8")
+        self.png.write_bytes(b"wrong")
+        result = await self.query()
+        self.sync.assert_awaited_once_with("zzz", "双生")
+        self.assertFalse(any(kind == "image" for kind, _ in result))
+        self.assertIn("失败", result[-1][1])
+        self.jp.unlink()
+        self.png.unlink()
+        self.sync.reset_mock()
+        result = await self.query("/card TwinStar")
+        self.sync.assert_awaited_once_with("zzz", "双生")
+        self.assertFalse(any(kind == "image" for kind, _ in result))
 
 
 if __name__ == "__main__":

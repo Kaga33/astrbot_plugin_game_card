@@ -5,6 +5,8 @@ from __future__ import annotations
 import threading
 import time
 import urllib.error
+from collections.abc import Callable, Iterator
+from typing import Any
 
 _BWIKI_LOCK = threading.Lock()
 _LAST_BWIKI_REQUEST_TS = 0.0
@@ -40,3 +42,28 @@ def is_bwiki_retryable_error(exc: Exception) -> bool:
         return True
     msg = str(exc)
     return any(tok in msg for tok in ("HTTP Error 567", "HTTP Error 429", "HTTP Error 503"))
+
+
+def iter_bwiki_pages(
+    fetch: Callable[..., dict], params: dict[str, str], *, proxy: str | None, timeout: float,
+) -> Iterator[dict[str, Any]]:
+    """按 MediaWiki continuation 逐页查询，沿用调用方限速和重试。异常中止，避免落盘截断结果。"""
+    cursor = {}
+    seen: set[tuple] = set()
+    for _ in range(50):
+        page = fetch({**params, **cursor}, proxy=proxy, timeout=timeout)
+        if not isinstance(page, dict) or "error" in page or not isinstance(page.get("query"), dict):
+            raise ValueError("BWIKI 查询失败或响应不完整")
+        yield page
+        if "continue" not in page:
+            return
+        cursor = page["continue"]
+        if (not isinstance(cursor, dict) or not cursor
+                or any(k not in {"continue", "gcmcontinue", "rvcontinue"}
+                       or not isinstance(v, str) or not v for k, v in cursor.items())):
+            raise ValueError("BWIKI 分页标记无效")
+        key = tuple(sorted(cursor.items()))
+        if key in seen:
+            raise ValueError("BWIKI 分页标记重复")
+        seen.add(key)
+    raise ValueError("BWIKI 分页超过上限")

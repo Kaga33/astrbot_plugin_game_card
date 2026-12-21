@@ -19,10 +19,10 @@ from ...paths import (
     RuntimePaths,
     get_runtime_paths,
 )
+from ...quality import has_profile_mismatch
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
-    load_weapon_type_icon_uri,
     render_and_commit_character,
     render_local_cards,
 )
@@ -32,12 +32,16 @@ from .parser import (
     HOME_URL,
     SCHEMA_VERSION,
     SKILL_ATTR_MAP,
+    catalogue_page,
     fetch_api_on_goto,
     fetch_catalogue_records,
+    guide_gaps,
     has_profile_gaps,
     is_char_missing_data,
+    needs_recommendation_review,
     parse_character_bundle,
-    safe_int,
+    parse_rarity,
+    verified_legacy_view,
 )
 
 _DEFAULT_UA = (
@@ -57,8 +61,13 @@ class WutheringWavesAdapter(BaseGameAdapter):
     default_theme_rgb: ClassVar[str] = "243, 210, 107"
     schema_version: ClassVar[int] = SCHEMA_VERSION
 
+    def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
+        return needs_recommendation_review(char_json)
+
     def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
         """仅对可识别的攻略记录补档，旧的姓名索引及可选图片缺失不触发联网。"""
+        if self.needs_recommendation_review(char_json):
+            return True
         if not any(k in char_json for k in ("weapons", "echoes", "teams", "materials", "skills")):
             return False
         return has_profile_gaps(char_json)
@@ -70,12 +79,13 @@ class WutheringWavesAdapter(BaseGameAdapter):
         game_paths: GameRuntimePaths | None = None,
     ) -> dict[str, Any]:
         render_ctx = super().prepare_render_context(render_ctx, game_paths=game_paths)
-        char_info = render_ctx.get("character")
-        if isinstance(char_info, dict) and not char_info.get("weapon_type_icon_uri"):
-            char_info["weapon_type_icon_uri"] = load_weapon_type_icon_uri(
-                char_info.get("weapon_type", "")
-            )
-        return render_ctx
+        view = verified_legacy_view(render_ctx)
+        if view is not render_ctx and self.needs_profile_update(render_ctx):
+            view["meta"] = {**(view.get("meta") or {}), "guide_pending": True}
+        return view
+
+    def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
+        return super().block_incomplete_push(char_json) or bool(guide_gaps(char_json))
 
     def probe_catalog(
         self,
@@ -101,7 +111,9 @@ class WutheringWavesAdapter(BaseGameAdapter):
         }
 
         entries: list[CatalogEntry] = []
-        seen_ids: set[str] = set()
+        seen_ids: dict[str, str] = {}
+        seen_names: dict[str, str] = {}
+        total = 0
         page_num = 1
         limit = 100
 
@@ -116,18 +128,23 @@ class WutheringWavesAdapter(BaseGameAdapter):
             with opener.open(req, timeout=timeout) as resp:
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
 
-            results = (payload.get("data") or {}).get("results") or {}
-            records = results.get("records") or []
-            if not records:
-                break
+            records, reported_total = catalogue_page(payload, expected_page=page_num)
+            if total and total != reported_total:
+                raise RuntimeError("库街区目录分页不完整，翻页时总数变化")
+            total = reported_total
 
             added_this_page = 0
             for rec in records:
                 eid = str(rec.get("entryId") or "").strip()
                 name = str(rec.get("name") or "").strip()
-                if not eid or not name or eid in seen_ids:
+                if not eid or not name:
                     continue
-                seen_ids.add(eid)
+                if seen_ids.get(eid, name) != name or seen_names.get(name, eid) != eid:
+                    raise RuntimeError("库街区角色目录包含冲突的名称或 ID")
+                if eid in seen_ids:
+                    continue
+                seen_ids[eid] = name
+                seen_names[name] = eid
                 added_this_page += 1
                 rc = rec.get("content") or {}
                 entries.append(
@@ -135,21 +152,17 @@ class WutheringWavesAdapter(BaseGameAdapter):
                         entry_id=eid,
                         name=name,
                         update_at=str(rc.get("updateAt") or ""),
-                        rarity=safe_int(rc.get("star"), 5),
+                        rarity=parse_rarity(rc.get("star")),
                         element=SKILL_ATTR_MAP.get(str(rc.get("skillAttr") or ""), ""),
                         icon_url=str(rc.get("contentUrl") or ""),
                         raw=rec,
                     )
                 )
 
-            total = safe_int(results.get("total"), len(records))
-            if (
-                added_this_page == 0
-                or len(entries) >= total
-                or len(records) < limit
-                or page_num >= max(1, int(max_pages))
-            ):
+            if len(entries) >= total:
                 break
+            if added_this_page == 0 or page_num >= max(1, int(max_pages)):
+                raise RuntimeError(f"库街区目录分页不完整，仅收到 {len(entries)}/{total} 项")
             page_num += 1
 
         if not entries:
@@ -157,31 +170,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
         return entries
 
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
-        """校验武器、声骸与配队核心攻略字段是否就绪。"""
-        missing: list[str] = []
-        weapons = (char_json.get("weapons") or {}).get("items") or []
-        if not weapons:
-            missing.append("weapons")
-
-        echoes = char_json.get("echoes") or {}
-        has_echo = bool(
-            (echoes.get("sets") or [])
-            or (echoes.get("main_echo") or {}).get("name")
-            or (echoes.get("main_stats") or [])
-        )
-        if not has_echo:
-            missing.append("echoes")
-
-        teams = char_json.get("teams") or {}
-        has_team = bool((teams.get("items") or []) or (teams.get("general_note") or "").strip())
-        if not has_team:
-            missing.append("teams")
-
-        for issue in self.evaluate_quality(char_json):
-            if issue not in missing:
-                missing.append(issue)
-
-        return ReadinessResult(ready=len(missing) == 0, missing_fields=missing)
+        missing = guide_gaps(char_json)
+        return ReadinessResult(ready=not missing, missing_fields=missing)
 
     def sync_all(
         self,
@@ -237,6 +227,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 render_page = browser.new_page(
                     viewport={"width": 900, "height": 1200},
                     device_scale_factor=2,
+                    offline=True,
                 )
 
                 print("[INIT] Opening Kuro Wiki home:", HOME_URL)
@@ -245,9 +236,9 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 )
                 fid, resonator_sid, weapon_sid = 1099, 1105, 1106
                 for hp in home_resps.get("homepage/getPage") or []:
-                    for mod in (hp.get("data") or {}).get("contentJson", {}).get("mainModules", []):
+                    for mod in ((hp.get("data") or {}).get("contentJson") or {}).get("mainModules") or []:
                         if mod.get("title") == "游戏图鉴":
-                            for child in (mod.get("content") or {}).get("children", []):
+                            for child in (mod.get("content") or {}).get("children") or []:
                                 if child.get("name") == "共鸣者":
                                     fid = child.get("parentId", fid)
                                     resonator_sid = child.get("id", resonator_sid)
@@ -268,6 +259,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 print(f"[INIT] Fetching resonator catalog (fid={fid}, sid={resonator_sid})...")
                 resonator_records = fetch_catalogue_records(fetch_page, fid, resonator_sid, min_expected=50)
                 resonator_by_name = {r["name"]: r for r in resonator_records if r.get("name")}
+                if len(resonator_by_name) != len(resonator_records):
+                    raise RuntimeError("库街区目录含同名角色或缺名条目，无法唯一核对身份")
                 print(f"[INIT] Discovered {len(resonator_records)} resonators.")
 
                 print(f"[INIT] Fetching weapon catalog (fid={fid}, sid={weapon_sid})...")
@@ -318,7 +311,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
                                 old = json.loads(json_path.read_text(encoding="utf-8"))
                                 meta = old.get("meta") or {}
                                 if (
-                                    meta.get("catalog_update_at") == rec_upd
+                                    not has_profile_mismatch(self.game_id, old, file_stem=sname)
+                                    and meta.get("catalog_update_at") == rec_upd
                                     and meta.get("template_hash") == template_hash
                                     and meta.get("schema_version") == SCHEMA_VERSION
                                     and not self.needs_profile_update(old)
@@ -350,9 +344,11 @@ class WutheringWavesAdapter(BaseGameAdapter):
                             name,
                             runtime_overrides_dir=root_paths.overrides_dir,
                         )
+                        char_json.setdefault("meta", {})["degraded"] = False
                         issues = self.evaluate_quality(char_json)
-                        char_json.setdefault("meta", {})["quality_issues"] = issues
+                        char_json["meta"]["quality_issues"] = issues
                         char_json["meta"]["degraded"] = bool(issues)
+                        char_json["meta"]["guide_pending"] = has_profile_gaps(char_json)
 
                         old_json: dict[str, Any] | None = None
                         if json_path.is_file() and json_path.stat().st_size > 0:

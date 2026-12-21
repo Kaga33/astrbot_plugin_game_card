@@ -220,6 +220,8 @@
     gap: 16px;
   }
 
+  .gear-grid > :only-child { grid-column: 1 / -1; }
+
   .gear-left {
     display: flex;
     flex-direction: column;
@@ -404,24 +406,19 @@
     border-radius: 4px;
   }
 
-  /* Material tag badge (when exact count is unavailable) */
-  .bag-tag-pill {
-    position: absolute;
-    right: 5px;
-    bottom: 7px;
-    padding: 2px 6px;
-    border-radius: 3px;
-    background: rgba(11, 14, 20, 0.90);
-    font-size: 11.5px;
-    font-weight: 700;
-    color: var(--accent-2);
-    line-height: 1.15;
-  }
 {% endblock %}
 
 {% block root_attrs %}data-element="{{ character.element_key }}"{% endblock %}
 
 {% block content %}
+  {% set skills = skills or {} %}
+  {% set materials = materials or {} %}
+  {% set gear = gear or {} %}
+  {% set teams = teams or {} %}
+  {% set weapons = weapons or {} %}
+  {% set team_items = teams.get('items') or [] %}
+  {% set stat_items = (graduation_stats or {}).get('items') or [] %}
+  {% set weapon_items = weapons.get('items') or [] %}
   <!-- 1. SPLIT COMMAND HERO + FULL-WIDTH 5-POTENTIAL STRIP -->
   <header>
     {% set scenes = character.potentials|default([], true)|selectattr('icon_local')|list %}
@@ -539,7 +536,7 @@
   </header>
 
   <!-- 2. FULL-WIDTH WEAPONS & ESSENCE SHOWCASE -->
-  {% if weapons['items'] or weapons.essence_guide %}
+  {% if weapon_items or weapons.essence_guide %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -549,8 +546,8 @@
       <span class="sec-code">{{ weapons.order_text }}</span>
     </div>
 
-    {% if weapons['items'] %}
-      {% set top_w = weapons['items'][0] %}
+    {% if weapon_items %}
+      {% set top_w = weapon_items[0] %}
       <div class="weapon-primary r{{ top_w.rarity if top_w.rarity in (4, 5, 6) else 0 }}">
         <div class="weapon-icon-box">
           {% if top_w.icon_local %}<img src="{{ top_w.icon_local }}" alt="{{ top_w.name }}" />{% endif %}
@@ -569,7 +566,7 @@
         </div>
       </div>
 
-      {% set alt_weapons = weapons['items'][1:] %}
+      {% set alt_weapons = weapon_items[1:] %}
       {% if alt_weapons %}
       <div class="weapon-alts-grid cols-{{ 1 if alt_weapons|length == 1 else (2 if alt_weapons|length == 2 else 3) }}">
         {% for w in alt_weapons %}
@@ -605,16 +602,16 @@
 
   <!-- 3. TWO-COLUMN: SKILLS (LEFT) & LV.90 STATS (RIGHT) -->
   {% set has_skills = skills.priority or skills.priority_text or skills.combo_trigger %}
-  {% if has_skills or graduation_stats['items'] %}
+  {% if has_skills or stat_items %}
   <section class="two-col">
     {% if has_skills %}
     <div class="section">
       <div class="sec-head">
         <div class="sec-title-wrap">
           <div class="sec-bar"></div>
-          <h2 class="sec-title">技能加点推荐</h2>
+          <h2 class="sec-title">{{ '技能加点推荐' if skills.priority_text else '干员技能' }}</h2>
         </div>
-        <span class="sec-code">SKILL PRIORITY</span>
+        <span class="sec-code">{{ 'SKILL PRIORITY' if skills.priority_text else 'SKILLS' }}</span>
       </div>
 
       {{ skill_panel(skills) }}
@@ -625,22 +622,24 @@
     </div>
 
     {% endif %}
-    {{ stat_panel(graduation_stats['items'], '满级面板参考', 'LV.90 BASE') }}
+    {{ stat_panel(stat_items, '满级面板参考', 'LV.90 BASE') }}
   </section>
   {% endif %}
 
   <!-- 4. GEAR SETS, PIECES & TALENTS -->
-  {% if gear.sets or gear.pieces or gear.stat_focus or skills.talents %}
+  {% set has_gear = gear.sets or gear.pieces %}
+  {% if has_gear or gear.stat_focus or skills.talents %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
         <div class="sec-bar"></div>
-        <h2 class="sec-title">装备套装与词条方向</h2>
+        <h2 class="sec-title">{{ '装备套装与词条方向' if has_gear or gear.stat_focus else '干员天赋' }}</h2>
       </div>
-      <span class="sec-code">GEAR SETS // AFFIXES</span>
+      <span class="sec-code">{{ 'GEAR SETS // AFFIXES' if has_gear or gear.stat_focus else 'TALENTS' }}</span>
     </div>
 
     <div class="gear-grid">
+      {% if has_gear %}
       <div class="gear-left">
         {% for gs in gear.sets %}
         <div class="gear-set-card">
@@ -650,7 +649,7 @@
               <span class="gear-name">{{ gs.name }}</span>
               <span class="gear-tag">{{ gs.tag }}</span>
             </div>
-            <div class="gear-desc"><strong>3件套：</strong>{{ gs.three_pc }}</div>
+            {% if gs.three_pc %}<div class="gear-desc"><strong>3件套：</strong>{{ gs.three_pc }}</div>{% endif %}
           </div>
         </div>
         {% endfor %}
@@ -671,7 +670,10 @@
         {% endif %}
       </div>
 
+      {% endif %}
+      {% if gear.stat_focus or skills.talents %}
       <div class="gear-right">
+        {% if gear.stat_focus %}
         <div>
           <div class="affix-label">首选装备与武器词条</div>
           <div class="affix-chain">
@@ -681,6 +683,7 @@
           </div>
         </div>
 
+        {% endif %}
         {% if skills.talents %}
         <div class="talent-list">
           <div class="affix-label" style="margin-bottom: 2px;">核心干员天赋</div>
@@ -690,12 +693,13 @@
         </div>
         {% endif %}
       </div>
+      {% endif %}
     </div>
   </section>
   {% endif %}
 
   <!-- 5. RECOMMENDED 4-OPERATOR TEAMS -->
-  {% if teams['items'] or teams.general_note %}
+  {% if team_items or teams.general_note %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -709,9 +713,9 @@
     <div class="team-general">{{ teams.general_note }}</div>
     {% endif %}
 
-    {% if teams['items'] %}
-    <div class="team-list {% if teams['items']|length == 1 %}single{% endif %}">
-      {% for tm in teams['items'] %}
+    {% if team_items %}
+    <div class="team-list {% if team_items|length == 1 %}single{% endif %}">
+      {% for tm in team_items %}
       <div class="team-card">
         <div class="team-head">
           <span class="team-name">{{ tm.name }}</span>
@@ -769,7 +773,7 @@
 
 {% block footer %}
   <footer class="footer">
-    <span>SOURCE // {{ meta.profile_sources|join(' · ') if meta.profile_sources else 'BWIKI ENDFIELD · PRYDWEN' }}</span>
+    <span>SOURCE // {{ meta.profile_sources|join(' · ') if meta.profile_sources else '本地档案' }}</span>
     <span>UPDATED {{ meta.fetched_at }} // 900PX @ 2X</span>
   </footer>
 {% endblock %}

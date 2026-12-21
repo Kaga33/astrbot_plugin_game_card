@@ -1,6 +1,6 @@
 # 公开免登录数据源规范 (`docs/DATA_SOURCES.md`)
 
-> 接口初测于 2026-12-02，角色补充资料抽验于 2026-12-20。公开页面的字段和可用性可能随版本变化。以下资料免登录，不需要 Cookie 或付费模型。
+> 接口初测于 2026-12-02，四款游戏目录及各一位角色抽验于 2026-12-22。公开页面的字段和可用性可能随版本变化。以下资料免登录，不需要 Cookie 或付费模型。
 > 阶段一仅用 HTTP 探测目录。阶段二在有新角色、资料更新或确认缺项时按需采集。样式变化只读本地资料。
 
 ---
@@ -24,12 +24,15 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 - **单源故障不中断**：同一款游戏的 Layer A（图鉴）与 Layer B（攻略）若某一个辅助源超时或结构变动，仅记录告警并保留已抓取的可用字段，不得阻断其他源或其他游戏的巡检。
 - **必要词典与补充来源**分别处理。关键中文映射在线和缓存均缺时中止，不能猜译。补充来源失败时仍可保留其他已核实资料。所有图鉴均失败、身份冲突无法排除、渲染失败或将覆盖更完整的旧卡时，该项计入 `failed`。
-- **Layer C 手动覆盖最高优先级**：`data_dir/overrides/<game_id>/<char>.json`（运行期）与 `data/overrides/<game_id>/<char>.json`（仓库内置）永不被自动爬虫覆盖，用于第一时间补齐或修正特殊新角色。
+- **Layer C 手动覆盖最高优先级**：`data_dir/overrides/<game_id>/<char>.json`（运行期）与 `data/overrides/<game_id>/<char>.json`（可选随包修正）永不被自动爬虫覆盖，用于第一时间补齐或修正特殊新角色。
 - **瞬态异常与空载荷退避重试**：Prydwen（ZZZ/终末地/异环）与 HoYoWiki 详情请求须经 `core.dict_cache.is_retryable_http_error` 对 `408`/`429`/`5xx`/超时/网络异常及空 RSC 或空 `page` 载荷做指数退避重试（`404` 等非瞬态错误直接快速失败）。
 
 ---
 
 ### 1.4 新游戏资料核验
+
+- 比较新旧资料时，逐类检查质量问题、技能排序、节点正文和图标、各组消耗及材料图标。新资料即使解决了另一项缺陷，也不能用新缺陷替换旧缺陷。手工覆盖完成后重新计算降级状态。
+- BWIKI 分类查询按 `gcmcontinue` 取后续页。终末地和异环使用备用图时，记录实际下载成功的地址指纹，保留以后重试主图的机会。
 
 - 先建一份样本记录，列出角色 ID、简中名、不同形态、数据版本，以及立绘、头像、独立背景、属性、职业、武器、技能、节点和材料分别由哪个字段提供。分清有图未采集、通用标识、仅部分阶有插画、尚无可靠资料。社区资料缺图不能证明游戏客户端没有该图。
 - 目录、详情和图片必须能归到同一角色。英文短词、数字、前缀、同星同类、网页中第一张带“立绘”的图均不足以单独认定身份。目录无星级时保留未知值。备用图成功后记录实际 URL 的指纹，后续可以重试主图。
@@ -65,7 +68,9 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 - **方案**：沿用既有库街区 Playwright 页面请求拦截方案。
 - **图鉴详情页**：`https://wiki.kurobbs.com/mc/item/{entryId}`（拦截 `getEntryDetail` JSON）。
 - **攻略专题页**：从详情页模块或 `catalogue/config/getTree` 角色攻略树定位 `topic_id`，抓取武器推荐、声骸套装、COST 分配与配队循环轴。
-- **免登录合规性**：完全免登录、零 Cookie、零 Token。
+- **身份与分页**。按页核对目录 ID、重复记录和总数。武器目录中 `entryId` 为空的站内跳转项，只接受标题一致、两处 `linkType=2` 和地址一致的库街区条目链接，再核验武器详情。角色详情和攻略专题分别核对条目编号、名称及角色标题，失败结果不入缓存。
+- **推荐依据**。新版标注 `meta.ww_source_revision`。核对六阶共鸣链、技能、武器、声骸、配队、突破和技能材料。缺少原文时不补固定加点、等级、星级、零链评价或毕业面板。旧版可识别的固定推荐在离线重绘时隐藏，保留原始资料与手工覆盖。
+- **免登录合规性**。无需用户登录或提供凭据。
 
 ---
 
@@ -86,6 +91,7 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 - **HoYoWiki ZZZ 公开词典与中文详情 API（已验证 `200 OK`，完全免登录）**：
   - 双语词典列表：`POST https://sg-wiki-api.hoyolab.com/hoyowiki/zzz/wapi/get_entry_page_list`（请求头 `x-rpc-wiki_app: zzz`、`x-rpc-language: en-us | zh-cn`、`Referer: https://wiki.hoyolab.com/`；栏目 `menu_id`：`8`=代理人、`11`=音擎、`12`=驱动盘、`14`=材料、`15`=邦布）。通过相同 `entry_page_id` 精确配对 EN↔ZH，零 Token 自动生成全实体对照词典。
   - 代理人中文详情：`GET https://sg-wiki-api-static.hoyolab.com/hoyowiki/zzz/wapi/entry_page?entry_page_id={ep_id}`（`x-rpc-language: zh-cn`），直接输出高清立绘（`gallery_character`）、意象影画 1~6（`summaryList`）、技能图标与材料（`agent_talent`）及 1~60 级晋升面板/材料（`ascension`）。
+  - **词典分页**。逐页核验 `retcode`、列表、唯一条目和来源声明的总量。中途报错时退避重试，仍不完整则回退该栏目、该语言的缓存，保留其他栏目正常的更新。
   - **已知避坑规则**：HoYoWiki `zh-cn` 的 `agent_talent` 核心技材料偶发残留日文字符串（如 `ディニー`、`高次元データ：閃く雷光`），但其 `ep_id` 编号准确，解析时必须优先用 `menu_id=14` 材料字典按 `ep_id` 反查简体中文名称并过滤日文假名残留。此外详情接口需校验 `retcode` 与非空 `data.page` 并做退避重试；当 `zh-cn` 与 `en-us` 均返回有效详情页但均未录入养成材料（如部分新代理人）时，标记 `hoyowiki_materials_pending` 避免误报 `missing_materials`，同时保留 `--fix-missing` 自动补全标记与“禁无材料新版覆盖已有材料旧卡”保护。
 - **已验证避坑记录**：
   - `api-takumi-static.mihoyo.com/.../content/info` 与 `act-api-takumi-static.mihoyo.com/.../content/info` 直接裸调返回 `retcode: -2010` / `-2005`，不可用于直接详情抓取；详情走 HoYoWiki 静态 API 或 BWIKI 备用。
@@ -103,6 +109,8 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 - **详情页**：`GET https://www.prydwen.gg/zenless/characters/<slug>`（实测 `200 OK`, ~701KB Next.js App Router SSR/RSC HTML）
   - 实测页面包含：`Kit`、`Review`、`Build`（音擎推荐、驱动盘 4+2 套装、4/5/6 号位主词条与副词条优先级 `substats`）、`SD/DA Analytics`、`Teams & Synergy`（配队与 `bangboo` 推荐）、`mindscapes`、`Calculations`，图像来自 `cdn.prydwen.gg`。
 - **已验证迁移说明**：Prydwen 已从旧 Gatsby 架构迁移为 Next.js App Router，旧 `/page-data/zenless/characters/page-data.json` 返回 `410 Gone`；解析器须直接解析 SSR HTML DOM / `self.__next_f` RSC 载荷，不再依赖 `page-data.json` 或 `__NEXT_DATA__`。
+
+新版 `meta.zzz_guide_version` 标识推荐来源校验规则。只使用当前代理人的 `skillOrder` 排序，缺失时保留已核实的技能和图标，隐藏加点并标记待补。协同角色须核对英文名、数字和形态，组队须含本人且三名成员互异。旧版已标记手工覆盖的卡片保留维护者的选择。
 
 ### 3.4 双语角色与材料核对
 
@@ -148,7 +156,7 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 ### 4.3 干员档案、图标和材料
 
-- [管理员](https://end.canmoe.com/zh-CN/wiki/characters/chr_9000_endmin)共用目录 ID，立绘区分男女后缀，潜能插画按对应形象编号选择。仅当该角色的 CEP 第五潜能标题和说明均明确为「？？？」且前四阶完整时，记录待补状态，后续仍可修缺。其他干员继续核对五阶。米米诺的武器译名见 [Star of Tomorrow 的简中名称](https://endfield.wiki.gg/wiki/Star_of_Tomorrow)。
+- [管理员](https://end.canmoe.com/zh-CN/wiki/characters/chr_9000_endmin)共用目录 ID，立绘区分男女后缀，潜能插画按对应形象编号选择。仅当该角色的 CEP 第五潜能标题和说明均明确为「？？？」且前四阶完整时，记录待补状态，后续仍可修缺。BWIKI 的问号占位不能替换 CEP 正文或取消待补，获得有效的第五阶资料后才清除标记。其他干员继续核对五阶。米米诺的武器译名见 [Star of Tomorrow 的简中名称](https://endfield.wiki.gg/wiki/Star_of_Tomorrow)。
 
 - [CEP 简中干员目录](https://end.canmoe.com/zh-CN/wiki/characters) 提供中文名与干员 ID 的对应关系。详情核对标题及立绘 ID 后，补充技能、潜能、图标与材料。部分图像使用 AVIF，渲染环境需具备对应的 Pillow 解码支持。BWIKI 缺人事档案时，可按代号核对[基质工具箱人事页](https://endfield.ooo.run/zh/operators/kay)。
 - [小刻的中文图鉴](https://end.canmoe.com/zh-CN/wiki/characters/chr_0040_sweetpie)可核实五档潜能及第 1、3、5 潜的独立插画。五个通用阶标来自 [wiki.gg](https://endfield.wiki.gg/images/Potential_1.png) 的 `Potential_{n}.png`。两类媒体独立绑定，不将有插画的节点自动列为推荐。
@@ -165,7 +173,7 @@ User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML,
 
 ### 5.1 Layer A 主力：BWIKI 异环 MediaWiki API（已验证 `200 OK`）
 
-BWIKI 提供主目录。探测和同步使用相同的合并逻辑，按角色中文名合并 Prydwen 正式条目与第 5.6 节的国服开放记录。主目录为空仍须中止本轮，不能拿补充名单建立基线。
+BWIKI 提供主目录。探测和同步使用相同的合并逻辑，按角色中文名合并 Prydwen 正式条目与第 5.6 节的国服开放记录。主目录为空仍须中止本轮，不能拿补充名单建立基线。BWIKI 详情没有可核对的角色署名时舍弃该来源。来源列表只记录实际采用的资料。
 
 - **目录探测（阶段一）**：
   - `GET https://wiki.biligame.com/yh/api.php?action=query&generator=categorymembers&gcmtitle=Category:角色&gcmlimit=100&prop=revisions&rvprop=ids|timestamp&format=json`（需过滤 `ns != 0` 及标题包含 `:` 或以 `创建`/`测试`/`模板`/`预设` 开头的非角色维护页）。
@@ -210,7 +218,7 @@ BWIKI 提供主目录。探测和同步使用相同的合并逻辑，按角色�
 
 ### 5.7 国服攻略补充
 
-国服先行期间，角色开放、档案、攻略、素材分别验收。实装依据仍取自 §5.6。Prydwen 目录标注预告时，详情缺少状态字段也不得启用该站的配装和测算。
+国服先行期间，角色开放、档案、攻略、素材分别验收。实装依据仍取自 §5.6。国服公告已开放的角色仍须独立核实 Prydwen 目录状态。预告或回退目录缺少正式标记时，不采用该站的配装和测算。
 
 #### 同名档案与素材
 
@@ -244,7 +252,7 @@ BWIKI 提供主目录。探测和同步使用相同的合并逻辑，按角色�
 | `wuthering_waves` | `api.kurobbs.com/.../getPage` | Layer A 目录 | `200 OK` | 免登录，~117KB JSON |
 | `wuthering_waves` | `wiki.kurobbs.com/mc/item/{id}` | Layer A+B 详情 | `200 OK` | Playwright 拦截 `getEntryDetail` |
 | `zzz` | `act-api-takumi-static.mihoyo.com/.../home/content/list` | Layer A 目录+字典 | `200 OK` | 免登录，~716KB 一次拉全角色/音擎/邦布/驱动盘 |
-| `zzz` | `baike.mihoyo.com/zzz/wiki/content/{id}/detail` | Layer A 详情 | `200 OK` | Playwright 解析详情与立绘 |
+| `zzz` | `act-api-takumi-static.mihoyo.com/hoyowiki/zzz/wapi/entry_page` | Layer A 补充详情 | `200 OK` | HTTP GET，核对国服编号与 `x-rpc-wiki_app`，立绘优先使用 HoYoWiki |
 | `zzz` | `wiki.biligame.com/zzz/api.php` | Layer A 备用 | `200 OK` | 需 ≥1.5s 间隔防 `HTTP 567` |
 | `zzz` | `www.prydwen.gg/zenless/characters/<slug>` | Layer B 攻略 | `200 OK` | App Router SSR HTML（`page-data.json` 已 `410`） |
 | `zzz` | `api.hakush.in/zzz/data/*.json` | 已淘汰 | TLS EOF | 握手失败，不接入 |

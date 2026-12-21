@@ -57,7 +57,7 @@ def released_characters(page: str, url: str, now: datetime, *, delayed: bool = F
         if not re.search(rf"棋盘说明[：:]可通过「[^」]+」(?:限定)?棋盘获得{grade}级角色「{re.escape(name)}」", block):
             continue
         try:
-            y = int(year) if year else posted.year + int(posted.month == 12 and int(month) == 1)
+            y = int(year) if year else posted.year + int(int(month) < posted.month)
             start = datetime(y, int(month), int(day), tzinfo=CN_TIME)
             if not 0 <= (start.date() - posted).days <= 45:
                 continue
@@ -66,7 +66,7 @@ def released_characters(page: str, url: str, now: datetime, *, delayed: bool = F
                     rf"维护时间[：:](?:{y}年)?0?{int(month)}月0?{int(day)}日"
                     r"\d{1,2}[:：]\d\d[-–—~至](\d{1,2})[:：](\d\d)", text,
                 )
-                if delayed or not end:
+                if (delayed and start.date() == now.date()) or not end:
                     start += timedelta(days=1)
                 else:
                     start = start.replace(hour=int(end[1]), minute=int(end[2]))
@@ -112,9 +112,13 @@ def fetch_cn_releases(
     if "index1.html" in index:
         notices.update(_notices(read(NEWS + "index1.html")))
     delayed = any("延迟开服" in title and f"/{now:%Y%m%d}/" in url for url, title in notices.items())
-    updates = [url for url, title in notices.items()
-               if re.fullmatch(r"《异环》(?:\d+\.\d+版本.*更新公告|\d+月\d+日停服维护公告)", title)]
-    for url in sorted(updates)[-2:]:
+    versions = [url for url, title in notices.items() if re.fullmatch(r"《异环》\d+\.\d+版本.*更新公告", title)]
+    maintenance = [url for url, title in notices.items() if re.fullmatch(r"《异环》\d+月\d+日停服维护公告", title)]
+    # 两篇预算内保留最近的版本公告，避免连续热修挤掉下半期棋盘。
+    updates = sorted(versions + maintenance)[-2:]
+    if versions and max(versions) not in updates:
+        updates[0] = max(versions)
+    for url in updates:
         for row in released_characters(read(url), url, now, delayed=delayed):
             releases[row["name"]] = row
     if persist and releases != known:

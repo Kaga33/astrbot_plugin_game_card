@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from core.dict_cache import compute_url_hash, load_url_manifest
 from core.games.endfield import adapter, profile, sources
 from core.paths import RuntimePaths
+from core.renderer import create_jinja_env
 from core.dict_cache import card_regressions
 
 CID = "chr_0040_sweetpie"
@@ -164,6 +165,121 @@ class EndfieldProfileTests(unittest.TestCase):
             restore = card["meta"].pop(field)
             self.assertIn("missing_operator_potentials", adapter._profile_gaps(card))
             card["meta"][field] = restore
+
+    def test_partial_bwiki_nodes_do_not_replace_cep_or_publish_pending_fifth(self):
+        cid = "chr_9000_endmin"
+        cep = {
+            "name": "管理员", "operator_id": cid, "cep_pending_potential": 5,
+            "potentials": [{"node_num": n, "title": f"强化{n}", "summary": "可靠说明"} for n in range(1, 5)],
+            "talents": [{"name": "天赋甲", "summary": "已公开说明"}],
+        }
+        fifth = {"node_num": 5, "title": "？？？", "summary": "待补充"}
+        bwiki = {"name": "管理员", "talents": [{"name": "天赋甲", "summary": ""}],
+                 "potentials": [{"node_num": 2, "title": " ？？？ ", "summary": "???"}, fifth]}
+        with mock.patch.object(profile, "_fetch", return_value=cep):
+            def merged():
+                return profile.supplement_operator("管理员", bwiki, "", {"管理员": cid}, self.terms, self.root, None)
+
+            detail = merged()
+            self.assertEqual(detail["potentials"], cep["potentials"])
+            self.assertEqual(detail["talents"], cep["talents"])
+            self.assertEqual(detail["cep_pending_potential"], 5)
+            fifth["title"] = "新潜能"
+            self.assertEqual(merged()["cep_pending_potential"], 5)
+            fifth["summary"] = "正式说明"
+            self.assertNotIn("cep_pending_potential", merged())
+            self.assertEqual(merged()["potentials"][-1], fifth)
+
+    def test_cep_array_json_ld_and_unordered_material_rows(self):
+        index = _index(("小刻", CID))
+        payload = index.split(">", 1)[1].split("<", 1)[0]
+        index = '<script type="application/ld+json">bad</script>' + index.replace(payload, "[" + payload + "]")
+        self.assertEqual(profile.parse_cep_index(index), {"小刻": CID})
+        costs = _costs()
+        costs[0]["catalog"]["item_gold"]["rarity"] = True
+        for row in costs[1:5]:
+            row[-1]["materials"].reverse()
+        detail = profile.parse_cep_profile(_page(costs), "小刻", CID)
+        self.assertEqual(detail["material_counts"]["elite_materials"]["折金票"], 6400)
+        self.assertNotIn("折金票", detail["material_rarities"])
+
+    def test_bwiki_pages_and_invalid_continuation(self):
+        cursor = {"gcmcontinue": "page|2", "continue": "-||"}
+        page1 = {"query": {"pages": {"11": {"title": "小刻"}}}, "continue": cursor}
+        page2 = {"query": {"pages": {"12": {"title": "管理员"}}}}
+        with mock.patch.object(sources, "bwiki_get_json", side_effect=[page1, page2]) as get:
+            self.assertEqual(set(sources.fetch_bwiki_operator_revisions()), {"小刻", "管理员"})
+            self.assertEqual(get.call_args.args[0]["gcmcontinue"], "page|2")
+        for invalid in (page1, {"error": {"code": "badcontinue"}}, {**page2, "continue": {"action": "bad"}}):
+            with mock.patch.object(sources, "bwiki_get_json", side_effect=[page1, invalid]), self.assertRaises(ValueError):
+                sources.fetch_bwiki_operator_revisions()
+
+    def test_thumbnail_fingerprint_retries_full_and_uses_cep_before_tiny_portrait(self):
+        thumb = "https://example.org/images/zmd/thumb/a/ab/k.png/30px-k.png"
+        full = "https://example.org/images/zmd/a/ab/k.png"
+        cep = "https://example.org/full.avif"
+        detail = {"images": {"portrait_url": thumb, "cep_portrait_url": cep}}
+        available = {thumb}
+        attempted = []
+        manifest = {}
+
+        def download(url, dest, **kwargs):
+            if dest.name == "portrait.png":
+                attempted.append(url)
+            if url not in available:
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"PNG")
+            return True
+
+        with mock.patch.object(sources, "_download_image_png", side_effect=download):
+            for next_url, order in ((thumb, [full, cep, thumb]), (cep, [full, cep]), (full, [full])):
+                available.add(next_url)
+                attempted.clear()
+                card = self._assemble(detail, {}, game_paths=self.gp, url_manifest=manifest)
+                path = card["character"]["portrait_local"]
+                self.assertEqual(attempted, order)
+                self.assertEqual(manifest[path], compute_url_hash(next_url))
+        card.update(weapons={}, teams={}, graduation_stats={})
+        self.assertIn("小刻", create_jinja_env().get_template("card_endfield.html").render(**card))
+
+    def test_shared_portrait_url_only_falls_back_for_failed_avatar(self):
+        thumb = "https://example.org/images/zmd/thumb/a/ab/k.png/30px-k.png"
+        full = "https://example.org/images/zmd/a/ab/k.png"
+        detail = {"images": {"portrait_url": thumb}}
+        manifest, failed = {}, set()
+
+        def download(url, dest, **kwargs):
+            if url == full and dest.name == "avatar.png":
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(url, encoding="utf-8")
+            return True
+
+        with mock.patch.object(sources, "_download_image_png", side_effect=download):
+            # 第二轮复用头像失败缓存，已命中的主图指纹仍须保留。
+            for _ in range(2):
+                card = self._assemble(detail, {}, game_paths=self.gp, url_manifest=manifest, failed_urls=failed)
+                for field, expected in (("portrait_local", full), ("avatar_local", thumb)):
+                    rel = card["character"][field]
+                    self.assertEqual(manifest[rel], compute_url_hash(expected))
+                    self.assertEqual((self.gp.data_dir / rel).read_text(encoding="utf-8"), expected)
+                self.assertIn(full, failed)
+
+    def test_complete_profile_alone_is_not_a_guide_even_in_relaxed_mode(self):
+        detail = profile.parse_cep_profile(_page(), "小刻", CID)
+        detail.update(role_comment="档案", faction="阵营", talents=[{"name": "强化", "summary": "说明"}])
+        card = self._assemble(detail, {})
+        self.assertFalse(adapter._profile_gaps(card))
+        self.assertTrue(self.game.block_incomplete_push(card))
+        self.assertEqual(self.game.check_guide_readiness(card).missing_fields, ["weapons", "gear", "teams"])
+        html = create_jinja_env().get_template("card_endfield.html").render(**card)
+        md = sources.build_endfield_kb_markdown(card)
+        for word in ("技能加点推荐", "武器与基质推荐", "首选装备与武器词条", "装备套装与词条", "加点优先级"):
+            self.assertNotIn(word, html)
+            self.assertNotIn(word, md)
+        self.assertIn("强化", html)
+        self.assertNotIn("PRYDWEN", html)
 
     def test_mimino_weapon_uses_the_verified_chinese_name(self) -> None:
         p = _prydwen()

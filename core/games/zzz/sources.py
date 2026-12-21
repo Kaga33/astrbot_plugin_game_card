@@ -7,6 +7,7 @@ import io
 import json
 import math
 import re
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -17,7 +18,7 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
-from ...aliases import AliasResolver
+from ...aliases import AliasResolver, safe_filename
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
@@ -100,14 +101,15 @@ _PERCENT_STATS = frozenset(
     }
 )
 
-_SKILL_TARGET_BY_RANK = ("Lv.11~12", "Lv.11", "Lv.9~11", "Lv.7~9", "Lv.1~7")
+_GRADE_RARITY = {"S": 5, "A": 4, "B": 3}
 
-_MATERIAL_RARITY_KEYWORDS = [
-    (5, ["笼中", "高维数据", "仓鼠笼", "浊蚀", "终幕", "狂信", "铁律", "星徽"]),
-    (4, ["先行者", "掌控者", "特化", "统治者", "裁决者", "破局者", "认证章", "组件"]),
-    (3, ["丁尼", "进阶", "高阶", "正式"]),
-    (2, ["初阶", "基础"]),
-]
+
+def _known_grade(*grades: Any) -> str:
+    for value in grades:
+        grade = str(value or "").strip().upper()
+        if grade in _GRADE_RARITY:
+            return grade
+    return ""
 
 
 def load_i18n_terms(path: Path = I18N_TERMS_PATH) -> dict[str, Any]:
@@ -329,8 +331,8 @@ def parse_obc_catalog(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]
                 if not cid or not name:
                     continue
                 tags = _parse_obc_filter_tags(it.get("ext"), "c_43")
-                rarity_str = tags.get("稀有度", "S").upper()
-                rarity = 5 if rarity_str == "S" else 4
+                rarity_str = _known_grade(tags.get("稀有度"))
+                rarity = _GRADE_RARITY.get(rarity_str, 0)
                 result["agents"].append(
                     {
                         "content_id": cid,
@@ -357,7 +359,7 @@ def parse_obc_catalog(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]
                     {
                         "content_id": str(it.get("content_id") or ""),
                         "name": name,
-                        "rarity_grade": tags.get("稀有度", "A").upper(),
+                        "rarity_grade": _known_grade(tags.get("稀有度")),
                         "icon_url": str(it.get("icon") or ""),
                     }
                 )
@@ -367,13 +369,13 @@ def parse_obc_catalog(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]
                 if not name:
                     continue
                 tags = _parse_obc_filter_tags(it.get("ext"), "c_45")
-                rar = tags.get("稀有度", "A").upper()
+                rar = _known_grade(tags.get("稀有度"))
                 result["w_engines"].append(
                     {
                         "content_id": str(it.get("content_id") or ""),
                         "name": name,
                         "rarity_grade": rar,
-                        "rarity": 5 if rar == "S" else (4 if rar == "A" else 3),
+                        "rarity": _GRADE_RARITY.get(rar, 0),
                         "specialty": tags.get("特性", ""),
                         "icon_url": str(it.get("icon") or ""),
                     }
@@ -399,8 +401,8 @@ def parse_obc_catalog(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]
                 if not name:
                     continue
                 tags = _parse_obc_filter_tags(it.get("ext"), "c_47")
-                rar_str = tags.get("稀有度", "B").upper()
-                rar_num = 5 if rar_str == "S" else (4 if rar_str == "A" else 3)
+                rar_str = _known_grade(tags.get("稀有度"))
+                rar_num = _GRADE_RARITY.get(rar_str, 0)
                 result["materials"].append(
                     {
                         "content_id": str(it.get("content_id") or ""),
@@ -518,7 +520,10 @@ def fetch_hoyowiki_menu(
         "Referer": "https://wiki.hoyolab.com/",
         "Origin": "https://wiki.hoyolab.com",
     }
-    for page_num in range(1, 15):
+    expected = None
+    seen_ids: set[str] = set()
+    # 缺失 total 时按短页结束。达到安全上限仍有下一页就整栏目回退，避免用部分表覆盖缓存。
+    for page_num in range(1, 201):
         data: dict[str, Any] = {}
         last_exc: Exception | None = None
         for attempt in range(3):
@@ -530,6 +535,22 @@ def fetch_hoyowiki_menu(
                     proxy=proxy,
                     timeout=timeout,
                 )
+                payload = data.get("data")
+                if data.get("retcode") not in (None, 0) or not isinstance(payload, dict):
+                    raise ValueError(f"HoYoWiki 栏目 {menu_id} 第 {page_num} 页响应无效")
+                lst = payload.get("list")
+                if not isinstance(lst, list) or not all(isinstance(item, dict) for item in lst):
+                    raise ValueError("HoYoWiki 列表数据不完整")
+                ids = [str(row["entry_page_id"]) for row in lst if row.get("entry_page_id")]
+                if len(set(ids)) != len(ids) or not seen_ids.isdisjoint(ids):
+                    raise ValueError("HoYoWiki 分页条目重复")
+                total = payload.get("total")
+                if total not in (None, ""):
+                    if not str(total).isdigit() or (expected is not None and expected != int(total)):
+                        raise ValueError("HoYoWiki 分页总数不一致")
+                    expected = int(total)
+                if expected is not None and (len(items) + len(lst) > expected or (not lst and len(items) < expected)):
+                    raise ValueError("HoYoWiki 分页未返回预期条目")
                 last_exc = None
                 break
             except Exception as exc:
@@ -538,13 +559,11 @@ def fetch_hoyowiki_menu(
                     time.sleep(1.0 * (2**attempt))
         if last_exc is not None:
             raise last_exc
-        lst = ((data.get("data") or {}).get("list")) or []
-        if not lst:
-            break
+        seen_ids.update(ids)
         items.extend(lst)
-        if len(lst) < 50:
-            break
-    return items
+        if (expected is not None and len(items) == expected) or (expected is None and len(lst) < 50):
+            return items
+    raise ValueError("HoYoWiki 分页超过安全上限")
 
 
 def fetch_hoyowiki_dictionaries(
@@ -718,6 +737,7 @@ def build_en_zh_dictionaries(
         zh_items = (hoyo_lists.get(cat_key) or {}).get("zh") or []
         zh_by_id = {str(x.get("entry_page_id") or ""): x for x in zh_items if x.get("entry_page_id")}
         mapping: dict[str, dict[str, Any]] = {}
+        ambiguous = set()
         for en in en_items:
             ep_id = str(en.get("entry_page_id") or "").strip()
             en_name = str(en.get("name") or "").strip()
@@ -737,10 +757,12 @@ def build_en_zh_dictionaries(
             }
             if obc_hit:
                 info["obc"] = obc_hit
-            mapping[norm_token(en_name)] = info
-        return mapping
+            key = norm_token(en_name)
+            if cat_key == "agents" and key in mapping and mapping[key]["zh_name"] != canonical_zh:
+                ambiguous.add(key)
+            mapping[key] = info
+        return {key: info for key, info in mapping.items() if key not in ambiguous}
 
-    agents_map = _pair_category("agents", obc_agents_by_norm, allow_prefix=True)
     agent_lists = hoyo_lists.get("agents") or {}
     agent_titles_by_ep = {
         str(item["entry_page_id"]): clean_cjk_name(item.get("name") or "")
@@ -756,6 +778,8 @@ def build_en_zh_dictionaries(
         title = agent_titles_by_ep.get(ep, "")
         if expected and _has_cjk(title) and not _same_agent_title(expected, title):
             conflicts.add(ep)
+    agents_map = _pair_category("agents", obc_agents_by_norm, allow_prefix=True)
+    agents_map = {k: v for k, v in agents_map.items() if v["entry_page_id"] not in conflicts}
     en_only = [a for a in en_agents if not _has_cjk(agent_titles_by_ep.get(str(a["entry_page_id"]), ""))]
     ids_by_name: dict[str, set[str]] = {}
     for ep, title in agent_titles_by_ep.items():
@@ -901,10 +925,7 @@ def infer_material_rarity(name: str, obc_mats_by_norm: dict[str, dict[str, Any]]
         hit = obc_mats_by_norm.get(norm_token(name))
         if hit and hit.get("rarity"):
             return int(hit["rarity"])
-    for r, kws in _MATERIAL_RARITY_KEYWORDS:
-        if any(k in (name or "") for k in kws):
-            return r
-    return 3
+    return 0
 
 
 _ZZZ_MAT_TRANS = str.maketrans(
@@ -989,17 +1010,22 @@ def _merge_bilingual_materials(zh: dict[str, Any], en: dict[str, Any]) -> None:
     groups = {"ascension": ascension, **zh["skill_material_groups"]}
     fallback = {"ascension": {m["name"]: m for m in en["ascension_materials"]}, **en["skill_material_groups"]}
     for key, group in groups.items():
-        before = len(group)
-        for name, material in fallback[key].items():
+        before = set(group)
+        other = fallback[key]
+        conflicts = any(group[k]["count"] != other[k]["count"] for k in before & other.keys())
+        for name, material in other.items():
             if name not in group:
                 group[name] = material
             elif not group[name].get("icon_url") and material.get("icon_url"):
                 group[name]["icon_url"] = material["icon_url"]
-        if key in en["incomplete_material_groups"]:
-            if not before:
-                partial[key] = en["incomplete_material_groups"][key]
-        elif len(group) - before >= partial.get(key, 0):
-            # 对端只补齐了一部分损坏项时，仍保留修缺标记。
+        if conflicts:
+            # 同一语言页中可能少了某一阶的消耗。跨语言不同数量不能叠加或判为已补齐。
+            partial[key] = max(1, partial.get(key, 0))
+        elif key in en["incomplete_material_groups"]:
+            if not before or other.keys() - before:
+                partial[key] = max(partial.get(key, 0), en["incomplete_material_groups"][key])
+        elif before <= other.keys() and len(other) - len(before) >= partial.get(key, 0):
+            # 只有对端给出覆盖原清单的完整组且新增项足够，才可消除组内缺失。
             partial.pop(key, None)
     zh["incomplete_material_groups"] = partial
     zh["ascension_materials"] = _sort_material_list(ascension)
@@ -1173,12 +1199,24 @@ def parse_hoyowiki_agent_detail(
                         ):
                             dropped += 1
                     current = skill_groups[key]
-                    if entries and (not current or (len(group), -dropped) > (len(current), -incomplete.get(key, 0))):
-                        skill_groups[key] = group
-                        if dropped:
-                            incomplete[key] = dropped
-                        else:
-                            incomplete.pop(key, None)
+                    if not entries:
+                        continue
+                    prev_missing = incomplete.get(key, 0)
+                    # 同一消耗表的另一槽位只能补全，不能用不相干的同等长度清单抹掉损坏行。
+                    if group.keys() >= current.keys() and all(
+                        group[name]["count"] >= mat["count"] for name, mat in current.items()
+                    ):
+                        if not current or (len(group), -dropped) >= (len(current), -prev_missing):
+                            skill_groups[key] = group
+                            remaining = max(dropped, prev_missing - (len(group) - len(current)))
+                            if remaining:
+                                incomplete[key] = remaining
+                            else:
+                                incomplete.pop(key, None)
+                    elif group.keys() - current.keys() or any(
+                        mat["count"] > current[name]["count"] for name, mat in group.items()
+                    ):
+                        incomplete[key] = max(1, prev_missing, dropped)
 
     if not portrait_stand_url:
         portrait_stand_url = portrait_url
@@ -1474,7 +1512,8 @@ def fetch_bwiki_agent_fallback(
 ) -> dict[str, Any]:
     """BWIKI 绝区零 MediaWiki 备用采集（含线程安全节流、重定向追踪与 567/429 频控退避）。"""
     page_title = char_name
-    for attempt in range(2):
+    retried = redirected = False
+    for _ in range(3):
         wait_bwiki_slot(1.5)
         url = (
             f"{BWIKI_API_URL}?action=parse&page={urllib.parse.quote(page_title)}"
@@ -1488,7 +1527,8 @@ def fetch_bwiki_agent_fallback(
                 timeout=timeout,
             )
         except Exception as exc:
-            if is_bwiki_retryable_error(exc) and attempt == 0:
+            if is_bwiki_retryable_error(exc) and not retried:
+                retried = True
                 time.sleep(2.0)
                 continue
             return {}
@@ -1499,9 +1539,15 @@ def fetch_bwiki_agent_fallback(
         redir = re.match(r"#重定向\s*\[\[([^\]]+)\]\]", wt.strip())
         if redir:
             page_title = redir.group(1).strip()
+            if redirected or not _same_agent_title(char_name, page_title):
+                return {}
+            redirected = True
             continue
 
         kv = _extract_template_kv(wt)
+        identities = [v for v in ((data.get("parse") or {}).get("title"), kv.get("姓名"), kv.get("名称")) if v]
+        if not identities or not all(_same_agent_title(char_name, v) for v in identities):
+            return {}
         return {
             "en_name": kv.get("英文名称", ""),
             "version": f"v{kv['实装版本']}" if kv.get("实装版本") else "",
@@ -1546,13 +1592,14 @@ def fetch_prydwen_catalog_slugs(*, proxy: str | None = None, timeout: float = 20
 
 
 def _extract_rsc_payload_text(html: str) -> str:
-    chunks = re.findall(r'self\.__next_f\.push\(\[1,"(.*?)"\]\)', html or "", re.S)
+    decoder = json.JSONDecoder()
     parts: list[str] = []
-    for chunk in chunks:
+    for match in re.finditer(r'self\.__next_f\.push\(\s*\[\s*1\s*,\s*(?=")', html or ""):
         try:
-            parts.append(json.loads(f'"{chunk}"'))
-        except Exception:
-            parts.append(chunk)
+            chunk, _ = decoder.raw_decode(html, match.end())
+        except ValueError:
+            continue
+        parts.append(chunk)
     return "".join(parts)
 
 
@@ -1603,7 +1650,7 @@ def parse_prydwen_rsc(html: str) -> dict[str, Any]:
             continue
         lid, rest = line.split(":", 1)
         rsc_lines[lid.strip()] = rest
-        if len(rest) > 500 and rest.startswith(("[", "{")):
+        if rest.startswith(("[", "{")):
             try:
                 parsed_roots.append(json.loads(rest))
             except Exception:
@@ -1652,7 +1699,14 @@ def parse_prydwen_rsc(html: str) -> dict[str, Any]:
     if not isinstance(stats_data, list):
         stats_data = []
 
-    return {
+    def clean(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v) for v in value]
+        return None if value in ("$undefined", "$NaN", "$Infinity", "$-Infinity") else value
+
+    return clean({
         "character": character_obj,
         "tierRatings": resolve_rsc_value(char_bundle.get("tierRatings"), rsc_lines, expect_type=list),
         "statBuilds": resolve_rsc_value(char_bundle.get("statBuilds"), rsc_lines, expect_type=list),
@@ -1668,7 +1722,7 @@ def parse_prydwen_rsc(html: str) -> dict[str, Any]:
         "global_characters": resolve_rsc_value(global_data.get("characters"), rsc_lines, expect_type=list),
         "global_engines": resolve_rsc_value(global_data.get("engines"), rsc_lines, expect_type=list),
         "global_drive_sets": resolve_rsc_value(global_data.get("driveSets"), rsc_lines, expect_type=list),
-    }
+    })
 
 
 def fetch_prydwen_character(slug: str, *, proxy: str | None = None, timeout: float = 20.0) -> dict[str, Any]:
@@ -1685,7 +1739,7 @@ def fetch_prydwen_character(slug: str, *, proxy: str | None = None, timeout: flo
             parsed = parse_prydwen_rsc(html)
             if parsed:
                 returned_slug = (parsed.get("character") or {}).get("slug")
-                if returned_slug and returned_slug != slug:
+                if returned_slug != slug:
                     raise ValueError(f"Prydwen 代理人详情与请求条目 {slug} 不匹配")
                 return parsed
             raise RuntimeError(f"Prydwen ZZZ RSC payload empty for {slug}")
@@ -1721,10 +1775,10 @@ def translate_stat_expr(expr: str, terms: dict[str, Any]) -> str:
         "if needed": "按需",
     }
     # 先把常见比较符与条件词做规范化
+    text = re.sub(r"\s*\bif\s+using\b[^)>≥=]*", "", text, flags=re.I)
     text = re.sub(r"\s*>=\s*", " ≥ ", text)
     text = re.sub(r"\s*>\s*", " > ", text)
     text = re.sub(r"\s*=\s*", " = ", text)
-    text = re.sub(r"\s*\bif\s+using\b[^)]*", "", text, flags=re.I)
     text = re.sub(
         r"\(\s*(?:until\s+|达\s*)([\d,.]+%?)\s+initial\s+([^)]+?)\s*\)",
         r"(初始\2达\1)", text, flags=re.I,
@@ -1818,17 +1872,25 @@ def _resolve_agent_display_info(
     en_name = str(g_char.get("name") or raw).strip()
 
     agents_en_norm: dict[str, dict[str, Any]] = dicts.get("agents_en_norm") or {}
-    hit = agents_en_norm.get(norm_token(raw)) or agents_en_norm.get(norm_token(en_name))
-    if not hit:
-        tokens = [t for t in re.split(r"[^a-z0-9]+", en_name.lower()) if len(t) >= 3]
-        for v in agents_en_norm.values():
-            v_en = str(v.get("en_name") or "").lower()
-            if tokens and all(t in v_en for t in tokens):
-                hit = v
-                break
+    obc_by_name = dicts.get("obc_agents_by_name") or {}
+    zh = clean_cjk_name(raw)
+    obc = obc_by_name.get(zh) or {}
+    slug_info = agents_en_norm.get(norm_token(raw))
+    name_info = agents_en_norm.get(norm_token(en_name))
+    if slug_info and name_info and slug_info.get("zh_name") != name_info.get("zh_name"):
+        return {"name": "", "role": "", "avatar_url": ""}
+    hit = slug_info or name_info
+    if not hit and not obc and not _has_cjk(raw) and re.search(r"[a-z]{3,}", en_name, re.I):
+        # 短名只按完整词、相同数字序列且唯一的中文身份匹配。
+        matches = {norm_token(v["zh_name"]): v for v in agents_en_norm.values()
+                   if v.get("zh_name") and _agent_words_match(en_name, str(v.get("en_name") or ""))}
+        if len(matches) == 1:
+            hit = next(iter(matches.values()))
 
-    obc = (hit or {}).get("obc") or {}
-    zh_name = (hit or {}).get("zh_name") or clean_cjk_name(raw)
+    zh_name = (hit or {}).get("zh_name") or (zh if obc else "")
+    if not zh_name or detect_english_leak(zh_name):
+        return {"name": "", "role": "", "avatar_url": ""}
+    obc = obc or (hit or {}).get("obc") or obc_by_name.get(zh_name) or {}
     specialty = obc.get("specialty") or ""
     element = obc.get("element") or ""
     role_desc = " · ".join(x for x in (specialty, element) if x) or "协同队友"
@@ -1864,6 +1926,7 @@ def _download_image_png(
         },
     )
     opener = build_opener(proxy)
+    tmp_path = None
     try:
         # 单次限流不能把本轮其余同 URL 图标都写入失败缓存。
         for attempt in range(2):
@@ -1875,7 +1938,7 @@ def _download_image_png(
                 if attempt or not is_retryable_http_error(exc):
                     raise
                 time.sleep(1.0)
-        tmp_path = dest_path.with_name(f".{dest_path.name}.tmp.png")
+
         from PIL import Image
 
         with Image.open(io.BytesIO(raw)) as im:
@@ -1883,11 +1946,16 @@ def _download_image_png(
                 im = trim_transparent_image(im)
             if im.mode not in ("RGB", "RGBA"):
                 im = im.convert("RGBA")
-            im.save(tmp_path, format="PNG")
+            with tempfile.NamedTemporaryFile(dir=dest_path.parent, suffix=".tmp.png", delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+                im.save(tmp, format="PNG")
         tmp_path.replace(dest_path)
-        return dest_path.is_file() and dest_path.stat().st_size > 0
+        return True
     except Exception:
         return False
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
 
 
 def _asset_referer(url: str) -> str:
@@ -1954,7 +2022,8 @@ def _localize_asset(
 
 def _parse_pct_float(val: Any) -> float:
     m = re.search(r"(\d+(?:\.\d+)?)", str(val or ""))
-    return float(m.group(1)) if m else 0.0
+    value = float(m.group(1)) if m else 0.0
+    return value if math.isfinite(value) else 0.0
 
 
 def _mindscape_gains(character: dict[str, Any]) -> tuple[str, dict[int, float]]:
@@ -2029,9 +2098,14 @@ def assemble_zzz_character(
     mapped_name = (terms.get("character_overrides") or {}).get(slug) or mapped_agent.get("zh_name")
     if mapped_name and norm_token(mapped_name) != norm_token(char_name):
         raise ValueError(f"Prydwen 代理人「{mapped_name}」与目标「{char_name}」不匹配")
-    sname = re.sub(r'[\\/:*?"<>|]+', "_", char_name).strip()
-    rarity_grade = str(obc_agent.get("rarity_grade") or p_char.get("rarity") or "S").upper()
-    rarity = 5 if rarity_grade == "S" else 4
+    sname = safe_filename(char_name)
+    if p_char.get("upcoming") is True:
+        # 预告的立绘与基础属性可单独核对，推荐和测算不能用于正式攻略。
+        p_char = {k: p_char[k] for k in ("name", "slug", "rarity", "element", "style", "fullImage", "thumbnailUrl")
+                  if k in p_char}
+        prydwen_data = {"character": p_char}
+    rarity_grade = _known_grade(obc_agent.get("rarity_grade"), p_char.get("rarity"))
+    rarity = _GRADE_RARITY.get(rarity_grade, 0)
 
     element = obc_agent.get("element") or ""
     if not element and p_char:
@@ -2169,17 +2243,16 @@ def assemble_zzz_character(
         mapped = engines_en_norm.get(norm_token(en_eng)) or {}
         zh_eng = mapped.get("zh_name") or en_eng
         g_eng = global_engines_by_name.get(norm_token(en_eng)) or {}
-        e_rar_grade = str((mapped.get("obc") or {}).get("rarity_grade") or g_eng.get("rarity") or ("S" if idx == 0 and rarity_grade == "S" else "A")).upper()
-        e_rar = 5 if e_rar_grade == "S" else (4 if e_rar_grade == "A" else 3)
+        e_rar_grade = _known_grade((mapped.get("obc") or {}).get("rarity_grade"), g_eng.get("rarity"))
+        e_rar = _GRADE_RARITY.get(e_rar_grade, 0)
         pct = _parse_pct_float(eb.get("Percentage_top") or eb.get("Percentage_bottom"))
-        dupes = int(eb.get("Dupes") or 1)
-
-        if idx == 0 and pct >= 99.0:
-            tier_label = f"专武首推 · {e_rar_grade}级"
-        elif e_rar_grade == "S":
-            tier_label = f"S级优选 · {pct:.1f}%" if pct else "S级优选"
-        else:
-            tier_label = f"{e_rar_grade}级替代 · {pct:.1f}%" if pct else f"{e_rar_grade}级替代"
+        dupes = str(eb.get("Dupes") or "").strip()
+        phase = f"P{dupes}" if dupes in ("1", "2", "3", "4", "5") else ""
+        tier_label = "首选" if idx == 0 else "备选"
+        if e_rar_grade:
+            tier_label += f" · {e_rar_grade}级"
+        if pct:
+            tier_label += f" · {pct:.1f}%"
 
         e_stats_raw = g_eng.get("stats")
         e_stats = e_stats_raw if isinstance(e_stats_raw, dict) else {}
@@ -2188,18 +2261,18 @@ def assemble_zzz_character(
         e_icon_url = mapped.get("icon_url") or str(g_eng.get("image") or "")
         e_hash = hashlib.md5(zh_eng.encode("utf-8")).hexdigest()[:8]
 
-        note_parts = [f"精炼 P{dupes}"]
+        note_parts = [f"精炼 {phase}"] if phase else []
         if sub_stat:
             note_parts.append(f"副属性 {sub_stat}")
         if pct and idx > 0:
-            note_parts.append(f"相对专武输出约 {pct:.1f}%")
+            note_parts.append(f"相对基准输出约 {pct:.1f}%")
 
         eng_item = {
             "name": zh_eng,
             "rarity": e_rar,
             "rarity_grade": e_rar_grade,
             "tier": tier_label,
-            "phase": f"P{dupes}",
+            "phase": phase,
             "atk_60": atk_60,
             "main_stat": sub_stat,
             "note": " · ".join(note_parts),
@@ -2221,43 +2294,28 @@ def assemble_zzz_character(
     # 技能加点优先级
     skill_map: dict[str, str] = terms.get("skills") or {}
     hoyo_skills = hoyo_detail.get("skills_info") or {}
-    ordered_skills: list[str] = ["核心技"]
-    skill_order_raw = prydwen_data.get("skillOrder")
-    skill_order_obj = skill_order_raw if isinstance(skill_order_raw, dict) else {}
-    raw_order = str(skill_order_obj.get("Order") or "")
-    for tok in raw_order.split(","):
-        zh_sk = skill_map.get(tok.strip())
-        if zh_sk and zh_sk not in ordered_skills:
-            ordered_skills.append(zh_sk)
-    for fallback_sk in ("普通攻击", "特殊技", "连携技", "支援技", "闪避"):
-        if fallback_sk not in ordered_skills:
-            ordered_skills.append(fallback_sk)
-
+    # 只有来源明确给出的顺序可标排名。图鉴里其余技能单独保留，不能推断等级或顺序。
+    order = prydwen_data.get("skillOrder")
+    raw_order = str(order.get("Order") or "") if isinstance(order, dict) else ""
+    tokens = [tok.strip() for tok in raw_order.split(",") if tok.strip()]
+    ranked = list(dict.fromkeys(skill_map[t] for t in tokens)) if all(t in skill_map for t in tokens) else []
+    ordered_skills = ranked + [s for s in dict.fromkeys(skill_map.values()) if s not in ranked and s in hoyo_skills]
     skill_priority: list[dict[str, Any]] = []
-    for idx, sk_name in enumerate(ordered_skills[:6], start=1):
-        sk_info_raw = hoyo_skills.get(sk_name)
-        sk_info = sk_info_raw if isinstance(sk_info_raw, dict) else {}
+    for idx, sk_name in enumerate(ordered_skills, start=1):
+        sk_info = hoyo_skills.get(sk_name)
         sk_hash = hashlib.md5(sk_name.encode("utf-8")).hexdigest()[:8]
-        lvl_target = "核心 F" if sk_name == "核心技" else _SKILL_TARGET_BY_RANK[min(idx - 2, len(_SKILL_TARGET_BY_RANK) - 1)]
         sk_item = {
             "name": sk_name,
-            "rank": idx,
-            "level_target": lvl_target,
+            "rank": idx if sk_name in ranked else None,
+            "level_target": "",
             "icon_local": "",
         }
         localizer.bind(
-            sk_item,
-            "icon_local",
-            sk_info.get("icon_url", ""),
-            f"assets/chars/{sname}/skill_{sk_hash}.png",
-            redownload_if_untracked=False,
+            sk_item, "icon_local", sk_info.get("icon_url", "") if isinstance(sk_info, dict) else "",
+            f"assets/chars/{sname}/skill_{sk_hash}.png", redownload_if_untracked=False,
         )
         skill_priority.append(sk_item)
-    build_pending = p_char.get("upcoming") is True and not engine_items and not raw_order
-    if build_pending:
-        for skill in skill_priority:
-            skill.update(rank=None, level_target="")
-    skill_prio_text = "" if build_pending else " > ".join(s["name"] for s in skill_priority[:4])
+    skill_prio_text = " > ".join(ranked)
 
     # 毕业参考面板（零 Token 翻译 Prydwen endgameStats，缺失时回退基础面板）
     grad_items: list[dict[str, Any]] = []
@@ -2277,13 +2335,13 @@ def assemble_zzz_character(
             break
 
     b60 = hoyo_detail.get("base_stats_60") or {}
-    if not grad_items and b60:
-        grad_items = [
-            {"label": "60级基础攻击", "value": b60.get("攻击力", "-"), "sub": "满级突破基础白值", "highlight": True},
-            {"label": "60级基础生命", "value": b60.get("生命值", "-"), "sub": "满级突破基础白值", "highlight": False},
-            {"label": "60级基础防御", "value": b60.get("防御力", "-"), "sub": "满级突破基础白值", "highlight": False},
-            {"label": "初始双暴面板", "value": "5% / 50%", "sub": "不含音擎与驱动盘加成", "highlight": False},
-        ]
+    base_only = not grad_items and bool(b60)
+    if base_only:
+        for title, label in (("攻击力", "基础攻击"), ("生命值", "基础生命"), ("防御力", "基础防御")):
+            value = b60.get(title)
+            if value and value != "-":
+                grad_items.append({"label": label, "value": value, "sub": "满级突破基础白值",
+                                   "highlight": title == "攻击力"})
 
     # 驱动盘 4 + 2 与 4/5/6 主词条
     discs_en_norm: dict[str, dict[str, Any]] = dicts.get("discs_en_norm") or {}
@@ -2411,7 +2469,7 @@ def assemble_zzz_character(
         if not zh_b or zh_b in seen_bangboos:
             continue
         seen_bangboos.add(zh_b)
-        b_rar = str((mapped.get("obc") or {}).get("rarity_grade") or b.get("rarity") or "S").upper()
+        b_rar = _known_grade((mapped.get("obc") or {}).get("rarity_grade"), b.get("rarity"))
         b_hash = hashlib.md5(zh_b.encode("utf-8")).hexdigest()[:8]
         bb_item = {"name": zh_b, "rarity": b_rar, "icon_local": ""}
         localizer.bind(
@@ -2435,12 +2493,27 @@ def assemble_zzz_character(
     seen_team_keys: set[tuple[str, ...]] = set()
 
     def _add_team(member_slugs: list[str], bangboo_slug: str, tag: str, note: str) -> None:
-        resolved_members: list[dict[str, Any]] = []
+        candidates = []
         for ms in member_slugs:
-            if not ms:
-                continue
-            info = _resolve_agent_display_info(ms, dicts, global_chars_by_slug)
-            m_sname = re.sub(r'[\\/:*?"<>|]+', "_", info["name"]).strip()
+            if ms == char_name:
+                info = {"name": char_name, "avatar_url": avatar_url,
+                        "role": " · ".join(x for x in (specialty, element) if x)}
+            else:
+                info = _resolve_agent_display_info(ms, dicts, global_chars_by_slug)
+            if not info["name"]:
+                return
+            candidates.append(info)
+        if not full_team(candidates, char_name):
+            return
+        t_key = tuple(sorted(norm_token(m["name"]) for m in candidates))
+        if t_key in seen_team_keys:
+            return
+        seen_team_keys.add(t_key)
+
+        # 全队身份校验通过后才处理头像，避免无效候选写入同名素材。
+        resolved_members = []
+        for info in sorted(candidates, key=lambda m: norm_token(m["name"]) != norm_token(char_name)):
+            m_sname = safe_filename(info["name"])
             mem_obj = {"name": info["name"], "role": info["role"], "avatar_local": ""}
             localizer.bind(
                 mem_obj,
@@ -2450,15 +2523,6 @@ def assemble_zzz_character(
                 redownload_if_untracked=False,
             )
             resolved_members.append(mem_obj)
-        # 确保当前主角色排在首位
-        resolved_members.sort(key=lambda m: 0 if m["name"] == char_name else 1)
-        resolved_members = resolved_members[:3]
-        if len(resolved_members) < 2:
-            return
-        t_key = tuple(sorted(m["name"] for m in resolved_members))
-        if t_key in seen_team_keys:
-            return
-        seen_team_keys.add(t_key)
 
         bb_obj: dict[str, Any] | None = None
         if bangboo_slug:
@@ -2481,7 +2545,7 @@ def assemble_zzz_character(
                 or str(p_bb.get("thumbnailUrl") or "")
             )
             bb_hash = hashlib.md5(bb_name.encode("utf-8")).hexdigest()[:8]
-            if bb_name:
+            if bb_name and not detect_english_leak(bb_name):
                 bb_obj = {"name": bb_name, "icon_local": ""}
                 localizer.bind(
                     bb_obj,
@@ -2506,11 +2570,19 @@ def assemble_zzz_character(
         raw_analytics_teams.append(("式舆防卫战", t))
     for t in deadly_list:
         raw_analytics_teams.append(("危局强袭战", t))
-    raw_analytics_teams.sort(key=lambda x: float((x[1] or {}).get("app_rate") or 0.0), reverse=True)
+
+    def usage_rate(team: dict) -> float:
+        try:
+            value = float(team.get("app_rate") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0.0
+        return value if 0 <= value <= 100 else 0.0
+
+    raw_analytics_teams.sort(key=lambda x: usage_rate(x[1]), reverse=True)
 
     for mode_name, t in raw_analytics_teams:
         slugs = [str(t.get("char_one") or ""), str(t.get("char_two") or ""), str(t.get("char_three") or "")]
-        rate = float(t.get("app_rate") or 0.0)
+        rate = usage_rate(t)
         tag = f"{mode_name} · {rate:.1f}%" if rate else mode_name
         note = f"实战高登场阵容（{mode_name}样本使用率 {rate:.2f}%）。" if rate else f"{mode_name}常用搭配阵容。"
         _add_team(slugs, str(t.get("bangboo") or ""), tag, note)
@@ -2541,7 +2613,7 @@ def assemble_zzz_character(
                         continue
                     alt_info = _resolve_agent_display_info(alt, dicts, global_chars_by_slug)
                     alt_zh = alt_info["name"]
-                    if alt_zh and alt_zh not in alt_names:
+                    if alt_zh and not detect_english_leak(alt_zh) and alt_zh not in alt_names:
                         alt_names.append(alt_zh)
                     if len(alt_names) >= 3:
                         break
@@ -2580,7 +2652,7 @@ def assemble_zzz_character(
             mat_item = {
                 "name": m_name,
                 "count": int(m.get("count") or 0),
-                "rarity": int(m.get("rarity") or 3),
+                "rarity": int(m.get("rarity") or 0),
                 "icon_local": "",
             }
             localizer.bind(
@@ -2597,7 +2669,10 @@ def assemble_zzz_character(
     sk_mats = _localize_mats(hoyo_detail.get("skill_materials") or [])
 
     localizer.flush(max_workers=6, save_manifest=(url_manifest is None))
-    if not portrait_stand_url and game_paths is not None:
+    if game_paths is not None and (
+        not char_assets.get("portrait_stand_local") or portrait_stand_url in localizer.failed_urls
+    ):
+        char_assets["portrait_stand_local"] = ""
         # 预告页可能临时撤回大图。只复用本角色、同条目、标准路径下的原立绘。
         stand = f"assets/chars/{sname}/stand.png"
         path = game_paths.data_dir / stand
@@ -2609,8 +2684,18 @@ def assemble_zzz_character(
                 and path.is_file() and path.stat().st_size and not path.is_symlink()
                 and path.resolve().is_relative_to(game_paths.assets_dir.resolve())):
             char_assets["portrait_stand_local"] = stand
-        elif char_assets.get("avatar_local"):
-            char_assets["portrait_stand_local"] = char_assets["avatar_local"]
+        else:
+            # 候选大图使用自己的 URL 指纹。失败的主图不能为来路不明的旧文件背书。
+            for alt in (full_image, first_asset_url(hoyo_detail.get("portrait_url"))):
+                if not alt or alt == portrait_stand_url or alt in localizer.failed_urls or alt == banner:
+                    continue
+                localizer.bind(char_assets, "portrait_stand_local", alt, stand, redownload_if_untracked=True)
+                localizer.flush(save_manifest=(url_manifest is None))
+                if alt not in localizer.failed_urls and char_assets.get("portrait_stand_local"):
+                    break
+                char_assets["portrait_stand_local"] = ""
+            if not char_assets.get("portrait_stand_local") and char_assets.get("avatar_local"):
+                char_assets["portrait_stand_local"] = char_assets["avatar_local"]
 
     fetched_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     card_json: dict[str, Any] = {
@@ -2618,7 +2703,7 @@ def assemble_zzz_character(
             "game_id": "zzz",
             "entry_id": str(obc_agent.get("content_id") or ""),
             "hoyowiki_id": hoyo_id,
-            **({"guide_pending": True} if build_pending else {}),
+            "zzz_guide_version": 1,
             "profile_name": char_name,
             "catalog_update_at": catalog_update_at or obc_agent.get("update_at") or "",
             "template_hash": template_hash,
@@ -2649,7 +2734,7 @@ def assemble_zzz_character(
         },
         "w_engines": {
             "order_text": order_text,
-            "note": "默认按 P1（精炼1阶）面板对比；下位 A 级音擎可满精炼作为过渡。",
+            "note": "精炼阶数与相对输出按来源列示，未标注时不作推断。",
             "items": engine_items,
         },
         "skills": {
@@ -2657,7 +2742,8 @@ def assemble_zzz_character(
             "priority": skill_priority,
         },
         "graduation_stats": {
-            "note": "参考 60 级满突破实战面板推荐区间，具体数值随队伍与驱动盘副词条浮动。",
+            "base_only": base_only,
+            "note": "60级基础面板" if base_only else "参考 60 级满突破实战面板推荐区间，具体数值随队伍与驱动盘副词条浮动。",
             "items": grad_items,
         },
         "drive_discs": {
@@ -2696,12 +2782,40 @@ def assemble_zzz_character(
             missing = "、".join(labels[key] for key in partial)
             card_json["materials"]["summary_note"] = f"{missing}材料尚未收齐，所列数量仅含已核实部分。"
 
+    if guide_gaps(card_json):
+        card_json["meta"]["guide_pending"] = True
     quality_issues = evaluate_card_quality("zzz", card_json)
     card_json["meta"]["quality_issues"] = quality_issues
     card_json["meta"]["degraded"] = bool(quality_issues)
 
     kb_md = build_zzz_kb_markdown(card_json)
     return card_json, kb_md
+
+
+def full_team(members: Any, owner: str) -> bool:
+    if not isinstance(members, list) or len(members) != 3:
+        return False
+    names = {norm_token(m.get("name")) for m in members if isinstance(m, dict)}
+    return len(names) == 3 and "" not in names and norm_token(owner) in names
+
+
+def guide_gaps(card: dict[str, Any]) -> list[str]:
+    """用实际推荐判断就绪。通用触发条件、未排序的技能名和重复队员不算攻略。"""
+    missing = []
+    skills = card.get("skills") or {}
+    if not (str(skills.get("priority_text") or "").strip() and skills.get("priority")):
+        missing.append("skill_priority")
+    if not any(isinstance(w, dict) and w.get("name") for w in (card.get("w_engines") or {}).get("items") or []):
+        missing.append("w_engines")
+    discs = card.get("drive_discs") or {}
+    if not (any(isinstance(d, dict) and d.get("name") for d in discs.get("four_pc") or [])
+            or any(isinstance(m, dict) and m.get("stat") for m in discs.get("main_stats") or [])):
+        missing.append("drive_discs")
+    own = (card.get("character") or {}).get("name")
+    teams = (card.get("teams") or {}).get("items") or []
+    if not any(isinstance(team, dict) and full_team(team.get("members"), own) for team in teams):
+        missing.append("teams")
+    return missing
 
 
 def build_zzz_kb_markdown(card_json: dict[str, Any]) -> str:
@@ -2716,7 +2830,7 @@ def build_zzz_kb_markdown(card_json: dict[str, Any]) -> str:
     lines = [
         f"# {ch.get('name', '')}（绝区零代理人一图流攻略）",
         "",
-        f"- **稀有度**：{ch.get('rarity_grade', 'S')} 级",
+        *([f"- **稀有度**：{ch['rarity_grade']} 级"] if ch.get("rarity_grade") else []),
         f"- **属性**：{ch.get('element', '')}",
         f"- **特性**：{ch.get('specialty', '')}",
         f"- **阵营**：{ch.get('faction', '')}",
@@ -2735,7 +2849,7 @@ def build_zzz_kb_markdown(card_json: dict[str, Any]) -> str:
         lines.extend(["", "## 意象影画", ch.get("mindscape_summary", ""), *node_lines])
 
     if (card_json.get("meta") or {}).get("guide_pending"):
-        lines.extend(["", "当前仅列出已核实的代理人资料，配装与加点攻略待补充。"])
+        lines.extend(["", "当前仅列出已核实的资料，完整攻略待补充。"])
     if we.get("items"):
         lines.extend(["", "## 音擎推荐", f"- 推荐顺序：{we.get('order_text', '')}"])
     for w in we.get("items") or []:
@@ -2759,7 +2873,7 @@ def build_zzz_kb_markdown(card_json: dict[str, Any]) -> str:
         lines.append("- 副词条：" + " ".join(parts))
 
     if bb.get("items"):
-        lines.extend(["", "## 推荐邦布", "- " + "、".join(f"{x['name']}({x['rarity']})" for x in bb["items"])])
+        lines.extend(["", "## 推荐邦布", "- " + "、".join(x["name"] + (f"({x['rarity']})" if x.get("rarity") else "") for x in bb["items"])])
 
     if tm.get("items"):
         lines.extend(["", "## 推荐配队"])

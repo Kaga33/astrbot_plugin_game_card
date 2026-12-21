@@ -31,6 +31,7 @@ def sync_wiki(
     min_delay: float = 1.5,
     max_delay: float = 3.0,
     data_dir: Path | str | None = None,
+    proxy: str | None = None,
 ) -> dict[str, Any]:
     """执行《鸣潮》全量/增量同步，或离线重渲染卡片；返回汇总统计字典。"""
     return _DEFAULT_ADAPTER.sync_all(
@@ -42,6 +43,7 @@ def sync_wiki(
         min_delay=min_delay,
         max_delay=max_delay,
         data_dir=data_dir,
+        proxy=proxy,
     )
 
 
@@ -52,6 +54,7 @@ def ensure_character_card(
     force_sync: bool = False,
     allow_online_sync: bool = True,
     data_dir: Path | str | None = None,
+    proxy: str | None = None,
 ) -> tuple[str, Path]:
     """根据《鸣潮》角色名/外号返回对应一图流 PNG 路径；缺失时按需离线渲染或在线抓取生成。"""
     return _DEFAULT_ADAPTER.ensure_character_card(
@@ -60,6 +63,7 @@ def ensure_character_card(
         force_sync=force_sync,
         allow_online_sync=allow_online_sync,
         data_dir=data_dir,
+        proxy=proxy,
     )
 
 
@@ -73,10 +77,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--min-delay", type=float, default=1.5, help="角色间最小随机休眠秒数")
     parser.add_argument("--max-delay", type=float, default=3.0, help="角色间最大随机休眠秒数")
     parser.add_argument("--data-dir", default=None, help="覆盖持久化数据目录路径（默认自动解析至 data/plugin_data/astrbot_plugin_game_card）")
+    parser.add_argument("--proxy", help="可选 HTTP 代理")
     return parser
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     stats = sync_wiki(
         chars=args.char,
@@ -87,9 +92,11 @@ def main(argv: list[str] | None = None) -> None:
         min_delay=args.min_delay,
         max_delay=args.max_delay,
         data_dir=args.data_dir,
+        proxy=args.proxy,
     )
     if isinstance(stats, dict) and int(stats.get("failed") or 0) > 0:
-        raise SystemExit(1)
+        return 1
+    return 0
 
 
 __all__ = [

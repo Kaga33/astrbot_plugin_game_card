@@ -15,7 +15,9 @@ from typing import Any
 
 from .aliases import AliasResolver
 from .games.base import BaseGameAdapter
+from .storage import staging_file
 from .paths import (
+    checked_game_id,
     BUNDLED_ASSETS_DIR,
     GAME_ICONS_DIR,
     PLUGIN_NAME,
@@ -125,10 +127,11 @@ def load_game_icon_data_uri(
     game_icons_dir: Path | None = None,
 ) -> str:
     """加载游戏图标为 Base64 Data URI；缺失文件时生成匹配主题色的工业风首字 SVG 徽章。"""
+    checked_game_id(game_id)
     icons_dir = Path(game_icons_dir) if game_icons_dir is not None else GAME_ICONS_DIR
     clean_name = Path(icon_filename.strip()).name if icon_filename.strip() else f"{game_id}.png"
     for cand in (icons_dir / clean_name, icons_dir / f"{game_id}.png", icons_dir / f"{game_id}.svg"):
-        if cand.is_file() and cand.stat().st_size > 0:
+        if cand.is_file() and cand.resolve().parent == icons_dir.resolve() and cand.stat().st_size > 0:
             try:
                 return _encode_data_uri(cand.read_bytes(), _guess_mime(cand))
             except OSError:
@@ -271,7 +274,7 @@ def _get_help_template_hash(templates_dir: Path = TEMPLATES_DIR) -> str:
     for name in ("base.html", "help.html"):
         p = Path(templates_dir) / name
         if p.is_file():
-            hasher.update(p.read_bytes())
+            hasher.update(p.read_bytes().replace(b"\r\n", b"\n"))
     return hasher.hexdigest()[:16]
 
 
@@ -281,29 +284,7 @@ def compute_help_cache_key(
     templates_dir: Path = TEMPLATES_DIR,
 ) -> str:
     """基于版本号、游戏缓存数、图标摘要、订阅状态、配置与模板哈希计算 Help 卡片缓存键。"""
-    game_stats = sorted(
-        (
-            g["game_id"],
-            g["cards_count"],
-            g["enabled"],
-            g["subscribed"],
-            hashlib.sha256(str(g.get("icon_uri", "")).encode("utf-8")).hexdigest()[:12],
-        )
-        for g in context.get("games") or []
-    )
-    logo_hash = hashlib.sha256(str(context.get("logo_uri", "")).encode("utf-8")).hexdigest()[:12]
-    payload = {
-        "plugin_name": context.get("plugin_name", PLUGIN_NAME),
-        "version": context.get("version", ""),
-        "upgrade_hint": context.get("upgrade_hint", ""),
-        "command_groups": context.get("command_groups", []),
-        "logo_hash": logo_hash,
-        "game_stats": game_stats,
-        "enable_auto_sync": context.get("enable_auto_sync", True),
-        "sync_interval_minutes": context.get("sync_interval_minutes", 240),
-        "enable_push": context.get("enable_push", True),
-        "tpl_hash": _get_help_template_hash(templates_dir),
-    }
+    payload = {"context": context, "tpl_hash": _get_help_template_hash(templates_dir)}
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
     return hashlib.sha256(raw).hexdigest()[:16]
 
@@ -386,13 +367,28 @@ def build_help_text(
 def _prune_help_cache(cache_dir: Path, keep_latest: int = 20) -> None:
     if not cache_dir.is_dir():
         return
-    files = sorted(
-        (p for p in cache_dir.glob("help_*.png") if p.is_file()),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for stale in files[keep_latest:]:
-        stale.unlink(missing_ok=True)
+    try:
+        files = sorted(
+            (p for p in cache_dir.glob("help_*.png") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for stale in files[keep_latest:]:
+            stale.unlink(missing_ok=True)
+    except OSError:
+        # 其他渲染进程可能已清理旧缓存。
+        pass
+
+
+def _png_size(path: Path) -> tuple[int, int]:
+    from PIL import Image
+
+    with Image.open(path) as im:
+        if im.format != "PNG":
+            raise ValueError("帮助缓存不是 PNG")
+        size = im.size
+        im.verify()
+    return size
 
 
 def render_help_html_file_to_png(
@@ -413,6 +409,7 @@ def render_help_html_file_to_png(
             page = browser.new_page(
                 viewport={"width": 900, "height": 1200},
                 device_scale_factor=2,
+                offline=True,
             )
             page.goto(src_html.as_uri(), wait_until="networkidle")
             page.evaluate("() => document.fonts.ready")
@@ -441,14 +438,13 @@ def render_help_html_file_to_png(
             page.set_viewport_size({"width": 900, "height": max(1200, int(measured_height) + 40)})
             page.wait_for_timeout(120)
             target_png.parent.mkdir(parents=True, exist_ok=True)
-            page.locator("#card-root").screenshot(path=str(target_png))
+            with staging_file(target_png) as tmp_png:
+                page.locator("#card-root").screenshot(path=str(tmp_png))
+                size = _png_size(tmp_png)
         finally:
             browser.close()
 
-    from PIL import Image
-
-    with Image.open(target_png) as im:
-        return im.size
+    return size
 
 
 def render_help_card_png(
@@ -480,7 +476,12 @@ def render_help_card_png(
 
     target_png = Path(output_png) if output_png is not None else (paths.help_cache_dir / f"help_{cache_key}.png")
     if not force and target_png.is_file() and target_png.stat().st_size > 0:
-        return target_png, True
+        try:
+            _png_size(target_png)
+        except (ValueError, OSError, SyntaxError):
+            pass
+        else:
+            return target_png, True
 
     tmp_html = paths.output_dir / f"_help_tmp_{os.getpid()}_{threading.get_ident()}.html"
     tmp_html.write_text(html_str, encoding="utf-8")

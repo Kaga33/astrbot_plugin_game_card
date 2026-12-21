@@ -266,6 +266,23 @@ class TestCardRefresh(unittest.TestCase):
             self.assertEqual([e.name for e in plan.silent_targets], ["变更角色"])
             self.assertIn("zzz", sched.deferred_profile_repairs)
 
+    def test_explicit_query_blocks_conflicting_ids_noise_and_nearby_png(self):
+        plugin = self.plugin()
+        plugin.enable_on_demand_sync = True
+        a = plugin._get_adapter("zzz")
+        entries = [CatalogEntry("1", "双生", raw={"en_name": "Alpha"}), CatalogEntry("2", "双生")]
+        with mock.patch.object(a, "probe_catalog", return_value=entries) as probe, \
+             mock.patch.object(plugin, "_sync_single_char_subprocess", return_value=(True, "")) as sync:
+            asyncio.run(self.query(plugin, "/card zzz 为什么"))
+            probe.assert_not_called()
+            asyncio.run(self.query(plugin, "/card zzz 双生"))
+            sync.assert_not_called()
+            entries.pop()
+            (self.gp.cards_dir / "双生姐.png").write_bytes(b"near")
+            result = asyncio.run(self.query(plugin, "/card zzz Alpha"))
+            sync.assert_called_once_with("zzz", "双生")
+            self.assertFalse(any(kind == "image" for kind, _ in result))
+
     def test_pending_ready_is_revalidated_after_reload(self):
         sched = UpdateScheduler(runtime_paths=self.root, adapters=[self.adapter])
         entry = CatalogEntry(entry_id="17", name=self.name)
@@ -274,7 +291,20 @@ class TestCardRefresh(unittest.TestCase):
         self.assertFalse(sched._collect_pending_ready(self.adapter))
         self.assertFalse(store.get_pending_ready_items("zzz"))
         store.record_sync_outcome("zzz", entry, ready=True)
-        self.assertEqual(len(sched._collect_pending_ready(self.adapter, require_ready=False)), 1)
+        self.assertFalse(sched._collect_pending_ready(self.adapter, require_ready=False))
+        self.assertFalse(store.get_pending_ready_items("zzz"))
+        self.data["meta"]["zzz_guide_version"] = 1
+        self.data.update(
+            skills={"priority": [{"name": "核心技", "rank": 1}], "priority_text": "核心技"},
+            w_engines={"items": [{"name": "音擎"}]},
+            drive_discs={"four_pc": [{"name": "驱动盘"}]},
+            teams={"items": [{"members": [{"name": name} for name in (self.name, "队友甲", "队友乙")]}]},
+        )
+        self.save()
+        store.record_sync_outcome("zzz", entry, ready=True)
+        self.assertFalse(sched._collect_pending_ready(self.adapter, entries=[CatalogEntry("17", "其他人")]))
+        self.assertFalse(sched._collect_pending_ready(self.adapter, entries=[]))
+        self.assertEqual(len(sched._collect_pending_ready(self.adapter, require_ready=False, entries=[entry])), 1)
         self.data["meta"]["profile_name"] = "错人"
         self.save()
         self.assertFalse(sched._collect_pending_ready(self.adapter, require_ready=False))
@@ -497,16 +527,17 @@ class TestCardRefresh(unittest.TestCase):
         with mock.patch.object(self.adapter, "probe_catalog", return_value=[]) as probe, \
              mock.patch.object(self.adapter, "sync_all") as sync, \
              mock.patch("core.games.base.render_single_json") as draw:
-            self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 200)
-            sync.assert_called_once()
+            self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 404)
+            sync.assert_not_called()
             self.assertEqual(dispatch_api_request(query, **opts)[2], b"old")
-            probe.assert_not_called()
+            probe.assert_called_once()
+            probe.reset_mock()
             draw.assert_not_called()
             with mock.patch("api_server._LAST_ONLINE_SYNC_AT", {}):
                 self.assertEqual(dispatch_api_request(query, **opts)[2], b"old")
                 probe.assert_called_once()
                 self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 429)
-                sync.assert_called_once()
+                sync.assert_not_called()
 
     def test_online_partial_check_expires_and_is_never_renewed_by_rendering(self):
         self.set_legacy_profile(current_style=False)

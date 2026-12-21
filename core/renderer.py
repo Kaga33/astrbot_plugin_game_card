@@ -12,13 +12,15 @@ import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from jinja2 import Environment, FileSystemLoader, TemplateSyntaxError, meta, select_autoescape
 
-from .aliases import AliasResolver, safe_filename
+from .aliases import AliasResolver, _is_public_file, safe_filename
+from .storage import atomic_write_text
 from .dict_cache import are_same_portrait_assets, should_preserve_existing_card, trim_portrait_file_if_needed
 from .quality import evaluate_card_quality, has_profile_mismatch
 from .portrait import portrait_focus
@@ -63,7 +65,7 @@ def get_template_hash(template_path: Path = TEMPLATE_PATH) -> str:
         if ww_path.is_file():
             target = ww_path
     # Python 侧构图规则变化时单独升级。发布版本、同步日期均不参与摘要。
-    hasher = hashlib.sha256(b"card-layout-v3\0")
+    hasher = hashlib.sha256(b"card-layout-v4\0")
     root = target.parent
     seen: set[str] = set()
 
@@ -160,11 +162,11 @@ def load_weapon_type_icon_uri(
     weapon_types_dir: Path = WEAPON_TYPES_DIR,
 ) -> str:
     """读取武器类型单色图标并内联为 Base64 Data URI（绕过 file:// 下 CSS mask 跨域限制）。"""
-    wt = (weapon_type or "").strip()
-    if not wt:
+    wt = str(weapon_type or "").strip()
+    if not wt or wt != safe_filename(wt):
         return ""
     icon_path = Path(weapon_types_dir) / f"{wt}.png"
-    if not icon_path.is_file():
+    if not icon_path.is_file() or icon_path.resolve().parent != Path(weapon_types_dir).resolve():
         return ""
     encoded = base64.b64encode(icon_path.read_bytes()).decode("ascii")
     return f"data:image/png;base64,{encoded}"
@@ -233,7 +235,8 @@ def prepare_portrait_assets_for_render(
             return
         if not bg_path or are_same_portrait_assets(bg_path, stand_path):
             char_info["show_bg_splash"] = False
-        if stand_path.name in ("stand.png", "portrait_stand.png", "portrait.png"):
+        if (stand_path.stem in ("stand", "portrait_stand", "portrait")
+                and stand_path.suffix.lower() in (".png", ".webp")):
             trim_portrait_file_if_needed(stand_path)
         avatar_path = _resolve_local_asset_path(char_info.get("avatar_local"), allowed_roots)
         if avatar_path:
@@ -284,12 +287,11 @@ def render_card_png(
             render_ctx,
             allowed_roots=(game_paths.data_dir, root_paths.data_dir),
         )
-        if resolved_tpl in ("card.html", "card_ww.html"):
-            char_info = render_ctx.get("character")
-            if isinstance(char_info, dict) and not char_info.get("weapon_type_icon_uri"):
-                char_info["weapon_type_icon_uri"] = load_weapon_type_icon_uri(
-                    char_info.get("weapon_type", "")
-                )
+    if resolved_tpl in ("card.html", "card_ww.html"):
+        char_info = render_ctx.get("character")
+        if isinstance(char_info, dict):
+            # 仅允许由本地白名单目录生成的图标进入 CSS。
+            char_info["weapon_type_icon_uri"] = load_weapon_type_icon_uri(char_info.get("weapon_type", ""))
 
     # 旧缓存可由适配器先做展示层中文化，仍有明显未翻译字段时不得刷新成功标记。
     if require_assets:
@@ -326,19 +328,6 @@ def render_card_png(
         return im.size
 
 
-def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
-    """原子写入文本文件：先写同目录临时文件再 os.replace，避免半写入或残缺状态。"""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-    try:
-        tmp.write_text(content, encoding=encoding)
-        os.replace(tmp, target)
-    except Exception:
-        tmp.unlink(missing_ok=True)
-        raise
-
-
 @contextmanager
 def _card_commit_lock(png: Path) -> Iterator[None]:
     """只锁住同一游戏的短暂读写窗口，避免 CLI、巡检与查询跨进程交错替换。"""
@@ -348,7 +337,15 @@ def _card_commit_lock(png: Path) -> Iterator[None]:
             import msvcrt
 
             lock.seek(0)
-            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except PermissionError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
         else:
             import fcntl
 
@@ -379,7 +376,15 @@ def _check_latest_data(jp: Path, data: dict[str, Any], game_id: str) -> None:
         raise ValueError("当前卡片资料更完整，取消覆盖")
     before = str((previous.get("meta") or {}).get("fetched_at") or "")
     after = str((data.get("meta") or {}).get("fetched_at") or "")
-    if before and after and before > after:
+    if not before or not after:
+        return
+    try:
+        older = (datetime.fromisoformat(after.replace("Z", "+00:00")).astimezone()
+                 < datetime.fromisoformat(before.replace("Z", "+00:00")).astimezone())
+    except (OverflowError, OSError, ValueError):
+        # 旧版并非所有来源都提供 ISO 时间，无法比较时保留原有保护。
+        older = before > after
+    if older:
         raise ValueError("已有抓取时间更晚的角色资料，取消覆盖")
 
 
@@ -391,7 +396,9 @@ def _offline_render(
     with _card_commit_lock(png):
         revision = (_file_revision(jp), _file_revision(png))
         data = json.loads(jp.read_text(encoding="utf-8"))
-    if not (data.get("character") or {}).get("name") or has_profile_mismatch(game_id, data, file_stem=jp.stem):
+    if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
+        raise ValueError(f"角色元数据损坏：{jp.stem}")
+    if has_profile_mismatch(game_id, data, file_stem=jp.stem) or not (data.get("character") or {}).get("name"):
         raise ValueError(f"本地角色资料与文件不符：{jp.stem}")
     tmp = png.with_name(f".{png.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png")
     try:
@@ -424,17 +431,21 @@ def render_and_commit_character(
     adapter: Any = None,
 ) -> tuple[int, int]:
     """先渲染 PNG 到临时文件，成功后再依次原子替换 PNG、KB Markdown 与 JSON。"""
-    if has_profile_mismatch(game_id, char_json, file_stem=Path(json_path).stem):
+    if (not isinstance(char_json, dict) or not isinstance(char_json.get("meta", {}), dict)
+            or has_profile_mismatch(game_id, char_json, file_stem=Path(json_path).stem)
+            or not (char_json.get("character") or {}).get("name")):
         raise ValueError("角色资料与目标不符，已取消写入")
-    leaks = [issue for issue in evaluate_card_quality(game_id, char_json) if issue.startswith("english_leak:")]
+    leaks = [issue for issue in evaluate_card_quality(game_id, char_json)
+             if issue.startswith(("english_leak:", "dirty_wiki_markup:"))]
     if leaks:
-        raise ValueError(f"发现未翻译的展示字段：{', '.join(leaks)}")
+        raise ValueError(f"发现未翻译或未清洗的展示字段：{', '.join(leaks)}")
     # 只有实际采集成功才记录上游仍未收齐。离线改版不会产生或延长该标记。
     if adapter is not None:
         if adapter.needs_profile_update(char_json):
             char_json.setdefault("meta", {})["profile_checked_at"] = int(time.time())
         else:
             char_json.get("meta", {}).pop("profile_checked_at", None)
+    serialized = json.dumps(char_json, ensure_ascii=False, indent=2)
     png_target = Path(png_path)
     png_target.parent.mkdir(parents=True, exist_ok=True)
     tmp_png = png_target.with_name(
@@ -455,7 +466,7 @@ def render_and_commit_character(
             _check_latest_data(Path(json_path), char_json, game_id)
             os.replace(tmp_png, png_target)
             atomic_write_text(md_path, kb_md)
-            atomic_write_text(json_path, json.dumps(char_json, ensure_ascii=False, indent=2))
+            atomic_write_text(json_path, serialized)
     except Exception:
         tmp_png.unlink(missing_ok=True)
         raise
@@ -558,7 +569,7 @@ def render_local_cards(
     jinja_env = create_jinja_env()
     resolver = adapter.get_resolver(runtime_paths=root_paths) if adapter is not None else AliasResolver()
 
-    json_files = sorted(game_paths.chars_dir.glob("*.json"))
+    json_files = sorted(p for p in game_paths.chars_dir.glob("*.json") if _is_public_file(p, ".json"))
     if char_names:
         wanted = {safe_filename(resolver.resolve_name(c)) for c in char_names if c and c.strip()}
         wanted |= {safe_filename(c) for c in char_names if c and c.strip()}

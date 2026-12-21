@@ -343,6 +343,13 @@
 {%- endmacro %}
 
 {% block content %}
+  {% set skills = skills or {} %}
+  {% set materials = materials or {} %}
+  {% set cartridges = cartridges or {} %}
+  {% set teams = teams or {} %}
+  {% set team_items = teams.get('items') or [] %}
+  {% set stat_items = (graduation_stats or {}).get('items') or [] %}
+  {% set arc_items = (arcs or {}).get('items') or [] %}
   {% set cn = meta.cn_guide or {} %}
   {% set bench = cn.benchmark %}
   <!-- 1. SPLIT COMMAND HERO + 6-AWAKENING MATRIX -->
@@ -455,7 +462,7 @@
   </header>
 
   <!-- 2. FULL-WIDTH ARCS SHOWCASE -->
-  {% if arcs['items'] %}
+  {% if arc_items %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -465,7 +472,7 @@
       <span class="sec-code arc-order">{{ arcs.order_text }}</span>
     </div>
 
-      {% set top_a = arcs['items'][0] %}
+      {% set top_a = arc_items[0] %}
       <div class="weapon-primary r{{ top_a.rarity if top_a.rarity in (3, 4, 5) else 0 }}">
         <div class="weapon-icon-box">
           {% if top_a.icon_local %}<img src="{{ top_a.icon_local }}" alt="{{ top_a.name }}" />{% endif %}
@@ -484,7 +491,7 @@
         </div>
       </div>
 
-      {% set alt_arcs = arcs['items'][1:] %}
+      {% set alt_arcs = arc_items[1:] %}
       {% if alt_arcs %}
       <div class="weapon-alts-grid cols-{{ 1 if alt_arcs|length == 1 else (2 if alt_arcs|length == 2 else 3) }}">
         {% for a in alt_arcs %}
@@ -520,8 +527,8 @@
   <!-- 3. TWO-COLUMN: SKILLS (LEFT) & STATS BENCHMARK (RIGHT) -->
   {% set has_skills = skills.priority or skills.priority_text or skills.passives or skills.trait_summary %}
   {% set split_passives = meta.guide_pending and not skills.priority_text and skills.priority
-                          and skills.passives and graduation_stats['items'] and not bench %}
-  {% if has_skills or graduation_stats['items'] %}
+                          and skills.passives and stat_items and not bench %}
+  {% if has_skills or stat_items %}
   <section class="two-col{% if split_passives %} profile-columns{% endif %}">
     {% if has_skills %}
     <div class="section">
@@ -533,7 +540,7 @@
         <span class="sec-code">SKILL {{ 'PRIORITY' if skills.priority_text else 'DETAILS' }}</span>
       </div>
 
-      {% if not skills.priority_text and skills.priority and (meta.guide_pending or not graduation_stats['items']) %}
+      {% if not skills.priority_text and skills.priority and (meta.guide_pending or not stat_items) %}
       {% for skill in skills.priority %}
       <div class="profile-skill">
         <div class="profile-skill-label">
@@ -563,9 +570,9 @@
     </div>
 
     {% endif %}
-    {% set base_stats = graduation_stats['items'] and '基础面板' in graduation_stats['items'][0].sub|default('') %}
+    {% set base_stats = stat_items and '基础面板' in stat_items[0].sub|default('') %}
     {% if bench or split_passives %}<div class="guide-aside">{% endif %}
-    {{ stat_panel(graduation_stats['items'], '基础面板参考' if base_stats else '毕业参考面板', 'BASE STATS' if base_stats else 'ENDGAME BENCHMARK') }}
+    {{ stat_panel(stat_items, '基础面板参考' if base_stats else '毕业参考面板', 'BASE STATS' if base_stats else 'ENDGAME BENCHMARK') }}
     {% if bench %}
       <div class="section">
         <div class="sec-head">
@@ -673,7 +680,7 @@
   {% endif %}
 
   <!-- 5. RECOMMENDED 4-ESPER TEAMS -->
-  {% if teams['items'] or teams.general_note %}
+  {% if team_items or teams.general_note %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -687,9 +694,9 @@
     <div class="team-general">{{ teams.general_note }}</div>
     {% endif %}
 
-    {% if teams['items'] %}
-    <div class="team-list {% if teams['items']|length == 1 %}single{% endif %}">
-      {% for tm in teams['items'] %}
+    {% if team_items %}
+    <div class="team-list {% if team_items|length == 1 %}single{% endif %}">
+      {% for tm in team_items %}
       <div class="team-card">
         <div class="team-head">
           <span class="team-name">{{ tm.name }}</span>
@@ -745,7 +752,7 @@
 
 {% block footer %}
   <footer class="footer">
-    <span>SOURCE // {{ meta.profile_sources|join(' · ') if meta.profile_sources else 'BWIKI 异环 · GAMEKEE · PRYDWEN' }}</span>
+    <span>SOURCE // {{ meta.profile_sources|join(' · ') if meta.profile_sources else '本地档案' }}</span>
     <span>UPDATED {{ meta.fetched_at }} // 900PX @ 2X</span>
   </footer>
 {% endblock %}

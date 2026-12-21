@@ -8,7 +8,6 @@ import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
-
 from unittest import mock
 
 from cli import build_parser
@@ -21,7 +20,8 @@ from core import (
     get_template_hash,
     resolve_game_id,
 )
-from core.games.zzz.adapter import is_zzz_char_missing_data
+from core.games.zzz import sources
+from core.games.zzz.adapter import _refresh_override_status, is_zzz_char_missing_data
 from core.games.zzz.sources import (
     _format_engine_substat,
     _localize_asset,
@@ -39,7 +39,7 @@ from core.games.zzz.sources import (
     parse_prydwen_rsc,
     translate_stat_expr,
 )
-from core.dict_cache import compute_url_hash, load_cached_dict, should_preserve_existing_card
+from core.dict_cache import card_regressions, compute_url_hash, load_cached_dict, should_preserve_existing_card
 from core.quality import evaluate_card_quality
 from core.paths import TEMPLATES_DIR, RuntimePaths
 
@@ -461,6 +461,199 @@ def _prydwen_html_fixture() -> str:
     )
 
 
+class TestZzzSourceReliability(unittest.TestCase):
+    def setUp(self):
+        self.game = get_adapter("zzz")
+        self.terms = load_i18n_terms()
+        obc = parse_obc_catalog(_obc_fixture())
+        self.agent = obc["agents"][0]
+        self.dicts = build_en_zh_dictionaries(_hoyo_lists_fixture(), obc, self.terms)
+        self.detail = parse_hoyowiki_agent_detail(
+            _hoyo_detail_fixture(), materials_by_ep_id=self.dicts["materials_by_ep_id"],
+            obc_mats_by_norm=self.dicts["obc_mats_by_norm"],
+        )
+        self.prydwen = parse_prydwen_rsc(_prydwen_html_fixture())
+        self.template = create_jinja_env(TEMPLATES_DIR).get_template("card_zzz.html")
+
+    def assemble(self, **kwargs):
+        return assemble_zzz_character(self.agent, self.detail, self.prydwen, {}, self.dicts, self.terms, **kwargs)
+
+    def test_missing_skill_order_never_invokes_a_default_ranking(self):
+        old, _ = self.assemble()
+        self.assertTrue(self.game.check_guide_readiness(old).ready)
+        self.assertFalse(self.game.block_incomplete_push(old))
+        self.assertFalse(any(s["level_target"] for s in old["skills"]["priority"]))
+        self.assertTrue(old["skills"]["priority_text"].startswith("普通攻击 > 连携技"))
+        self.prydwen.pop("skillOrder")
+        for data in (self.prydwen, {}, {**self.prydwen, "character": {"upcoming": True}}):
+            self.prydwen = data
+            card, kb = self.assemble()
+            self.assertTrue(card["meta"]["guide_pending"])
+            self.assertTrue(self.game.block_incomplete_push(card))
+            self.assertFalse(self.game.check_guide_readiness(card).ready)
+            self.assertTrue(self.game.needs_profile_update(card))
+            self.assertNotIn("技能加点", kb)
+            self.assertNotIn("技能加点推荐", self.template.render(**card))
+            self.assertFalse(any(s["rank"] or s["level_target"] for s in card["skills"]["priority"]))
+            self.assertIn("coverage_lost:skills:priority_text", card_regressions(old, card))
+
+    def test_only_legacy_default_priority_can_be_removed(self):
+        old, _ = self.assemble()
+        old["meta"].pop("zzz_guide_version")
+        self.prydwen.pop("skillOrder")
+        current, _ = self.assemble()
+        self.assertIn("coverage_lost:skills:priority_text", card_regressions(old, current))
+        old["skills"]["priority_text"] = "核心技 > 普通攻击 > 特殊技 > 连携技"
+        self.assertFalse(card_regressions(old, current))
+        old["meta"]["overrides_applied"] = True
+        self.assertIn("coverage_lost:skills:priority_text", card_regressions(old, current))
+
+    def test_legacy_view_hides_unsourced_numbers_and_does_not_mutate_json(self):
+        card, _ = self.assemble()
+        card["meta"].pop("zzz_guide_version")
+        card["skills"]["priority"][0]["level_target"] = "核心 F"
+        card["meta"]["template_hash"] = get_template_hash(self.game.get_template_path())
+        context = self.game.prepare_render_context(card)
+        self.assertTrue(self.game.needs_profile_update(card))
+        self.assertFalse(context["skills"]["priority_text"])
+        self.assertTrue(card["skills"]["priority_text"])
+        self.assertTrue(card["w_engines"]["items"][0]["rarity"])
+        self.assertEqual(context["w_engines"]["items"][0]["rarity"], 0)
+        self.assertNotIn("技能加点推荐", self.template.render(**context))
+        with tempfile.TemporaryDirectory() as tmp:
+            wrong = Path(tmp) / "其他人.json"
+            wrong.write_text(json.dumps(card), encoding="utf-8")
+            self.assertTrue(is_zzz_char_missing_data(wrong, card["meta"]["template_hash"]))
+
+    def test_current_guide_style_and_real_gaps_are_independent(self):
+        # 从具有核心技和主动技两组材料的源构建，保留真实的六个影画标题。
+        self.detail["skill_material_groups"]["active"] = {"基础芯片": {"name": "基础芯片", "count": 3}}
+        self.detail["skill_materials"].append({"name": "基础芯片", "count": 3})
+        card, _ = self.assemble()
+        self.assertFalse(self.game.needs_recommendation_review(card))
+        self.assertFalse(self.game.needs_profile_update(card))
+        card["meta"]["template_hash"] = get_template_hash(self.game.get_template_path())
+        card["skills"]["priority_text"] = ""
+        self.assertTrue(self.game.needs_profile_update(card))
+        self.assertTrue(self.game.block_incomplete_push(card))
+
+    def test_overrides_revalidate_both_degradation_and_guide_readiness(self):
+        old, _ = self.assemble()
+        self.prydwen["endgameItems"] = [{"label": "Untranslated Label", "value": "500"}]
+        card, _ = self.assemble()
+        self.assertTrue(card["meta"]["degraded"])
+        self.assertTrue(self.game.block_incomplete_push(card))
+        with mock.patch("core.models._load_json_dict", return_value={"graduation_stats": old["graduation_stats"]}):
+            fixed = apply_char_overrides(card, "zzz", self.agent["name"])
+        _refresh_override_status(fixed)
+        self.assertFalse(fixed["meta"]["degraded"])
+        self.assertEqual(fixed["meta"]["quality_issues"], [])
+        self.assertTrue(self.game.check_guide_readiness(fixed).ready)
+        self.assertFalse(card_regressions(old, fixed))
+        fixed["teams"]["items"].clear()
+        _refresh_override_status(fixed)
+        self.assertIn("teams", self.game.check_guide_readiness(fixed).missing_fields)
+        self.assertTrue(self.game.block_incomplete_push(fixed))
+
+    def test_teammates_keep_numbers_and_require_an_unambiguous_identity(self):
+        agents = {"agents_en_norm": {
+            "soldier0anby": {"en_name": "Soldier 0 - Anby", "zh_name": "零号·安比"},
+            "irina": {"en_name": "Irina", "zh_name": "伊丽娜"},
+            "anbydemara": {"en_name": "Anby Demara", "zh_name": "安比·德玛拉"},
+        }}
+        for key, expected in (("soldier-11", ""), ("rina", ""), ("anby", "安比·德玛拉")):
+            self.assertEqual(sources._resolve_agent_display_info(key, agents, {})["name"], expected)
+        agents["agents_en_norm"]["anbyother"] = {"en_name": "Other Anby", "zh_name": "另一个安比"}
+        self.assertFalse(sources._resolve_agent_display_info("anby", agents, {})["name"])
+        self.assertEqual(sources._resolve_agent_display_info("星见雅", self.dicts, {})["avatar_url"],
+                         self.agent["icon_url"])
+        self.prydwen["analytics"] = {}
+        self.prydwen["synergies"] = [{"Synergy": "yanagi"}, {"Synergy": "yanagi"}]
+        bad, _ = self.assemble()
+        self.assertEqual(bad["teams"]["items"], [])
+        self.assertTrue(bad["teams"]["general_note"])
+        self.assertFalse(self.game.check_guide_readiness(bad).ready)
+        self.prydwen["synergies"][1]["Synergy"] = "soukaku"
+        good, _ = self.assemble()
+        self.assertEqual(good["teams"]["items"][0]["members"][0]["name"], "星见雅")
+        self.assertTrue(self.game.check_guide_readiness(good).ready)
+        self.prydwen.update(synergies=[], teams=[{
+            "Member_1": "miyabi,unknown-character", "Member_2": "yanagi", "Member_3": "soukaku"}])
+        _, kb = self.assemble()
+        self.assertNotIn("unknown-character", kb)
+
+    def test_empty_items_unknown_rarity_and_malformed_optional_numbers(self):
+        self.prydwen["analytics"]["shiyuTeamsAll"][0]["app_rate"] = "$undefined"
+        self.prydwen["engineBuilds"][0]["Dupes"] = "$undefined"
+        self.prydwen["global_engines"] = []
+        self.dicts["engines_en_norm"]["hailstormshrine"].pop("obc", None)
+        self.agent["rarity_grade"] = ""
+        self.prydwen["character"].pop("rarity")
+        card, kb = self.assemble()
+        self.assertEqual(card["character"]["rarity"], 0)
+        top = card["w_engines"]["items"][0]
+        self.assertEqual((top["rarity"], top["phase"]), (0, ""))
+        self.assertNotIn("稀有度", kb)
+        self.assertIn("weapon-primary r0", self.template.render(**card))
+        for section in ("w_engines", "graduation_stats", "teams", "bangboos", "drive_discs"):
+            card[section] = {}
+        html = self.template.render(**card)
+        for name in ("推荐邦布", "音擎推荐", "毕业参考面板", "驱动盘配置"):
+            self.assertNotIn(name, html)
+
+    def test_paginated_error_never_replaces_a_complete_dictionary(self):
+        rows = [{"entry_page_id": str(i)} for i in range(80)]
+        saved = {"materials": {"en": rows, "zh": rows}}
+
+        def post(url, params, **kw):
+            if params["menu_id"] != "14":
+                return {"data": {"list": rows[:1]}}
+            if params["page_num"] == 1:
+                return {"data": {"list": rows[:50], "total": "80"}}
+            return {"retcode": -1, "data": None}
+
+        with (mock.patch.object(sources, "http_post_json", side_effect=post),
+              mock.patch.object(sources, "load_cached_dict", return_value=saved),
+              mock.patch.object(sources, "save_cached_dict") as save,
+              mock.patch.object(sources.time, "sleep") as sleep):
+            result = fetch_hoyowiki_dictionaries(cache_path=Path("cached.json"))
+        self.assertEqual(sleep.call_count, 4)
+        self.assertEqual(result["materials"], saved["materials"])
+        self.assertEqual(save.call_args.args[1]["materials"], saved["materials"])
+
+    def test_large_menu_and_short_rsc_with_escaped_delimiter(self):
+        rows = [{"entry_page_id": str(i)} for i in range(725)]
+        pages = [{"data": {"total": len(rows), "list": rows[i:i + 50]}} for i in range(0, len(rows), 50)]
+        with mock.patch.object(sources, "http_post_json", side_effect=pages):
+            self.assertEqual(sources.fetch_hoyowiki_menu("14", "zh-cn"), rows)
+        bundle = {"character": {"slug": "miyabi", "data": {"t": "$undefined"}},
+                  "engineBuilds": [], "diskBuilds": []}
+        payload = '1:raw text "])\n2:' + json.dumps(bundle)
+        parsed = parse_prydwen_rsc("self.__next_f.push([1," + json.dumps(payload) + "])")
+        self.assertIsNone(parsed["character"]["data"]["t"])
+        self.assertEqual(translate_stat_expr("ATK% if using Sample > Defence%", self.terms), "攻击力% > 防御力%")
+
+    def test_stand_failure_uses_actual_fallback_fingerprint(self):
+        primary = "https://example.org/stand.png"
+        alternate = "https://example.org/other.png"
+        self.detail["portrait_stand_url"] = primary
+        self.prydwen["character"]["fullImage"] = alternate
+
+        def download(url, dest, **kwargs):
+            if url == primary:
+                return False
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"image")
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sources, "_download_image_png", side_effect=download):
+            gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+            gp.ensure_dirs()
+            manifest = {}
+            card, _ = self.assemble(game_paths=gp, url_manifest=manifest)
+            self.assertEqual(manifest[card["character"]["portrait_stand_local"]], compute_url_hash(alternate))
+
+
 class TestPhase2Zzz(unittest.TestCase):
     def test_adapter_discovery_and_aliases(self) -> None:
         adapters = discover_adapters(refresh=True)
@@ -551,7 +744,7 @@ class TestPhase2Zzz(unittest.TestCase):
         incomplete = {"w_engines": {"items": []}, "drive_discs": {}, "teams": {}}
         res = zzz.check_guide_readiness(incomplete)
         self.assertFalse(res.ready)
-        self.assertEqual(res.missing_fields, ["w_engines", "drive_discs", "teams"])
+        self.assertEqual(res.missing_fields, ["skill_priority", "w_engines", "drive_discs", "teams"])
 
         # Layer C overrides 合并校验
         with tempfile.TemporaryDirectory() as tmp:
@@ -779,6 +972,7 @@ class TestPhase2Zzz(unittest.TestCase):
 
         # Prydwen analytics 为空时使用 prydwen_data["teams"] 构建配队并通过就绪门控
         prydwen_mock = {
+            "skillOrder": {"Order": "Special Attack, Chain Attack"},
             "character": {"name": "Sunbringer", "rarity": "S", "element": "Fire", "style": "Armorer"},
             "engineBuilds": [{"Engine": "Dragonfire Mirage", "Dupes": 1, "Percentage_top": "100.00%"}],
             "diskBuilds": [{"Set": "Monument of the Star", "Percentage": "100.00%", "Set_small_1": "Woodpecker Electro"}],
@@ -890,7 +1084,7 @@ class TestPhase2Zzz(unittest.TestCase):
             good_json = {"meta": {"degraded": False, "quality_issues": []}}
             self.assertTrue(should_preserve_existing_card(good_json, bad_json, game_id="zzz"))
 
-            # pre-v2.2.0 残次旧卡（无 degraded 字段但存在英文泄漏）允许被质量更优的新卡覆盖自愈
+            # 只减少英文漏译数量仍不能发布，全部译完且清除降级标记后允许旧卡自愈。
             legacy_bad = {
                 "meta": {"game_id": "zzz", "hoyowiki_id": ""},
                 "character": {"name": "比利·奇德", "role_comment": "", "mindscapes": [{"title": f"意象影画 {i}", "summary": ""} for i in range(1, 7)]},
@@ -908,6 +1102,9 @@ class TestPhase2Zzz(unittest.TestCase):
                 "teams": {"items": []},
                 "materials": {"ascension_60": [{"name": "丁尼"}], "skill_upgrade": []},
             }
+            self.assertTrue(should_preserve_existing_card(legacy_bad, improved_new, game_id="zzz"))
+            improved_new["bangboos"]["items"][0]["name"] = "咔嚓仔"
+            improved_new["meta"].update(degraded=False, quality_issues=[])
             self.assertFalse(should_preserve_existing_card(legacy_bad, improved_new, game_id="zzz"))
 
             # 4. 资产 URL 变更自动覆盖更新（不再被旧图锁死）
@@ -1319,10 +1516,11 @@ class TestPhase2Zzz(unittest.TestCase):
 
         # HTTP 500 瞬态错误同样重试
         with (
+            urllib.error.HTTPError("https://ex", 500, "ISE", {}, io.BytesIO(b"")) as transient_error,
             mock.patch(
                 "core.games.zzz.sources.http_get_json",
                 side_effect=[
-                    urllib.error.HTTPError("https://ex", 500, "ISE", {}, io.BytesIO(b"")),
+                    transient_error,
                     ok_zh_payload,
                 ],
             ),
@@ -1409,6 +1607,7 @@ class TestPhase2Zzz(unittest.TestCase):
         self.assertTrue(pending_detail.get("materials_pending_upstream"))
 
         prydwen_robin = {
+            "skillOrder": {"Order": "Special Attack, Chain Attack"},
             "character": {"name": "Robin", "rarity": "S", "element": "Ether", "style": "Defense"},
             "engineBuilds": [{"Engine": "Hailstorm Shrine", "Dupes": 1, "Percentage_top": "100.00%"}],
             "diskBuilds": [{"Set": "Branch & Blade Song", "Percentage": "100.00%", "Set_small_1": "Woodpecker Electro"}],
@@ -1510,10 +1709,8 @@ class TestPhase2Zzz(unittest.TestCase):
             self.assertEqual(mock_pry_sleep.call_count, 2)
 
         with (
-            mock.patch(
-                "core.games.zzz.sources.http_get_text",
-                side_effect=urllib.error.HTTPError("https://ex", 404, "Not Found", {}, io.BytesIO(b"")),
-            ),
+            urllib.error.HTTPError("https://ex", 404, "Not Found", {}, io.BytesIO(b"")) as not_found,
+            mock.patch("core.games.zzz.sources.http_get_text", side_effect=not_found),
             mock.patch("core.games.zzz.sources.time.sleep") as mock_404_sleep,
         ):
             with self.assertRaises(urllib.error.HTTPError):

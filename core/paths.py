@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import threading
 from collections.abc import Mapping
@@ -150,6 +151,7 @@ def migrate_legacy_plugin_data_dir(
             return False
 
         # 先确保旧目录内可能存在的 v1 鸣潮扁平结构归一化至 games/wuthering_waves/
+        migrate_legacy_ww_layout(base)  # 先迁移目标自身，不能让来源的完成标记掩盖现存资料。
         migrate_legacy_ww_layout(legacy)
 
         base.mkdir(parents=True, exist_ok=True)
@@ -229,6 +231,12 @@ def migrate_legacy_ww_layout(data_dir: Path | str) -> bool:
         return True
 
 
+def checked_game_id(game_id: str) -> str:
+    if not isinstance(game_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", game_id):
+        raise ValueError("无效游戏标识")
+    return game_id
+
+
 @dataclass(frozen=True)
 class GameRuntimePaths:
     """单个游戏的运行时持久化路径集合（位于 data_dir/games/<game_id>/）。"""
@@ -248,8 +256,10 @@ class GameRuntimePaths:
     @classmethod
     def from_root(cls, root_data_dir: Path | str, game_id: str) -> GameRuntimePaths:
         root = Path(root_data_dir).expanduser().resolve()
-        gid = (game_id or DEFAULT_GAME_ID).strip() or DEFAULT_GAME_ID
+        gid = checked_game_id((game_id or DEFAULT_GAME_ID).strip() or DEFAULT_GAME_ID)
         game_base = root / "games" / gid
+        if game_base.resolve() != game_base:
+            raise ValueError("不允许通过链接重定向游戏目录")
         assets_dir = game_base / "assets"
         return cls(
             game_id=gid,

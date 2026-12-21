@@ -18,7 +18,7 @@ _SAFE_TOKEN_RE = re.compile(
     r"|\bLv\.?\s*\d+(?:\s*[~-]\s*\d+)?"
     r"|\b[PMCTA]\d+\b|\bR[36]\b"
     r"|\bv\d+(?:\.\d+)*\b"
-    r"|\b(?:SP|NPC|COST|DPS|CD|AOE|DoT|HP%|ATK%|DEF%)\b"
+    r"|\b(?:SP|NPC|COST|DPS|CD|AOE|DoT)\b|\b(?:HP|ATK|DEF)%(?![A-Za-z])"
     r")",
     re.I,
 )
@@ -227,6 +227,7 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             if not isinstance(t, dict):
                 continue
             checks.append(("team_name", t.get("name")))
+            checks.append(("team_note", t.get("note")))
             for m in t.get("members") or []:
                 if not isinstance(m, dict):
                     continue
@@ -270,7 +271,7 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             if isinstance(m, dict)
         ]
         has_localized_assets = bool(
-            isinstance(ch, dict) and (ch.get("portrait_local") or ch.get("stand_local"))
+            isinstance(ch, dict) and (ch.get("portrait_local") or ch.get("portrait_stand_local"))
         ) or any(bool(m.get("icon_local")) for m in all_mats)
         if has_localized_assets and any(not str(m.get("icon_local") or "").strip() for m in all_mats):
             if "missing_material_icon" not in seen:

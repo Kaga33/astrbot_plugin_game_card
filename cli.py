@@ -167,12 +167,18 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.probe and str(args.game).strip().lower() == "all":
+        failures = 0
         for adapter in discover_adapters():
-            entries = adapter.probe_catalog(proxy=args.proxy)
+            try:
+                entries = adapter.probe_catalog(proxy=args.proxy)
+            except Exception as exc:
+                failures += 1
+                print(f"[ERROR] {adapter.game_id}: {exc}", file=sys.stderr)
+                continue
             print(f"[{adapter.game_id}] {adapter.display_name}: 探测到 {len(entries)} 名角色")
             for item in entries[:5]:
                 print(f"  - {item.name} (id={item.entry_id}, elem={item.element}, upd={item.update_at})")
-        return 0
+        return int(bool(failures))
 
     try:
         adapter = get_adapter(args.game)

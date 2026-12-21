@@ -58,12 +58,21 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             self.assertEqual(get_project_version(path), "v1.2.3")
 
     def test_no_hardcoded_local_paths_secrets_or_runtime_pollution(self) -> None:
-        abs_path_pat = re.compile(r"[A-Za-z]:\\\\Users\\\\|[A-Za-z]:/Users/|astrbot_launcher", re.I)
+        abs_path_pat = re.compile(
+            r"(?<![a-z0-9])(?:[a-z]:(?:\\{1,2}|/(?!/))|(?<![/_.-])/(?:home|users)/)|astrbot_launcher", re.I,
+        )
+        for local in (r"C:\Users\Example", r"C:\\Users\\Example", "D:/Projects/game", "/home/name", "/Users/name"):
+            self.assertRegex(local, abs_path_pat)
+        self.assertNotRegex("https://example.org/v1/home/content", abs_path_pat)
         secret_pat = re.compile(r'(?:api[_-]?key|secret|token|cookie|password)\s*[:=]\s*["\'][^"\']{8,}', re.I)
 
+        if (ROOT_DIR / ".git").exists():
+            tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT_DIR).decode().split("\0")
+            self.assertFalse(any(x.startswith((".oil-ui/", ".antigravityignore", "data/plugin_data/"))
+                                 for x in tracked))
         self_path = Path(__file__).resolve()
         for p in ROOT_DIR.rglob("*"):
-            if any(part in {".git", "__pycache__", ".pytest_cache"} for part in p.parts):
+            if any(part in {".git", ".oil-ui", "__pycache__", ".pytest_cache"} for part in p.parts):
                 continue
             if p.resolve() == self_path:
                 continue
@@ -104,7 +113,7 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
 
     def test_no_stdlib_logging_imports(self) -> None:
         for py_file in ROOT_DIR.rglob("*.py"):
-            if any(part in {".git", "__pycache__", ".pytest_cache"} for part in py_file.parts):
+            if any(part in {".git", ".oil-ui", "__pycache__", ".pytest_cache"} for part in py_file.parts):
                 continue
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
@@ -140,6 +149,18 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
                         mod == "core" or mod.startswith("core."),
                         f"{py_file} 不应从绝对路径 core 导入: {mod}",
                     )
+
+    def test_tools_and_library_boundaries(self) -> None:
+        for root in ("core", "tools"):
+            for path in (ROOT_DIR / root).rglob("*.py"):
+                for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+                    if isinstance(node, ast.Import):
+                        self.assertFalse(any(n.name.split(".")[0] == "astrbot" for n in node.names), path)
+                    elif isinstance(node, ast.ImportFrom):
+                        self.assertNotEqual((node.module or "").split(".")[0], "astrbot", path)
+                    if root == "core" and isinstance(node, ast.Raise):
+                        exc = node.exc.func if isinstance(node.exc, ast.Call) else node.exc
+                        self.assertNotEqual(getattr(exc, "id", None), "SystemExit", path)
 
     def test_package_loaded_discover_adapters_without_top_level_core(self) -> None:
         script = """

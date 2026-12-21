@@ -412,7 +412,9 @@ class TestPhase3Endfield(unittest.TestCase):
         bad = {"weapons": {}, "gear": {}, "teams": {}}
         res = ef.check_guide_readiness(bad)
         self.assertFalse(res.ready)
-        self.assertEqual(res.missing_fields, ["weapons", "gear", "teams"])
+        self.assertCountEqual(res.missing_fields, [
+            "weapons", "gear", "teams", "missing_operator_profile", "missing_operator_skills", "missing_operator_potentials",
+        ])
 
         # Layer C overrides
         with tempfile.TemporaryDirectory() as tmp:
@@ -546,7 +548,16 @@ class TestPhase3Endfield(unittest.TestCase):
             template_hash="hash_ef_p",
         )
         ef = get_adapter("endfield")
-        self.assertTrue(ef.check_guide_readiness(card_json).ready)
+        self.assertFalse(ef.check_guide_readiness(card_json).ready)
+        self.assertTrue(ef.block_incomplete_push(card_json))
+        complete = {
+            "name": "明河", "role_comment": "干员简述", "faction": "测试阵营",
+            "skills_by_slot": {slot: f"技能{idx}" for idx, slot in enumerate(terms["skills"])},
+            "potentials": [{"node_num": i, "title": f"强化{i}", "summary": "效果"} for i in range(1, 6)],
+        }
+        full, _ = assemble_endfield_character(merged[1], complete, prydwen_argent, dicts, terms)
+        self.assertTrue(ef.check_guide_readiness(full).ready)
+        self.assertFalse(ef.block_incomplete_push(full))
         self.assertEqual(card_json["character"]["name"], "明河")
         self.assertEqual(card_json["character"]["rarity"], 6)
         self.assertEqual(card_json["character"]["element"], "电磁")
@@ -629,7 +640,7 @@ class TestPhase3Endfield(unittest.TestCase):
             )
             card_json, _ = assemble_endfield_character(
                 {"name": "佩丽卡", "rarity": 5, "element": "电磁", "op_class": "术师", "entry_id": "301"},
-                {},
+                parse_bwiki_operator_wikitext(_bwiki_perlica_wikitext_fixture()),
                 prydwen_en_team,
                 dicts,
                 terms,

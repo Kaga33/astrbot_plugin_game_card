@@ -1,0 +1,51 @@
+"""按角色核实同步实际写入的资料和图片，排除旧缓存和并发离线重绘。"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from typing import Any
+
+from .aliases import safe_filename
+from .paths import GameRuntimePaths
+from .quality import has_profile_mismatch
+from .renderer import _file_revision
+
+
+@dataclass(frozen=True)
+class SyncSnapshot:
+    json_revision: tuple[int, int, int] | None
+    png_revision: tuple[int, int, int] | None
+    catalog: str
+    fetched: str
+
+    @classmethod
+    def read(cls, gp: GameRuntimePaths, name: str) -> tuple[SyncSnapshot, dict[str, Any]]:
+        stem = safe_filename(name)
+        jp = gp.chars_dir / f"{stem}.json"
+        png = gp.cards_dir / f"{stem}.png"
+        if not stem or jp.is_symlink() or png.is_symlink():
+            return cls(None, None, "", ""), {}
+        before = _file_revision(jp)
+        image = _file_revision(png)
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8")) if before else {}
+            if (before != _file_revision(jp) or image != _file_revision(png)
+                    or has_profile_mismatch(gp.game_id, data, file_stem=stem)
+                    or not (data.get("character") or {}).get("name")):
+                data = {}
+        except (OSError, ValueError, TypeError, AttributeError):
+            data = {}
+        meta = data.get("meta") or {}
+        return cls(before, image, str(meta.get("catalog_update_at") or ""),
+                   str(meta.get("fetched_at") or "")), data
+
+    def refreshed(self, old: SyncSnapshot, expected_catalog: str = "") -> bool:
+        if (not self.png_revision or not self.png_revision[1] or self.png_revision == old.png_revision
+                or not self.json_revision or self.json_revision == old.json_revision):
+            return False
+        if expected_catalog and self.catalog != str(expected_catalog):
+            return False
+        # 换版也会替换 PNG 和 JSON，但不会更新采集时间或目录版本。
+        return bool(not old.json_revision or (self.fetched and self.fetched != old.fetched)
+                    or (self.catalog and self.catalog != old.catalog))
