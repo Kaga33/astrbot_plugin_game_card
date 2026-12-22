@@ -103,6 +103,16 @@ class TestWWReliability(unittest.TestCase):
         self.assertFalse(data["graduation_stats"]["items"])
         self.assertFalse(any(n["recommended"] for n in data["character"]["resonance_chains"]))
 
+    def test_profile_knowledge_base_omits_empty_labels(self):
+        with patch.object(parser, "find_topic_id", return_value=None):
+            _, md = parser.parse_character_bundle(
+                None, None, {"entryId": 1, "name": "长离"}, {}, {}, {}, {}, {"1": _detail()}, "old",
+                runtime_paths=self.gp,
+            )
+        self.assertIn("攻略待补", md)
+        self.assertNotIn("**定位标签**", md)
+        self.assertFalse(any(line.strip().endswith("**：") for line in md.splitlines()))
+
     def test_topic_ties_real_names_and_ambiguous_stars(self):
         data = self.complete()
         self.assertTrue(self.ww.check_guide_readiness(data).ready)

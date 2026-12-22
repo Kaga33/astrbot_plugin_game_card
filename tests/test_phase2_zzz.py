@@ -5,8 +5,10 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import time
 import unittest
 import urllib.error
+from copy import deepcopy
 from pathlib import Path
 from unittest import mock
 
@@ -537,6 +539,157 @@ class TestZzzSourceReliability(unittest.TestCase):
         self.assertTrue(self.game.needs_profile_update(card))
         self.assertTrue(self.game.block_incomplete_push(card))
 
+    def test_missing_local_material_icon_rechecks_after_cooldown_even_on_current_template(self):
+        self.detail["skill_material_groups"]["active"] = {"基础芯片": {"name": "基础芯片", "count": 3}}
+        self.detail["skill_materials"].append({"name": "基础芯片", "count": 3})
+        card, _ = self.assemble(template_hash=get_template_hash(self.game.get_template_path()))
+        for key in ("ascension_60", "skill_upgrade"):
+            for mat in card["materials"][key]:
+                mat["icon_local"] = "mat.png"
+        self.assertFalse(self.game.needs_profile_update(card))
+        card["materials"]["skill_upgrade"][0]["icon_local"] = ""
+        _refresh_override_status(card)
+        self.assertIn("missing_material_icon", self.game.evaluate_quality(card))
+        self.assertTrue(self.game.needs_profile_update(card))
+        self.assertTrue(self.game.block_incomplete_push(card))
+        with tempfile.TemporaryDirectory() as tmp:
+            gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+            gp.ensure_dirs()
+            png = gp.cards_dir / "星见雅.png"
+            for age in (60, 4 * 3600 + 1):
+                card["meta"]["profile_checked_at"] = int(time.time()) - age
+                (gp.chars_dir / "星见雅.json").write_text(json.dumps(card), encoding="utf-8")
+                state = self.game.cached_card_state(gp, png)
+                self.assertFalse(state.needs_render)
+                self.assertEqual(state.repair_on_query, age > 4 * 3600)
+
+    def test_partial_or_misnumbered_mindscapes_need_repair_and_block_both_push_modes(self):
+        self.detail["skill_material_groups"]["active"] = {"基础芯片": {"name": "基础芯片", "count": 3}}
+        self.detail["skill_materials"].append({"name": "基础芯片", "count": 3})
+        complete, _ = self.assemble(template_hash=get_template_hash(self.game.get_template_path()))
+        self.assertFalse(self.game.needs_profile_update(complete))
+        for diff in ({"node_num": 2}, {"node_num": 7}, {"node_num": True}, {"summary": "  "}, {"title": "3画"}):
+            with self.subTest(diff=diff):
+                card = deepcopy(complete)
+                card["character"]["mindscapes"][2].update(diff)
+                self.assertTrue(self.game.needs_profile_update(card))
+                self.assertIn("mindscapes", self.game.check_guide_readiness(card).missing_fields)
+                self.assertTrue(self.game.block_incomplete_push(card))
+                if "node_num" in diff:
+                    self.assertIn("coverage_lost:text:mindscapes:3", card_regressions(complete, card))
+                _refresh_override_status(card)
+                self.assertTrue(card["meta"]["guide_pending"])
+                self.assertIn("coverage_lost:guide", card_regressions(complete, card))
+        legacy = deepcopy(complete)
+        for node in legacy["character"]["mindscapes"]:
+            node.pop("node_num")
+        self.assertTrue(self.game.check_guide_readiness(legacy).ready)
+        self.assertFalse(self.game.needs_profile_update(legacy))
+
+    def test_old_partial_mindscapes_accept_repairs_without_trading_away_another_stage(self):
+        old, _ = self.assemble()
+        old["meta"].pop("guide_pending", None)
+        for i in (0, 1):
+            old["character"]["mindscapes"][i]["summary"] = ""
+        improved = deepcopy(old)
+        improved["character"]["mindscapes"][0]["summary"] = "补充说明"
+        _refresh_override_status(improved)
+        self.assertTrue(improved["meta"]["guide_pending"])
+        self.assertFalse(card_regressions(old, improved))
+        improved["character"]["mindscapes"][2]["summary"] = " "
+        self.assertIn("coverage_lost:text:mindscapes:3", card_regressions(old, improved))
+
+    def test_hoyowiki_missing_middle_row_cannot_shift_icons_or_text(self):
+        payload = _hoyo_detail_fixture()
+        component = payload["data"]["page"]["modules"][1]["components"][0]
+        rows = json.loads(component["data"])["list"]
+        for i, row in enumerate(rows, 1):
+            row["icon_url"] = f"https://example.org/{i}.png"
+        rows.pop(2)
+        component["data"] = json.dumps({"list": rows})
+        self.detail = parse_hoyowiki_agent_detail(
+            payload, materials_by_ep_id=self.dicts["materials_by_ep_id"],
+            obc_mats_by_norm=self.dicts["obc_mats_by_norm"],
+        )
+        partial, _ = self.assemble()
+        self.assertTrue(self.game.block_incomplete_push(partial))
+        extra = {"mindscapes": [{"node_num": i, "title": f"影画节点{i}", "summary": f"已核实{i}"}
+                                 for i in range(1, 7)]}
+        self.detail = sources.merge_obc_profile(self.detail, extra)
+        nodes = self.detail["mindscapes"]
+        self.assertFalse(nodes[2].get("icon_url"))
+        self.assertEqual(nodes[3]["icon_url"], "https://example.org/4.png")
+        complete, _ = self.assemble()
+        self.assertEqual([n["title"] for n in complete["character"]["mindscapes"]],
+                         [f"影画节点{i}" for i in range(1, 7)])
+        self.assertTrue(self.game.check_guide_readiness(complete).ready)
+
+    def test_correct_shifted_legacy_mindscapes_only_when_the_same_nodes_are_preserved(self):
+        complete, _ = self.assemble()
+        old = deepcopy(complete)
+        old_nodes = old["character"]["mindscapes"]
+        nodes = complete["character"]["mindscapes"]
+        # 旧版把缺第三行的五条资料按顺序存进 m1 至 m5，再用纯编号补第六行。
+        for i in range(6):
+            icon = f"assets/chars/星见雅/m{i + 1}.png"
+            nodes[i]["icon_local"] = icon if i != 2 else ""
+            if i == 5:
+                old_nodes[i].update(title="意象影画 6", summary="", icon_local="")
+            else:
+                row = nodes[i if i < 2 else i + 1]
+                old_nodes[i].update(title=row["title"], summary=row["summary"], icon_local=icon)
+        before = deepcopy(old)
+        self.assertFalse(card_regressions(old, complete))
+        self.assertEqual(old, before)
+
+        # 第五行实际是第六画。即使第三画补到了新图，也不能抵消第六画丢图。
+        missing = deepcopy(complete)
+        missing["character"]["mindscapes"][2]["icon_local"] = "assets/chars/星见雅/m3.png"
+        missing["character"]["mindscapes"][5]["icon_local"] = ""
+        self.assertIn("coverage_lost:icons:mindscapes:6", card_regressions(old, missing))
+        missing["character"]["mindscapes"][5].update(icon_local="assets/chars/星见雅/m6.png", summary="")
+        self.assertIn("coverage_lost:text:mindscapes:6", card_regressions(old, missing))
+        for change in ("old_override", "new_override", "id", "duplicate", "reordered", "tail", "effect"):
+            with self.subTest(change=change):
+                src, dst = deepcopy(old), deepcopy(complete)
+                previous = src["character"]["mindscapes"]
+                if change == "old_override":
+                    src["meta"]["overrides_applied"] = True
+                elif change == "new_override":
+                    dst["meta"]["overrides_applied"] = True
+                elif change == "id":
+                    dst["meta"]["entry_id"] = "other"
+                elif change == "duplicate":
+                    previous[3]["title"] = previous[2]["title"]
+                elif change == "reordered":
+                    previous[2]["title"], previous[3]["title"] = previous[3]["title"], previous[2]["title"]
+                elif change == "tail":
+                    previous[5]["summary"] = "已核实的正文"
+                else:
+                    dst["character"]["mindscapes"][5]["summary"] = " "
+                self.assertIn("coverage_lost:icons:mindscapes:3", card_regressions(src, dst))
+
+    def test_partial_mindscapes_merge_by_number_without_mixing_titles_or_icons(self):
+        extra = {"mindscapes": [{"node_num": i, "title": f"影画节点{i}", "summary": f"补充{i}"}
+                                 for i in range(1, 7)]}
+        nodes = self.detail["mindscapes"]
+        nodes[2]["summary"] = " "
+        nodes[3].update(title="另一个节点", summary="")
+        nodes.reverse()
+        card, _ = self.assemble()
+        self.assertTrue(card["meta"]["guide_pending"])
+        self.assertEqual(card["character"]["mindscapes"][0]["title"], "影画节点1")
+        merged = sources.merge_obc_profile(self.detail, extra)["mindscapes"]
+        self.assertEqual(merged[2]["summary"], "补充3")
+        self.assertEqual(merged[2]["icon_url"], nodes[3]["icon_url"])
+        self.assertEqual(merged[3]["summary"], "")
+        self.assertEqual(merged[0]["summary"], "第1画效果说明")
+        self.assertEqual(nodes[3]["summary"], " ")
+        nodes[1]["node_num"] = 6
+        merged = sources.merge_obc_profile(self.detail, extra)["mindscapes"]
+        self.assertFalse(merged[5].get("icon_url"))
+        self.assertEqual(merged[5]["summary"], "补充6")
+
     def test_overrides_revalidate_both_degradation_and_guide_readiness(self):
         old, _ = self.assemble()
         self.prydwen["endgameItems"] = [{"label": "Untranslated Label", "value": "500"}]
@@ -632,6 +785,41 @@ class TestZzzSourceReliability(unittest.TestCase):
         parsed = parse_prydwen_rsc("self.__next_f.push([1," + json.dumps(payload) + "])")
         self.assertIsNone(parsed["character"]["data"]["t"])
         self.assertEqual(translate_stat_expr("ATK% if using Sample > Defence%", self.terms), "攻击力% > 防御力%")
+
+    def test_shifted_mindscape_icon_never_reused_after_download_failure(self):
+        primary = "https://example.org/4.png"
+        self.detail["mindscapes"][3]["icon_url"] = primary
+        path = "assets/chars/星见雅/m4.png"
+        for records in ({}, {path: compute_url_hash("https://example.org/5.png")}):
+            with self.subTest(records=records), tempfile.TemporaryDirectory() as tmp:
+                gp = RuntimePaths.from_data_dir(tmp).for_game("zzz")
+                old = gp.data_dir / path
+                old.parent.mkdir(parents=True)
+                old.write_bytes(b"fifth")
+                manifest = records.copy()
+                calls = []
+
+                def download(url, dest, **_):
+                    if url != primary:
+                        return False
+                    calls.append(url)
+                    if len(calls) == 1:
+                        return False
+                    dest.write_bytes(b"fourth")
+                    return True
+
+                with mock.patch.object(sources, "_download_image_png", side_effect=download):
+                    for attempt in range(3):
+                        card, _ = self.assemble(game_paths=gp, url_manifest=manifest)
+                        icon = card["character"]["mindscapes"][3]["icon_local"]
+                        if attempt == 0:
+                            self.assertFalse(icon)
+                        else:
+                            self.assertEqual((gp.data_dir / icon).read_bytes(), b"fourth")
+                            self.assertEqual(manifest[icon], compute_url_hash(primary))
+                        self.assertEqual(old.read_bytes(), b"fifth")
+                        self.assertEqual(manifest.get(path), records.get(path))
+                self.assertEqual(calls, [primary, primary])
 
     def test_stand_failure_uses_actual_fallback_fingerprint(self):
         primary = "https://example.org/stand.png"

@@ -150,9 +150,11 @@ with tempfile.TemporaryDirectory() as tmp:
     assert hasattr(main_mod, "GameCardPlugin")
 """
         res = subprocess.run(
-            [sys.executable, "-c", script, str(ROOT_DIR)],
+            [sys.executable, "-I", "-B", "-X", "utf8", "-c", script, str(ROOT_DIR)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            timeout=30,
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")
@@ -713,7 +715,7 @@ with tempfile.TemporaryDirectory() as tmp:
             err_429.close()
             err_404.close()
 
-    def test_push_all_failed_retries_up_to_limit_and_partial_success_marks_pushed(self) -> None:
+    def test_push_all_failed_retries_up_to_limit_and_partial_success_keeps_failed_sessions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "plugin_data"
             main_mod, saved_mods = _load_main_module(data_dir, "game_card_main_p7_push")
@@ -745,7 +747,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     summary_text="test",
                 )
 
-                # 全部失败时前 2 次保留 ready，第 3 次达到上限后标为 pushed 止损
+                # 前 2 次保留 ready，第 3 次达到上限后停止重试，不计为成功。
                 plugin.sub_store.subscribe("group:bad1", ["endfield"])
                 plugin.sub_store.subscribe("group:bad2", ["endfield"])
 
@@ -760,7 +762,8 @@ with tempfile.TemporaryDirectory() as tmp:
 
                 asyncio.run(run_all_fail())
 
-                # 部分成功（1 个成功 + 1 个失败）应立即标为 pushed
+                self.assertEqual(plugin.push_state.get_game_summary("endfield")["counts"]["failed"], 1)
+                # 成功的会话不重发，两个失败会话各自再重试两次。
                 entry2 = CatalogEntry(entry_id="12", name="陈千语", update_at="v1")
                 plugin.push_state.record_sync_outcome("endfield", entry2, ready=True, is_new_or_watching=True)
                 plugin.sub_store.subscribe("group:good", ["endfield"])
@@ -779,7 +782,11 @@ with tempfile.TemporaryDirectory() as tmp:
                     with mock.patch.object(main_mod.asyncio, "sleep", return_value=None):
                         sent = await plugin._push_ready_items([item2])
                         self.assertEqual(sent, 1)
+                        self.assertEqual(len(plugin.push_state.get_pending_ready_items("endfield")), 1)
+                        self.assertEqual(await plugin._push_ready_items([item2]), 0)
+                        self.assertEqual(await plugin._push_ready_items([item2]), 0)
                         self.assertEqual(len(plugin.push_state.get_pending_ready_items("endfield")), 0)
+                        self.assertEqual(plugin.push_state.get_game_summary("endfield")["counts"]["partial"], 1)
 
                 asyncio.run(run_partial())
             finally:

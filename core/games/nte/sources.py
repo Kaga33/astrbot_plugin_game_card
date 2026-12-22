@@ -15,7 +15,7 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
-from ...aliases import safe_filename
+from ...aliases import normalize_key, safe_filename
 from ...bwiki import is_bwiki_retryable_error, iter_bwiki_pages, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
@@ -29,7 +29,7 @@ from ...dict_cache import (
 )
 from ...paths import GameRuntimePaths
 from ...storage import staging_file
-from ...quality import detect_english_leak, evaluate_card_quality, has_cjk
+from ...quality import detect_english_leak, evaluate_card_quality, has_cjk, valid_team_members
 from . import cn_guide, everness
 from .profile import BASE_URL as NTE_DB_URL, SKILL_SLOTS
 from .station import STATION
@@ -1633,12 +1633,17 @@ def assemble_nte_character(
         fb = fallback_url or (thumb_fb if thumb_fb != primary else "")
         if fb and fb != primary:
             fallbacks.append((target, field_key, primary, fb, rel_path))
+        # 旧版这五类素材曾由下载器内部回退。如今即使备用地址消失，旧指纹仍可能命中。
+        verify_source = field_key in {"portrait_local", "avatar_local", "element_icon_local"} or (
+            field_key == "icon_local" and rel_path.startswith(("assets/shared/arc_", "assets/shared/cart_"))
+        )
         localizer.bind(
             target,
             field_key,
             primary,
             rel_path,
             redownload_if_untracked=redownload_if_untracked,
+            verify_source=verify_source,
         )
 
     char_name = clean_cjk_name(catalog_char.get("name") or bwiki_detail.get("name") or "")
@@ -2053,42 +2058,46 @@ def assemble_nte_character(
 
     def _add_team(slot_strs: list[str], tag: str) -> None:
         resolved_members: list[dict[str, Any]] = []
-        sub_hints: list[str] = []
+        substitutes: list[tuple[str, list[str]]] = []
         for s_raw in slot_strs:
             cands = [x.strip() for x in str(s_raw or "").split(",") if x.strip()]
             if not cands:
-                continue
+                return
             if p_slug in cands:
                 cands.remove(p_slug)
                 cands.insert(0, p_slug)
             info = _resolve_char_info(cands[0], dicts, global_chars_by_slug, terms)
             if detect_english_leak(info["name"]):
                 return
-            m_sname = safe_filename(info["name"])
-            m_entry: dict[str, Any] = {
-                "name": info["name"],
-                "role": info["role"],
-                "avatar_local": "",
-            }
-            _bind_asset(m_entry, "avatar_local", info["avatar_url"], f"assets/chars/{m_sname}/avatar.png")
-            resolved_members.append(m_entry)
+            resolved_members.append(info)
             if len(cands) > 1:
                 alt_names = [
                     _resolve_char_info(alt, dicts, global_chars_by_slug, terms)["name"]
                     for alt in cands[1:]
                 ]
-                alt_names = [n for n in alt_names if not detect_english_leak(n)]
-                if alt_names and info["name"] != char_name:
-                    sub_hints.append(f"{info['name']}可换{'/'.join(alt_names)}")
+                if info["name"] != char_name:
+                    substitutes.append((info["name"], alt_names))
 
-        resolved_members.sort(key=lambda m: 0 if m["name"] == char_name else 1)
-        resolved_members = resolved_members[:4]
-        if len(resolved_members) < 2 or resolved_members[0]["name"] != char_name:
+        if not valid_team_members(char_name, resolved_members):
             return
+        resolved_members.sort(key=lambda m: 0 if m["name"] == char_name else 1)
         t_key = tuple(sorted(m["name"] for m in resolved_members))
-        if t_key in seen_team_keys or (catalog_char.get("cn_notice") and len(set(t_key)) != 4):
+        if t_key in seen_team_keys or (catalog_char.get("cn_notice") and len(t_key) != 4):
             return
         seen_team_keys.add(t_key)
+        occupied = {normalize_key(m["name"]) for m in resolved_members}
+        sub_hints = []
+        for member_name, options in substitutes:
+            choices = {}
+            for name in options:
+                key = normalize_key(name)
+                if key and key not in occupied and not detect_english_leak(name):
+                    choices.setdefault(key, name)
+            if choices:
+                sub_hints.append(f"{member_name}可换{'/'.join(choices.values())}")
+        for member in resolved_members:
+            path = f"assets/chars/{safe_filename(member['name'])}/avatar.png"
+            _bind_asset(member, "avatar_local", member.pop("avatar_url"), path)
 
         team_items.append(
             {

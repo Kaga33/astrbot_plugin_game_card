@@ -444,7 +444,7 @@
       <div class="dossier-pane">
         <div>
           <div class="dossier-kicker">
-            <span>ARKNIGHTS: ENDFIELD // OPERATOR GUIDE</span>
+            <span>ARKNIGHTS: ENDFIELD // OPERATOR {{ 'PROFILE' if meta.guide_pending else 'GUIDE' }}</span>
           </div>
 
           <div class="hero-badges">
@@ -479,6 +479,7 @@
           </div>
 
           <div class="hero-tags">
+            {% if meta.guide_pending %}<span class="role-tag">干员档案 · 攻略待补全</span>{% endif %}
             {% for tag in character.role_tags if tag not in [character.element, character.op_class, character.weapon_type] %}
             <span class="role-tag">{{ tag }}</span>
             {% endfor %}

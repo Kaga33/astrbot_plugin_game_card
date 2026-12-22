@@ -116,6 +116,27 @@ def _scan_fields_for_leaks(
                 issues.append(key)
 
 
+def valid_team_members(character_name: str, members: Any) -> bool:
+    """终末地与异环的配队含本人，支持双人协同，但不能靠空名或重复成员凑数。"""
+    if not isinstance(members, list) or not 2 <= len(members) <= 4:
+        return False
+    names = {
+        normalize_key(m["name"]) for m in members
+        if isinstance(m, dict) and isinstance(m.get("name"), str)
+    }
+    return "" not in names and len(names) == len(members) and normalize_key(character_name) in names
+
+
+def has_invalid_team_members(data: dict[str, Any]) -> bool:
+    """逐队复核已有成员表。历史卡只写配队名称时，没有成员可供核对。"""
+    name = (data.get("character") or {}).get("name")
+    return any(
+        not valid_team_members(name, team["members"])
+        for team in (data.get("teams") or {}).get("items") or []
+        if isinstance(team, dict) and "members" in team
+    )
+
+
 def nte_guide_gaps(data: dict[str, Any]) -> list[str]:
     """国服先行档案转正与旧卡保护使用同一份检查，不依赖新目录是否还带有公告。"""
     gaps = []
@@ -140,10 +161,7 @@ def nte_guide_gaps(data: dict[str, Any]) -> list[str]:
         gaps.append("comparison")
     for team in (data.get("teams") or {}).get("items") or []:
         rows = team.get("members") if isinstance(team, dict) else None
-        if not isinstance(rows, list) or len(rows) != 4:
-            continue
-        members = {m["name"] for m in rows if isinstance(m, dict) and m.get("name")}
-        if len(members) == 4 and ch.get("name") in members:
+        if valid_team_members(ch.get("name"), rows) and len(rows) == 4:
             break
     else:
         gaps.append("full_team")
@@ -168,6 +186,8 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
     checks: list[tuple[str, Any]] = []
     if has_profile_mismatch(gid, char_json):
         issues.append("profile_mismatch")
+    if gid in ("endfield", "nte") and has_invalid_team_members(char_json):
+        issues.append("invalid_team_members")
     for item in (char_json.get("graduation_stats") or {}).get("items") or []:
         if isinstance(item, dict):
             for key in ("label", "value"):
@@ -311,6 +331,8 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             checks.append(("team_name", t.get("name")))
             checks.append(("team_tag", t.get("tag")))
             checks.append(("team_note", t.get("note")))
+            if not isinstance(t.get("members"), list):
+                continue
             for m in t.get("members") or []:
                 if not isinstance(m, dict):
                     continue
@@ -371,6 +393,8 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
             checks.append(("team_name", t.get("name")))
             checks.append(("team_tag", t.get("tag")))
             checks.append(("team_note", t.get("note")))
+            if not isinstance(t.get("members"), list):
+                continue
             for m in t.get("members") or []:
                 if not isinstance(m, dict):
                     continue

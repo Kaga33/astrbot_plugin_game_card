@@ -10,9 +10,10 @@ from typing import Any, ClassVar
 
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
+from ...legacy_guides import unverified_recommendations, verified_guide_view
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
-from ...paths import TEMPLATES_DIR, get_runtime_paths
-from ...quality import has_profile_mismatch, evaluate_card_quality, nte_guide_gaps
+from ...paths import TEMPLATES_DIR, GameRuntimePaths, get_runtime_paths
+from ...quality import evaluate_card_quality, has_invalid_team_members, has_profile_mismatch, nte_guide_gaps
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -117,7 +118,8 @@ def _needs_profile_update(data: dict[str, Any]) -> bool:
     name = (data.get("character") or {}).get("name")
     return (not name or meta.get("schema_version") != SCHEMA_VERSION or bool(meta.get("nte_rate_pending"))
             or bool(meta.get("guide_pending")) or bool(_cn_guide_gaps(data))
-            or cn_guide.changed(data)
+            or not (data.get("arcs") or {}).get("items")
+            or has_invalid_team_members(data) or cn_guide.changed(data)
             or meta.get("profile_name") != name or bool(_profile_gaps(data)))
 
 
@@ -145,8 +147,6 @@ def is_nte_char_missing_data(json_path: Path, expected_template_hash: str) -> bo
         return True
     meta = data.get("meta") or {}
     if meta.get("template_hash") != expected_template_hash or _needs_profile_update(data):
-        return True
-    if not (data.get("arcs") or {}).get("items"):
         return True
     carts = data.get("cartridges") or {}
     if not (carts.get("sets") or carts.get("main_stats") or carts.get("sub_stats")):
@@ -178,6 +178,15 @@ class NteAdapter(BaseGameAdapter):
 
     def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
         return _needs_profile_update(char_json)
+
+    def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
+        return unverified_recommendations(self.game_id, char_json) or has_invalid_team_members(char_json)
+
+    def prepare_render_context(
+        self, render_ctx: dict[str, Any], *, game_paths: GameRuntimePaths | None = None,
+    ) -> dict[str, Any]:
+        view = verified_guide_view(self.game_id, render_ctx)
+        return super().prepare_render_context(view, game_paths=game_paths)
 
     def profile_check_is_current(self, char_json: dict[str, Any]) -> bool:
         return not cn_guide.changed(char_json)
@@ -212,6 +221,7 @@ class NteAdapter(BaseGameAdapter):
                     element=str(ch.get("element") or ""),
                     icon_url=str(ch.get("icon_url") or ""),
                     raw=ch,
+                    released_at=str(ch.get("cn_released_at") or ""),
                 )
             )
         return entries
@@ -219,6 +229,8 @@ class NteAdapter(BaseGameAdapter):
     @staticmethod
     def _guide_gaps(char_json: dict[str, Any]) -> list[str]:
         missing = _cn_guide_gaps(char_json)
+        if unverified_recommendations("nte", char_json):
+            missing.append("unverified_recommendations")
         if (char_json.get("meta") or {}).get("guide_pending"):
             missing.append("guide_pending")
         missing.extend(_push_profile_gaps(char_json))
@@ -232,6 +244,8 @@ class NteAdapter(BaseGameAdapter):
         teams = char_json.get("teams") or {}
         if not ((teams.get("items") or []) or (teams.get("general_note") or "").strip()):
             missing.append("teams")
+        elif has_invalid_team_members(char_json):
+            missing.append("invalid_team_members")
 
         return missing
 

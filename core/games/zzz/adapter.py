@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import random
-import re
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -39,6 +38,7 @@ from .sources import (
     guide_gaps,
     load_i18n_terms,
     merge_obc_profile,
+    mindscapes_incomplete,
     norm_token,
     translate_stat_expr,
 )
@@ -101,12 +101,8 @@ def _has_profile_gaps(data: dict[str, Any], *, check_icons: bool = False) -> boo
                 or not (discs.get("four_pc") or discs.get("main_stats"))
                 or not (data.get("teams") or {}).get("items")):
             return True
-    if "mindscapes" in ch and len(nodes) != 6:
+    if "mindscapes" in ch and mindscapes_incomplete(nodes):
         return True
-    for node in nodes:
-        title = str(node.get("title") or "").strip() if isinstance(node, dict) else ""
-        if not title or re.fullmatch(r"(?:(?:意象)?影画\s*)?\d+\s*画?", title):
-            return True
     # 仅在旧卡升级或明确修缺时补图，避免上游少图导致当前版本每次查卡都联网。
     if ch.get("portrait_stand_local") and (check_icons or meta.get("schema_version") != SCHEMA_VERSION):
         skills = (data.get("skills") or {}).get("priority") or []
@@ -154,7 +150,7 @@ class ZzzAdapter(BaseGameAdapter):
     def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
         return _has_profile_gaps(char_json) or any(
             issue.startswith("english_leak:")
-            or issue in {"profile_mismatch", "missing_materials", "missing_hoyowiki_detail"}
+            or issue in {"profile_mismatch", "missing_materials", "missing_material_icon", "missing_hoyowiki_detail"}
             for issue in self.evaluate_quality(char_json)
         )
 
@@ -239,6 +235,9 @@ class ZzzAdapter(BaseGameAdapter):
                     element=str(agent.get("element") or ""),
                     icon_url=str(agent.get("icon_url") or ""),
                     raw=agent,
+                    is_preview={"Pre": True, "Forward": True, "None": False}.get(
+                        str(agent.get("corner_mark") or "")
+                    ),
                 )
             )
         if not entries:
@@ -433,8 +432,7 @@ class ZzzAdapter(BaseGameAdapter):
                             except Exception as e:
                                 print(f"  -> [WARN] Prydwen fetch failed for {name} ({p_slug}): {e}")
 
-                        if ((not prydwen_data or (prydwen_data.get("character") or {}).get("upcoming") is True)
-                                and not any(m.get("summary") for m in hoyo_detail.get("mindscapes") or [])):
+                        if mindscapes_incomplete(hoyo_detail.get("mindscapes")):
                             try:
                                 extra = fetch_obc_profile(agent, proxy=proxy)
                                 hoyo_detail = merge_obc_profile(hoyo_detail, extra)

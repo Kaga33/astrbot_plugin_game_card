@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .aliases import safe_filename
+from .legacy_guides import replaces_default_order
 from .storage import atomic_write_text
 from .quality import evaluate_card_quality, has_profile_mismatch, nte_guide_gaps
 
@@ -67,7 +68,7 @@ def save_cached_dict(cache_path: Path, payload: dict[str, Any]) -> None:
 
 
 def load_url_manifest(manifest_path: Path) -> dict[str, str]:
-    """加载资产相对路径到 URL 哈希指纹的映射表。"""
+    """加载相对路径到 URL 指纹的映射，保留 @verified/ 下的实际下载记录。"""
     p = Path(manifest_path)
     if not p.is_file() or p.stat().st_size == 0:
         return {}
@@ -132,6 +133,7 @@ def update_url_manifest_entry(
     new_hash = compute_url_hash(url)
     if manifest.get(rel_key) == new_hash:
         return
+    manifest.pop(f"@verified/{rel_key}", None)
     manifest[rel_key] = new_hash
     if manifest_path is not None:
         save_url_manifest(manifest_path, manifest)
@@ -144,6 +146,25 @@ def _profile_coverage(data: dict[str, Any], *, compare_counts: bool = True) -> d
               "class_icon_local", "specialty_icon_local", "role_icon_local", "weapon_type_icon_local",
               "arc_icon_local")
     counts = {key: 1 for key in fields if ch.get(key)}
+    echoes = data.get("echoes") or {}
+    # 旧卡只保存了一个全局主声骸。即使新版调整了展示顺序，也要能找到它。
+    primary = echoes.get("main_echo") or {}
+    if isinstance(primary, dict) and primary.get("name"):
+        for field in ("name", "note", "icon_local"):
+            if primary.get(field):
+                counts[f"echo:{primary['name']}:{field}" if compare_counts else f"echo:{field}"] = 1
+    for group in echoes.get("sets") or []:
+        if not isinstance(group, dict):
+            continue
+        for option in group.get("main_echoes") or []:
+            if not isinstance(option, dict) or not option.get("name"):
+                continue
+            # 同一修订中，另一套或另一只新增的主声骸不能抵消已核实的资料丢失。
+            key = f"main_echo:{group.get('name')}:{option['name']}" if compare_counts else "main_echo"
+            for field in ("name", "note", "icon_local"):
+                if option.get(field):
+                    counts[f"{key}:{field}"] = 1
+                    counts[f"echo:{option['name']}:{field}" if compare_counts else f"echo:{field}"] = 1
     for section, group in data.items():
         if isinstance(group, dict):
             for field in ("items", "sets", "priority", "four_pc", "main_stats"):
@@ -161,6 +182,16 @@ def _profile_coverage(data: dict[str, Any], *, compare_counts: bool = True) -> d
     for key in ("potentials", "awakenings", "mindscapes", "resonances", "resonance_chains", "skills"):
         group = (data.get("skills") or {}).get("priority") if key == "skills" else ch.get(key)
         items = [item for item in group or [] if isinstance(item, dict)]
+        if key == "mindscapes" and items:
+            from .games.zzz.sources import index_mindscapes, mindscape_title
+
+            # 另一阶的新增项不能抵消这阶丢失的内容。纯编号不算已核实的标题。
+            for idx, node in index_mindscapes(group).items():
+                for field, value in (("titles", mindscape_title(node)), ("text", node.get("summary")),
+                                     ("icons", node.get("icon_local"))):
+                    if str(value or "").strip():
+                        counts[f"{field}:mindscapes:{idx}"] = 1
+            continue
         counts[f"icons:{key}"] = sum(bool(item.get("icon_local")) for item in items)
         if key == "potentials":
             counts["potential_stages"] = sum(bool(item.get("stage_icon_local")) for item in items)
@@ -183,6 +214,42 @@ def _nte_complete_icons(data: dict[str, Any]) -> set[str]:
     }
     return {key for key, (items, icon) in groups.items()
             if items and all(isinstance(item, dict) and item.get(icon) for item in items)}
+
+
+def _align_legacy_mindscapes(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """旧版短表曾依次前移并在末尾补空行。仅在比较覆盖时按唯一真名还原阶数。"""
+    from .games.zzz.sources import index_mindscapes, mindscape_title
+
+    before, after = old.get("meta") or {}, new.get("meta") or {}
+    if (before.get("schema_version") != 3 or before.get("zzz_guide_version") != 1
+            or after.get("schema_version") != 3 or after.get("zzz_guide_version") != 1
+            or before.get("overrides_applied") or after.get("overrides_applied")
+            or not before.get("entry_id") or before["entry_id"] != after.get("entry_id")
+            or before.get("hoyowiki_id") != after.get("hoyowiki_id")):
+        return old
+    character = old.get("character") or {}
+    rows = character.get("mindscapes")
+    current = (new.get("character") or {}).get("mindscapes")
+    if (len(index_mindscapes(rows)) != 6 or len(rows) != 6 or rows[-1].get("title") != "意象影画 6"
+            or len(index_mindscapes(current)) != 6 or len(current) != 6):
+        return old
+    stages = {mindscape_title(n): n.get("node_num") for n in current}
+    if len(stages) != 6 or "" in stages or None in stages.values():
+        return old
+    aligned = []
+    for i, node in enumerate(rows, 1):
+        if node.get("node_num") != i:
+            return old
+        if node.get("title") == f"意象影画 {i}" and not node.get("summary") and not node.get("icon_local"):
+            continue
+        # 旧表必须是新表的有序子序列，且所有空行都在末尾。
+        stage = stages.get(mindscape_title(node))
+        if not stage or i != len(aligned) + 1 or (aligned and stage <= aligned[-1]["node_num"]):
+            return old
+        aligned.append({**node, "node_num": stage})
+    if not aligned or aligned[-1]["node_num"] == len(aligned):
+        return old
+    return {**old, "character": {**character, "mindscapes": aligned}}
 
 
 def _unchanged_legacy_materials(old: dict[str, Any], new: dict[str, Any], group: str) -> bool:
@@ -245,7 +312,8 @@ def card_regressions(
         old_order = ""
         if not any(sk.get("icon_local") for sk in old_skills.get("priority") or []):
             old_json = {**old_json, "skills": {}}
-    if old_order and not (new_json.get("skills") or {}).get("priority_text"):
+    if (old_order and not (new_json.get("skills") or {}).get("priority_text")
+            and not replaces_default_order(gid, old_json, new_json)):
         reasons.append("coverage_lost:skills:priority_text")
     if gid == "zzz" and old_meta.get("zzz_guide_version"):
         if (old_json.get("character") or {}).get("rarity_grade") and not (new_json.get("character") or {}).get("rarity_grade"):
@@ -257,7 +325,14 @@ def card_regressions(
             reasons.append("coverage_lost:w_engine_rarity")
     if (gid in ("zzz", "wuthering_waves") and new_meta.get("guide_pending")
             and not old_meta.get("guide_pending") and (old_meta.get("zzz_guide_version") or old_meta.get("ww_source_revision"))):
-        reasons.append("coverage_lost:guide")
+        if gid == "zzz":
+            from .games.zzz.sources import guide_gaps
+
+            # 旧版未标记部分影画缺失。按同一套规则复核，逐阶损失由下方覆盖检查拦截。
+            if not (guide_gaps(old_json) == guide_gaps(new_json) == ["mindscapes"]):
+                reasons.append("coverage_lost:guide")
+        else:
+            reasons.append("coverage_lost:guide")
     if (gid == "nte" and new_meta.get("nte_rate_pending")
             and "异环信息站" in (old_meta.get("profile_sources") or [])):
         reasons.append("coverage_lost:awakening_rate")
@@ -275,6 +350,15 @@ def card_regressions(
     compare_counts = not (old_rev and new_rev and old_rev != new_rev)
     old_coverage = _profile_coverage(old_json, compare_counts=compare_counts)
     new_coverage = _profile_coverage(new_json, compare_counts=compare_counts)
+    if gid == "zzz":
+        aligned = _align_legacy_mindscapes(old_json, new_json)
+        if aligned is not old_json:
+            corrected = _profile_coverage(aligned, compare_counts=compare_counts)
+            # 新版六阶正文齐备时才解除旧错位的限制，否则同时保护原位和同名节点。
+            if all(new_coverage.get(f"text:mindscapes:{i}") for i in range(1, 7)):
+                old_coverage = corrected
+            else:
+                old_coverage.update(corrected)
     for key, count in old_coverage.items():
         if new_coverage.get(key, 0) >= count:
             continue
@@ -371,6 +455,18 @@ def first_asset_url(*candidates: Any) -> str:
     return ""
 
 
+def _can_decode_image(path: Path) -> bool:
+    """复核失败时才解码，损坏的旧图不能阻止其他来源补图。"""
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            image.load()
+        return True
+    except Exception:
+        return False
+
+
 class AssetLocalizer:
     """批量收集并并发本地化图片资产，支持 URL 指纹增量跳过与失败负缓存。"""
 
@@ -394,6 +490,8 @@ class AssetLocalizer:
         self.failed_urls: set[str] = failed_urls if failed_urls is not None else set()
         self.download_fn = download_fn
         self.failed_jobs: set[tuple[str, str]] = set()
+        self._primary_sources: dict[str, str] = {}
+        self._broken_paths: set[str] = set()
         self._jobs: list[tuple[dict[str, Any], str, str, str, bool]] = []
 
     def bind(
@@ -404,6 +502,7 @@ class AssetLocalizer:
         rel_path: str,
         *,
         redownload_if_untracked: bool | None = None,
+        verify_source: bool = False,
     ) -> None:
         # RSC 的 $undefined 等占位不是图片。不能交给下载器，也不能写入 URL 指纹。
         url = first_asset_url(url)
@@ -417,6 +516,8 @@ class AssetLocalizer:
             return
         if redownload_if_untracked is None:
             redownload_if_untracked = rel_path.endswith(("/portrait.png", "/stand.png"))
+        if verify_source:
+            self._primary_sources.setdefault(rel_path, url)
         self._jobs.append((target, field_key, url, rel_path, redownload_if_untracked))
 
     def flush(self, *, max_workers: int = 6, save_manifest: bool = True) -> None:
@@ -426,22 +527,40 @@ class AssetLocalizer:
             return
         unique_downloads: dict[str, tuple[str, Path, bool]] = {}
         results: dict[str, str] = {}
+        rechecking: set[str] = set()
+
+        def failed(rel: str, url: str, dest: Path) -> None:
+            self.failed_urls.add(url)
+            usable = rel not in self._broken_paths and dest.is_file() and dest.stat().st_size > 0
+            if usable and rel in self._primary_sources and not _can_decode_image(dest):
+                self._broken_paths.add(rel)
+                usable = False
+            if not usable or rel not in rechecking:
+                self.failed_jobs.add((rel, url))
+            results[rel] = rel if usable else ""
 
         for _, _, url, rel_path, untracked_flag in self._jobs:
             if rel_path in results or rel_path in unique_downloads:
                 continue
             dest = self.game_paths.data_dir / rel_path
             existing_ok = dest.is_file() and dest.stat().st_size > 0
-            need_dl = should_redownload_asset(
+            need_dl = rel_path in self._broken_paths or should_redownload_asset(
                 dest,
                 url,
                 self.url_manifest,
                 rel_path,
                 redownload_if_untracked=untracked_flag,
             )
+            # 旧下载器可能将备用图记在主图名下。仅复核受影响的路径，
+            # 不给无记录的旧文件补种来源，也不让复核失败触发小图覆盖。
+            if existing_ok and self._primary_sources.get(rel_path) == url and self.url_manifest is not None:
+                recorded = self.url_manifest.get(rel_path)
+                verified = self.url_manifest.get(f"@verified/{rel_path}")
+                if not recorded or (not need_dl and verified != recorded):
+                    rechecking.add(rel_path)
+                    need_dl = True
             if need_dl and url in self.failed_urls:
-                self.failed_jobs.add((rel_path, url))
-                results[rel_path] = rel_path if existing_ok else ""
+                failed(rel_path, url, dest)
                 continue
             if not need_dl and existing_ok:
                 seed_url_manifest_entry(self.url_manifest, rel_path, url)
@@ -469,15 +588,14 @@ class AssetLocalizer:
                 done_list = [_run_one(it) for it in unique_downloads.items()]
 
             for rel_p, u, ok in done_list:
-                dest = self.game_paths.data_dir / rel_p
-                existing_ok = dest.is_file() and dest.stat().st_size > 0
                 if ok:
+                    self._broken_paths.discard(rel_p)
                     update_url_manifest_entry(None, self.url_manifest, rel_p, u)
+                    if rel_p in self._primary_sources and self.url_manifest is not None:
+                        self.url_manifest[f"@verified/{rel_p}"] = self.url_manifest[rel_p]
                     results[rel_p] = rel_p
                 else:
-                    self.failed_urls.add(u)
-                    self.failed_jobs.add((rel_p, u))
-                    results[rel_p] = rel_p if existing_ok else ""
+                    failed(rel_p, u, self.game_paths.data_dir / rel_p)
 
         for target, field_key, _, rel_path, _ in self._jobs:
             target[field_key] = results.get(rel_path, "")

@@ -19,7 +19,7 @@ _NOTICE = re.compile(r"https://yh\.wanmei\.com/news/gamebroad/(\d{8})/\d+\.html"
 _NAME = r"[\u4e00-\u9fffA-Za-z0-9·]{1,20}"
 _OPEN = re.compile(
     rf"全新(?:限定)?([SA])级角色「({_NAME})」开放时间[：:]"
-    r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日(?:(\d{1,2})[:：](\d{2})|(?:版本|维护)更新后)"
+    r"(?:(\d{4})年)?(\d{1,2})月(\d{1,2})日(?:(\d{1,2})[:：](\d{2})|(?:版本更新|维护更新|更新维护)后)"
 )
 
 
@@ -146,4 +146,5 @@ def merge_cn_releases(catalog: list[dict], releases: list[dict]) -> list[dict]:
             merged.append(entry)
             by_name[key] = entry
         by_name[key]["cn_notice"] = r["notice"]
+        by_name[key]["cn_released_at"] = r["start"]
     return merged

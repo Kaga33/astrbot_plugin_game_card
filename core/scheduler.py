@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -191,6 +191,7 @@ class UpdateScheduler:
         char_name: str,
         *,
         require_ready: bool,
+        expected_revision: str = "",
     ) -> ReadyPushItem | None:
         game_paths = self.paths.for_game(adapter.game_id)
         sname = safe_filename(char_name)
@@ -212,6 +213,10 @@ class UpdateScheduler:
             if (has_profile_mismatch(adapter.game_id, char_json, file_stem=sname)
                     or not (char_json.get("character") or {}).get("name")):
                 recheck_later(["profile_mismatch"])
+                return None
+            revision = str((char_json.get("meta") or {}).get("catalog_update_at") or "")
+            if expected_revision and revision != expected_revision:
+                recheck_later(["catalog_revision"])
                 return None
             readiness = adapter.check_guide_readiness(char_json)
             blocked = _block_push(adapter, char_json)
@@ -239,7 +244,8 @@ class UpdateScheduler:
         self, adapter: BaseGameAdapter, *, require_ready: bool = True,
         entries: Sequence[CatalogEntry] | None = None,
     ) -> list[ReadyPushItem]:
-        current = ({(str(e.entry_id or e.name).strip(), normalize_key(e.name)) for e in entries}
+        current = ({(str(e.entry_id or e.name).strip(), normalize_key(e.name)): e.update_at
+                    for e in entries if not e.is_preview}
                    if entries is not None else None)
         items: list[ReadyPushItem] = []
         for rec in self.push_state.get_pending_ready_items(adapter.game_id):
@@ -253,6 +259,7 @@ class UpdateScheduler:
                 eid,
                 cname,
                 require_ready=require_ready,
+                expected_revision=current[(eid, normalize_key(cname))] if current is not None else "",
             )
             if item is not None:
                 items.append(item)
@@ -295,12 +302,26 @@ class UpdateScheduler:
             )
         with _CATALOG_WRITE_LOCK:
             _update_catalog_cache(self.paths.catalog_cache_path, adapter.game_id, entries, ts=ts)
+        preview_reviewed = True
+        review = getattr(adapter, "probe_previews", None)
+        candidates = self.push_state.preview_candidates(adapter.game_id, entries) if review else []
+        if candidates:
+            try:
+                previews = review(candidates, now=dt_now, proxy=proxy)
+                checked = {e.entry_id for e in candidates}
+                entries = [replace(e, is_preview=e.entry_id in previews) if e.entry_id in checked else e
+                           for e in entries]
+            except RuntimeError:
+                # 辅助来源不可用时正常建基线，在下一轮重试核对，绝不靠图标推测。
+                preview_reviewed = False
         diff = self.push_state.diff_catalog(
             adapter.game_id,
             entries,
             now=dt_now,
             watch_ttl_days=watch_ttl_days,
             max_new_per_cycle=max_new_per_cycle,
+            preview_reviewed=preview_reviewed,
+            review_schedule=getattr(adapter, "review_schedule", None),
         )
 
         # 首次初始化：基线静默完成，绝不启动阶段二或推送老角色
@@ -325,8 +346,7 @@ class UpdateScheduler:
         # 新增、复查和重启遗留的待发卡共享本轮额度。避免几个正常批次合并后
         # 误触异常积压保护，未轮到的角色保持 watching，下一轮再查。
         if max_new_per_cycle > 0:
-            pending = len(self.push_state.get_pending_ready_items(adapter.game_id))
-            push_targets = push_targets[:max(0, max_new_per_cycle - pending)]
+            push_targets = push_targets[:max(0, max_new_per_cycle - diff.current_ready_count)]
         for e in raw_silent_updates:
             if e.name and e.name not in seen_names:
                 seen_names.add(e.name)
@@ -353,6 +373,7 @@ class UpdateScheduler:
             extra_suppressed = self.push_state.sanitize_ready_backlog(
                 adapter.game_id,
                 max_ready=max_new_per_cycle,
+                catalog=entries,
                 now=dt_now,
             )
             return GameCheckReport(
@@ -445,6 +466,7 @@ class UpdateScheduler:
         extra_suppressed = self.push_state.sanitize_ready_backlog(
             adapter.game_id,
             max_ready=plan.max_new_per_cycle,
+            catalog=plan.entries,
             now=plan.dt_now,
         )
         ready_items = self._collect_pending_ready(adapter, require_ready=plan.push_readiness_required, entries=plan.entries)

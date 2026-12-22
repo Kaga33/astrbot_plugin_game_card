@@ -18,7 +18,7 @@
     "default": 240
   },
   "enable_push": {
-    "description": "是否向已订阅会话自动推送新就绪角色的高清一图流长图",
+    "description": "向已订阅会话推送新角色攻略卡。失败的会话独立重试，含首次最多 3 次。关闭时跳过已就绪的卡片，重新开启不补发。用 /card subs 查看当前会话的发送结果。",
     "type": "bool",
     "default": true
   },

@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,39 @@ from pathlib import Path
 
 from core import discover_adapters, get_project_version
 from core.paths import ROOT_DIR
+
+
+_RUNTIME_AT_ROOT = ("chars", "cards", "kb_docs", "output", "help_cache", "games")
+
+
+def _local_only(path: Path) -> bool:
+    parts = tuple(part.casefold() for part in path.parts)
+    if parts and parts[0] in _RUNTIME_AT_ROOT:
+        return True
+    if any(p in {".git", ".oil-ui", ".antigravityignore", "__pycache__", ".pytest_cache",
+                 ".venv", "venv"} for p in parts):
+        return True
+    return parts[:2] in {
+        ("data", "plugin_data"), ("data", "chars"), ("data", "temp"), ("data", "cmd_config.json"),
+        ("data", "sample_char.json"), ("data", "t2i_templates"), ("assets", "chars"), ("assets", "shared"),
+    }
+
+
+def _source_files(root: Path):
+    """扫描源码和新增文件。先排除本地目录再递归，兼容解压后没有 Git 的副本。"""
+    def visit(folder):
+        for path in folder.iterdir():
+            if _local_only(path.relative_to(root)):
+                continue
+            info = path.lstat()
+            if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise AssertionError(f"发布检查不跟随链接或重解析点 {path}")
+            if stat.S_ISDIR(info.st_mode):
+                yield from visit(path)
+            elif stat.S_ISREG(info.st_mode):
+                yield path
+
+    yield from visit(root)
 
 
 class TestPhase6ReleaseChecks(unittest.TestCase):
@@ -67,26 +101,36 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
         secret_pat = re.compile(r'(?:api[_-]?key|secret|token|cookie|password)\s*[:=]\s*["\'][^"\']{8,}', re.I)
 
         if (ROOT_DIR / ".git").exists():
-            tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT_DIR).decode().split("\0")
-            self.assertFalse(any(x.startswith((".oil-ui/", ".antigravityignore", "data/plugin_data/"))
-                                 for x in tracked))
+            tracked = subprocess.check_output(["git", "ls-files", "-z"], cwd=ROOT_DIR, timeout=15).decode().split("\0")
+            self.assertEqual([x for x in tracked if x and _local_only(Path(x))], [])
         self_path = Path(__file__).resolve()
-        for p in ROOT_DIR.rglob("*"):
-            if any(part in {".git", ".oil-ui", "__pycache__", ".pytest_cache"} for part in p.parts):
-                continue
+        for p in _source_files(ROOT_DIR):
             if p.resolve() == self_path:
                 continue
-            if p.is_file() and p.suffix.lower() in {".py", ".json", ".yaml", ".yml", ".md", ".html", ".txt"}:
+            if p.suffix.lower() in {".py", ".json", ".yaml", ".yml", ".md", ".html", ".txt"}:
                 content = p.read_text(encoding="utf-8", errors="ignore")
                 self.assertIsNone(abs_path_pat.search(content), f"发现硬编码本机路径: {p}")
                 self.assertIsNone(secret_pat.search(content), f"发现疑似硬编码凭据: {p}")
 
         # 插件源码目录下不得残留运行时持久化目录
-        for forbidden_dir in ("chars", "cards", "kb_docs", "output", "help_cache", "games"):
+        for forbidden_dir in _RUNTIME_AT_ROOT:
             self.assertFalse(
                 (ROOT_DIR / forbidden_dir).exists(),
                 f"插件源码根目录不应包含运行时目录: {forbidden_dir}",
             )
+
+    def test_scan_excludes_runtime_files_but_keeps_new_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            kept = {"core/new.py", "data/guides/test/资料.json", "tests/new_test.py"}
+            excluded = {"data/plugin_data/plugin/chars/角色.json", "data/chars/旧档案.json", "chars/旧档案.json",
+                        "assets/shared/test.py", ".venv/Lib/dependency.py", "data/cmd_config.json"}
+            for name in kept | excluded:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.touch()
+            self.assertEqual({p.relative_to(root).as_posix() for p in _source_files(root)}, kept)
+            self.assertTrue(all(_local_only(Path(name)) for name in excluded))
 
     def test_readme_assets_and_links_exist(self) -> None:
         readme_text = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
@@ -112,8 +156,8 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             self.assertTrue(img_path.is_file() and img_path.stat().st_size > 0, f"预览图缺失: {img_rel}")
 
     def test_no_stdlib_logging_imports(self) -> None:
-        for py_file in ROOT_DIR.rglob("*.py"):
-            if any(part in {".git", ".oil-ui", "__pycache__", ".pytest_cache"} for part in py_file.parts):
+        for py_file in _source_files(ROOT_DIR):
+            if py_file.suffix.lower() != ".py":
                 continue
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
@@ -206,9 +250,11 @@ for adapter in adapters:
     ), adapter.__class__.__module__
 """
         res = subprocess.run(
-            [sys.executable, "-c", script, str(ROOT_DIR)],
+            [sys.executable, "-I", "-B", "-X", "utf8", "-c", script, str(ROOT_DIR)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            timeout=30,
             check=False,
         )
         self.assertEqual(res.returncode, 0, f"子进程失败:\nSTDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}")

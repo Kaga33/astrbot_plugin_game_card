@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 
-from core.dict_cache import card_regressions, compute_url_hash
+from core.dict_cache import card_regressions, compute_url_hash, load_url_manifest, save_url_manifest
 from core.games.nte import adapter, sources
 from core.games.nte.adapter import NteAdapter, is_nte_char_missing_data
 from core.games.nte.profile import NteProfiles, parse_profile
@@ -324,6 +324,54 @@ class TestNteProfile(unittest.TestCase):
             self.assertEqual(manifest[rel], compute_url_hash(expected))
             self.assertEqual((self.paths.data_dir / rel).read_text(encoding="utf-8"), expected)
 
+    def test_legacy_portrait_without_current_alternate_and_untracked_avatar(self):
+        from PIL import Image
+
+        primary = "https://example.org/n_full.webp"
+        small = "https://example.org/n_small.webp"
+        p = {"character": {"fullImage": primary, "thumbnailUrl": small}}
+        portrait = "assets/chars/残虹/portrait.png"
+        avatar = "assets/chars/残虹/avatar.png"
+        for rel in (portrait, avatar):
+            path = self.paths.data_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (30, 60)).save(path)
+        old_avatar = (self.paths.data_dir / avatar).read_bytes()
+        # 旧版曾把头像用作备用立绘，新版详情里可能已没有这个回退选项。
+        manifest = {portrait: compute_url_hash(primary)}
+        attempts = []
+        failed = set()
+        available = set()
+
+        def download(url, dest, **kwargs):
+            attempts.append((url, kwargs["force"]))
+            if url not in available:
+                return False
+            dest.write_text(url, encoding="utf-8")
+            return True
+
+        def assemble():
+            return sources.assemble_nte_character(
+                {"name": "残虹"}, {}, {}, p, {}, sources.load_i18n_terms(),
+                game_paths=self.paths, url_manifest=manifest, failed_urls=failed,
+            )[0]["character"]
+
+        with patch.object(sources, "_download_image_png", side_effect=download):
+            self.assertEqual(assemble()["avatar_local"], avatar)
+            self.assertEqual(assemble()["portrait_local"], portrait)
+            self.assertCountEqual(attempts, [(primary, True), (small, True)])
+            self.assertEqual(manifest, {portrait: compute_url_hash(primary)})
+            self.assertEqual((self.paths.data_dir / avatar).read_bytes(), old_avatar)
+            failed.clear()
+            attempts.clear()
+            available.update((primary, small))
+            assemble()
+            assemble()
+            self.assertCountEqual(attempts, [(primary, True), (small, True)])
+            for rel, url in ((portrait, primary), (avatar, small)):
+                self.assertEqual(manifest[rel], compute_url_hash(url))
+                self.assertEqual((self.paths.data_dir / rel).read_text(encoding="utf-8"), url)
+
     def test_alternate_image_uses_its_own_fingerprint_and_retries_primary(self):
         profile = self.parse()
         entry = {"name": "残虹"}
@@ -415,6 +463,9 @@ class TestNteProfile(unittest.TestCase):
             "skillPriority": [{"priority": "Ultimate > Basic = Skill > Support Skill"}],
             "arcRecs": [{"arc": "Fluff of Finesse", "percentage": "75", "dupes": "1"},
                         {"arc": "Contemplative Cat", "percentage": "85", "dupes": "5"}],
+            "global_arcs": [{"name": "Contemplative Cat", "id": 13}],
+            "setRecs": [{"set": "Thea's Night Tavern"}],
+            "global_sets": [{"name": "Thea's Night Tavern", "id": 15}],
             "statsRecs": [{"name": "SubDPS", "console_main": "ATK %"},
                           {"name": "Default", "console_main": "Crit Rate = Crit DMG > ATK %"}],
             "teams": [{"slot_1": "zankou", "slot_2": "haniel", "slot_3": "iroi", "slot_4": "sakiri"}],
@@ -437,6 +488,20 @@ class TestNteProfile(unittest.TestCase):
             download.reset_mock()
             assemble()
             download.assert_not_called()
+            # 还原只有 URL 指纹的旧清单。技能、背景、材料等不受旧版回退问题影响。
+            path = self.paths.assets_dir / ".url_manifest.json"
+            legacy = {k: v for k, v in load_url_manifest(path).items() if k.startswith("assets/")}
+            save_url_manifest(path, legacy)
+            assemble()
+            ch = card["character"]
+            expected = {ch["portrait_local"], ch["avatar_local"], ch["element_icon_local"],
+                        card["arcs"]["items"][0]["icon_local"], card["cartridges"]["sets"][0]["icon_local"]}
+            expected.update(m["avatar_local"] for team in card["teams"]["items"] for m in team["members"])
+            self.assertCountEqual(
+                [call.args[1].relative_to(self.paths.data_dir).as_posix() for call in download.call_args_list],
+                expected,
+            )
+            download.reset_mock()
             profile["skills"]["Ultimate"]["icon_url"] += "1"
             assemble()
             self.assertEqual(download.call_count, 1)

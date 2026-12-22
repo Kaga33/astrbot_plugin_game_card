@@ -28,7 +28,7 @@ from ...quality import evaluate_card_quality, has_profile_mismatch
 HOME_URL = "https://wiki.kurobbs.com/mc/home"
 CATALOGUE_API_URL = "https://api.kurobbs.com/wiki/core/catalogue/item/getPage"
 SCHEMA_VERSION = 2
-WW_SOURCE_REVISION = 1
+WW_SOURCE_REVISION = 2
 
 ELEMENT_KEY_MAP = {
     "衍射": "spectro",
@@ -471,6 +471,89 @@ def find_module(entry: dict[str, Any], keyword: str) -> dict[str, Any] | None:
     return None
 
 
+def _echo_links(html: str) -> list[str]:
+    return list(dict.fromkeys(re.findall(
+        r"""href=["']https?://wiki\.kurobbs\.com/mc/item/(\d+)["']""", html or "",
+    )))
+
+
+def _echo_skill_note(html: str) -> str:
+    """只取首档说明，保留首位装配或接续延奏等增益条件。"""
+    parts = []
+    for line in clean_html_text(html).splitlines():
+        if parts and ("★" in line or "冷却时间" in line):
+            break
+        if not parts:
+            if re.search(r"(?:使用|短按|长按)\s*声骸技能|首位装配", line):
+                parts.append(line)
+        elif any(key in line for key in ("首位装配", "延奏技能", "最后一段命中")):
+            parts.append(line)
+            break
+    note = " ".join(parts)
+    return note[:158] + "…" if len(note) > 160 else note
+
+
+def _echo_options(
+    context, page, cache: dict[str, dict[str, Any]], paths: GameRuntimePaths,
+    overview: str, tab: str, set_name: str,
+) -> tuple[list[dict[str, Any]], bool]:
+    """逐套读取专题行和分页。声骸详情须反向链接到同名合鸣条目。"""
+    links = []
+    if set_name:
+        for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", overview, flags=re.S):
+            cells = re.findall(r"<td\b[^>]*>(.*?)</td>", row, flags=re.S)
+            if len(cells) >= 2 and normalize_key(clean_html_text(cells[0])) == normalize_key(set_name):
+                links.extend(_echo_links(row))
+    else:
+        links.extend(_echo_links(overview))
+    links.extend(_echo_links(tab))
+    set_ids = set()
+    candidates = []
+    partial = False
+    for eid in dict.fromkeys(links):
+        entry = fetch_entry_cached(page, eid, cache)
+        if not entry:
+            partial = True
+            continue
+        title = entry["name"]
+        if title.endswith("（合鸣）"):
+            if normalize_key(title.removesuffix("（合鸣）")) == normalize_key(set_name):
+                set_ids.add(eid)
+            continue
+        info = find_component(entry, title="声骸信息")
+        skill = find_component(entry, title="声骸技能")
+        if info or skill:
+            candidates.append((entry, info or {}, skill or {}))
+            if not set_name:
+                break
+        elif title.endswith("（声骸）"):
+            partial = True
+
+    options = []
+    for entry, info, skill in candidates:
+        html = info.get("content") or ""
+        if set_name:
+            backrefs = {eid for row in re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, flags=re.S)
+                        if "合鸣效果" in clean_html_text(row) for eid in _echo_links(row)}
+            if len(set_ids) != 1 or not set_ids.intersection(backrefs):
+                partial = True
+                continue
+        text = clean_html_text(html)
+        cost = re.search(r"「?COST」?\s*(\d)", text)
+        tier = re.search(r"声骸等级\s*(\S+)", text)
+        tabs = (find_component(entry, title="声骸展示") or {}).get("tabs") or []
+        image = re.search(r"""<img[^>]*src=["']([^"']+)["']""", tabs[0].get("content") or "") if tabs else None
+        icon, _ = download_shared(context, image.group(1) if image else "", "echo", runtime_paths=paths)
+        options.append({
+            "name": entry["name"].removesuffix("（声骸）"),
+            "cost": int(cost.group(1)) if cost else "",
+            "tier": tier.group(1) if tier else "",
+            "note": _echo_skill_note(skill.get("content") or ""),
+            "icon_local": icon,
+        })
+    return options, partial
+
+
 def parse_kv_rows(html: str) -> list[tuple[str, str]]:
     rows = []
     for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, flags=re.S):
@@ -674,6 +757,14 @@ def guide_gaps(data: dict[str, Any]) -> list[str]:
     echoes = d.get("echoes") or {}
     if not (echoes.get("sets") or (echoes.get("main_echo") or {}).get("name") or echoes.get("main_stats")):
         missing.append("echoes")
+    meta = d.get("meta") or {}
+    sets = echoes.get("sets") or []
+    if meta.get("ww_echoes_partial") or (
+        len(sets) > 1 and not meta.get("overrides_applied")
+        and (meta.get("ww_source_revision") in (None, 1)
+             or any("main_echoes" not in item for item in sets))
+    ):
+        missing.append("main_echoes")
     teams = d.get("teams") or {}
     if not (any(len(team.get("members") or []) >= 2 for team in teams.get("items") or [])
             or (teams.get("general_note") or "").strip()):
@@ -1006,18 +1097,17 @@ def parse_character_bundle(
     er_m = re.search(r"(?:推荐效率|共鸣效率(?:必须|推荐|建议)?(?:达到|需达|≥|>=)?)\s*(\d+%(?:以上)?|≥?\d+%)", sub_stats_raw)
 
     echo_sets = []
-    for tab in echo_tabs[1:3]:
+    set_tabs = [tab for tab in echo_tabs[1:3] if tab.get("title")]
+    for tab in set_tabs:
         t_html = tab.get("content") or ""
         t_lines = clean_html_text(t_html).splitlines()
-        set_name = tab.get("title") or ""
-        if not set_name:
-            continue
+        set_name = tab["title"]
         two_pc = next((ln.split("：", 1)[-1].strip() for ln in t_lines if "二件套" in ln), "")
         five_line = next((ln for ln in t_lines if "五件套" in ln or "三件套" in ln), "")
         main_pc_label = "3件套" if "三件套" in five_line else ("5件套" if five_line else "")
         five_pc = re.split(r"[：:]", five_line, maxsplit=1)[-1].strip() if five_line else ""
-        if len(five_pc) > 95:
-            five_pc = five_pc[:93] + "…"
+        if len(five_pc) > 160:
+            five_pc = five_pc[:158] + "…"
         imgs = re.findall(r'<img[^>]*src=["\']([^"\']+)["\']', t_html)
         icon_local, _ = download_shared(context, imgs[0], "eset", runtime_paths=paths) if imgs else ("", None)
         echo_sets.append(
@@ -1031,45 +1121,21 @@ def parse_character_bundle(
             }
         )
 
-    all_echo_links = []
-    for raw_h in (echo_tab0_html, echo_tabs[1].get("content", "") if len(echo_tabs) > 1 else ""):
-        for eid in re.findall(r'href="https?://wiki\.kurobbs\.com/mc/item/(\d+)"', raw_h or ""):
-            if eid not in all_echo_links:
-                all_echo_links.append(eid)
-
-    main_echo: dict[str, Any] = {"name": "", "cost": "", "tier": "", "note": "", "icon_local": ""}
-    for eid in all_echo_links:
-        echo_sub = fetch_entry_cached(page, eid, entry_cache)
-        if not echo_sub:
-            continue
-        raw_ename = echo_sub.get("name", "")
-        e_info_cp = find_component(echo_sub, title="声骸信息")
-        e_skill_cp = find_component(echo_sub, title="声骸技能")
-        if "（合鸣）" in raw_ename or (not e_info_cp and not e_skill_cp):
-            continue
-        e_name = re.sub(r"（声骸）$", "", raw_ename)
-        e_info_txt = clean_html_text((e_info_cp or {}).get("content") or "")
-        e_cost_m = re.search(r"「?COST」?\s*(\d)", e_info_txt)
-        e_tier_m = re.search(r"声骸等级\s*(\S+)", e_info_txt)
-        e_skill_lines = clean_html_text((e_skill_cp or {}).get("content") or "").splitlines()
-        e_desc = next((ln for ln in e_skill_lines if "首位装配" in ln or "使用声骸技能" in ln), "")
-        if len(e_desc) > 95:
-            e_desc = e_desc[:93] + "…"
-        show_cp = find_component(echo_sub, title="声骸展示") or {}
-        e_img_url = ""
-        if show_cp.get("tabs"):
-            im = re.search(r'<img[^>]*src=["\']([^"\']+)["\']', show_cp["tabs"][0].get("content") or "")
-            if im:
-                e_img_url = im.group(1)
-        e_icon_local, _ = download_shared(context, e_img_url, "echo", runtime_paths=paths)
-        main_echo = {
-            "name": e_name,
-            "cost": int(e_cost_m.group(1)) if e_cost_m else "",
-            "tier": e_tier_m.group(1) if e_tier_m else "",
-            "note": e_desc,
-            "icon_local": e_icon_local,
-        }
-        break
+    # 旧结构只存一只主声骸。多套装按各自的来源展示，保留首项兼容旧读取器。
+    partial_echoes = False
+    main_echo = {"name": "", "cost": "", "tier": "", "note": "", "icon_local": ""}
+    for item, tab in zip(echo_sets, set_tabs):
+        options, partial = _echo_options(
+            context, page, entry_cache, paths, echo_tab0_html or "", tab.get("content") or "", item["name"],
+        )
+        item["main_echoes"] = options
+        partial_echoes |= partial
+        if options and not main_echo["name"]:
+            main_echo = options[0]
+    if not echo_sets:
+        options, _ = _echo_options(context, page, entry_cache, paths, echo_tab0_html or "", "", "")
+        if options:
+            main_echo = options[0]
 
     gauges = []
     if er_m:
@@ -1227,6 +1293,8 @@ def parse_character_bundle(
         },
     }
 
+    if partial_echoes:
+        char_json["meta"]["ww_echoes_partial"] = True
     char_json["meta"]["guide_pending"] = has_profile_gaps(char_json)
 
     # 8. Clean Markdown for KB
@@ -1237,9 +1305,9 @@ def parse_character_bundle(
         "## 基础档案",
         *([f"- **星级**：{rarity}★"] if rarity else []),
         *([f"- **属性**：{element}"] if element else []),
-        f"- **武器类型**：{weapon_type}",
-        f"- **身份/所属**：{char_json['character']['title']}",
-        f"- **定位标签**：{' / '.join(role_tags)}",
+        *([f"- **武器类型**：{weapon_type}"] if weapon_type else []),
+        *([f"- **身份/所属**：{char_json['character']['title']}"] if char_json["character"]["title"] else []),
+        *([f"- **定位标签**：{' / '.join(role_tags)}"] if role_tags else []),
     ]
     if other_kv.get("实装版本"):
         md_lines.append(f"- **实装版本**：{other_kv['实装版本']}")

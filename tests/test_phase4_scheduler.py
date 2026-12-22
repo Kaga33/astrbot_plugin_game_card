@@ -442,13 +442,17 @@ class TestPhase4Scheduler(unittest.TestCase):
             self.assertEqual(synced_calls, [("endfield", ["佩丽卡"])])
             self.assertEqual(rep6.ready_items, [])
 
-            # 7. watching 超过 14 天 TTL 自动过期停止复检
+            # 7. 超过 14 天转入低频复查，超过 90 天才停止。
             synced_calls.clear()
             ef.catalog.append(CatalogEntry(entry_id="3", name="新观察角色", update_at="v1"))
             ef.ready_map["新观察角色"] = (False, ["teams"])
             sched.run_cycle(now=t0 + timedelta(days=1))
             synced_calls.clear()
-            rep_expired = sched.run_cycle(now=t0 + timedelta(days=16), watch_ttl_days=14)
+            self.assertFalse(sched.run_cycle(now=t0 + timedelta(days=16)).ready_items)
+            self.assertEqual(synced_calls, [("endfield", ["新观察角色"])])
+            synced_calls.clear()
+            self.assertFalse(sched.run_cycle(now=t0 + timedelta(days=16, hours=4)).ready_items)
+            rep_expired = sched.run_cycle(now=t0 + timedelta(days=92), watch_ttl_days=14)
             self.assertEqual(synced_calls, [])
             self.assertEqual(state.get_game_summary("endfield")["counts"]["expired"], 1)
             self.assertEqual(rep_expired.ready_items, [])
@@ -457,7 +461,7 @@ class TestPhase4Scheduler(unittest.TestCase):
             ef.catalog.append(CatalogEntry(entry_id="4", name="宽松模式角色", update_at="v1"))
             ef.ready_map["宽松模式角色"] = (False, ["gear"])
             rep_loose = sched.run_cycle(
-                now=t0 + timedelta(days=17),
+                now=t0 + timedelta(days=93),
                 push_readiness_required=False,
             )
             self.assertEqual([x.char_name for x in rep_loose.ready_items], ["宽松模式角色"])
@@ -586,9 +590,9 @@ class TestPhase4Scheduler(unittest.TestCase):
                     self.assertIn("莱万汀", ctx.sent[0][1].texts[0])
                     self.assertEqual(len(ctx.sent[0][1].images), 1)
 
-                    # 再次巡检不应重复推送
+                    # 仅重试失败会话，不重复发送到已成功的群。
                     patrol_res2 = _step_coro(plugin.run_patrol_once(scheduler=sched))
-                    self.assertEqual(patrol_res2["ready"], 0)
+                    self.assertEqual(patrol_res2["ready"], 1)
                     self.assertEqual(patrol_res2["pushed"], 0)
                     self.assertEqual(len(ctx.sent), 1)
 

@@ -6,6 +6,9 @@ import json
 import random
 import time
 import urllib.request
+from collections.abc import Sequence
+from datetime import datetime, timedelta, timezone
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -32,9 +35,12 @@ from .parser import (
     HOME_URL,
     SCHEMA_VERSION,
     SKILL_ATTR_MAP,
+    _check_character_entry,
+    _success,
     catalogue_page,
     fetch_api_on_goto,
     fetch_catalogue_records,
+    find_topic_id,
     guide_gaps,
     has_profile_gaps,
     is_char_missing_data,
@@ -48,6 +54,37 @@ _DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+_WIKI_HEADERS = {
+    "User-Agent": _DEFAULT_UA,
+    "wiki_type": "9",
+    "source": "h5",
+    "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
+    "Referer": "https://wiki.kurobbs.com/",
+}
+_CN_TIME = timezone(timedelta(hours=8))
+
+
+def _wiki_opener(proxy: str | None):
+    if proxy:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy}))
+    return urllib.request.build_opener()
+
+
+def _active_teaser(entry: CatalogEntry, now_cn: datetime) -> bool:
+    """预告图标在专题上线后可能保留，只用来缩小核对范围。"""
+    try:
+        raw = entry.raw
+        content = raw["content"]
+        if (raw.get("invalid") or not entry.entry_id.isascii() or not entry.entry_id.isdigit()
+                or str(raw["entryId"]) != entry.entry_id or str(content["linkConfig"]["entryId"]) != entry.entry_id
+                or content.get("title") != entry.name or content.get("showTeaserIcon") is not True
+                or content.get("showTeaserIconNum") not in (1, 2)):
+            return False
+        start, end = (datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CN_TIME)
+                      for t in content["teaserDateRange"])
+        return start <= now_cn < end
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return False
 
 
 class WutheringWavesAdapter(BaseGameAdapter):
@@ -60,6 +97,11 @@ class WutheringWavesAdapter(BaseGameAdapter):
     icon_filename: ClassVar[str] = "wuthering_waves.png"
     default_theme_rgb: ClassVar[str] = "243, 210, 107"
     schema_version: ClassVar[int] = SCHEMA_VERSION
+    # 国服首期唤取计划只约束最早复查时间。复刻不录入，改期时保留原始身份。
+    review_schedule: ClassVar[dict[tuple[str, str], str]] = {
+        # https://www.taptap.cn/moment/883417318233736070 第四张图，第二阶段角色活动唤取。
+        ("1575575456906248192", "露希尔"): "2027-01-14T10:00:00+08:00",
+    }
 
     def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
         return needs_recommendation_review(char_json)
@@ -95,20 +137,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
         max_pages: int = 50,
     ) -> list[CatalogEntry]:
         """阶段一：纯 HTTP 请求库街区目录接口，无需启动浏览器。"""
-        opener = (
-            urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-            )
-            if proxy
-            else urllib.request.build_opener()
-        )
-        headers = {
-            "User-Agent": _DEFAULT_UA,
-            "wiki_type": "9",
-            "source": "h5",
-            "content-type": "application/x-www-form-urlencoded;charset=UTF-8",
-            "Referer": "https://wiki.kurobbs.com/",
-        }
+        opener = _wiki_opener(proxy)
 
         entries: list[CatalogEntry] = []
         seen_ids: dict[str, str] = {}
@@ -122,7 +151,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
             req = urllib.request.Request(
                 CATALOGUE_API_URL,
                 data=body,
-                headers=headers,
+                headers=_WIKI_HEADERS,
                 method="POST",
             )
             with opener.open(req, timeout=timeout) as resp:
@@ -156,6 +185,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                         element=SKILL_ATTR_MAP.get(str(rc.get("skillAttr") or ""), ""),
                         icon_url=str(rc.get("contentUrl") or ""),
                         raw=rec,
+                        review_after=self.review_schedule.get((eid, name), ""),
                     )
                 )
 
@@ -168,6 +198,50 @@ class WutheringWavesAdapter(BaseGameAdapter):
         if not entries:
             raise RuntimeError("库街区鸣潮角色目录返回为空，中止本轮探测")
         return entries
+
+    def probe_previews(
+        self, entries: Sequence[CatalogEntry], *, now: datetime, proxy: str | None = None,
+    ) -> set[str]:
+        """核对攻略目录和至多两个前瞻档案。来源故障交给后续巡检补查。"""
+        now_cn = now.astimezone(_CN_TIME)
+        candidates = [e for e in entries if _active_teaser(e, now_cn)]
+        if not candidates or len(candidates) > 2:
+            return set()
+
+        def read(endpoint: str, data: bytes = b"") -> dict[str, Any]:
+            req = urllib.request.Request(
+                f"https://api.kurobbs.com/wiki/core/catalogue/{endpoint}", data=data, headers=_WIKI_HEADERS,
+            )
+            with opener.open(req, timeout=5) as resp:
+                payload = json.load(resp)
+            if not _success(payload) or payload.get("success") is not True:
+                raise ValueError("库街区预告核对失败")
+            return payload["data"]
+
+        try:
+            opener = _wiki_opener(proxy)
+            tree = read("config/getTree")
+            guides, = [
+                section["children"] for group in tree["children"] for section in group.get("children") or []
+                if section.get("name") == "角色攻略"
+            ]
+            names = {normalize_key(row["name"]) for row in guides if row.get("id")}
+            # 沿用阶段二共鸣者目录的最低规模，避免将空树、截断或异常重复当作缺专题。
+            if len(names) < 50 or len(names) != len(guides) or "" in names:
+                raise ValueError("角色攻略目录不完整")
+
+            previews: set[str] = set()
+            for entry in candidates:
+                if normalize_key(entry.name) in names:
+                    continue
+                detail = read("item/getEntryDetail", f"id={entry.entry_id}".encode("ascii"))
+                _check_character_entry(detail, entry.entry_id, entry.name)
+                if (detail["orgFullName"].split(">")[-1].strip() == "共鸣者前瞻"
+                        and not find_topic_id(None, detail, entry.name, entry.entry_id, {})):
+                    previews.add(entry.entry_id)
+            return previews
+        except (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise RuntimeError("库街区前瞻档案或专题暂时无法核实") from exc
 
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         missing = guide_gaps(char_json)

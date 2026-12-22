@@ -103,6 +103,18 @@ class TestNteDomestic(unittest.TestCase):
                          released_characters(ARTICLE, NOTICE, NOW))
         self.assertEqual(http.call_count, 3)
 
+    def test_january_board_after_update_maintenance_needs_matching_end_time(self):
+        # 合成未来维护公告。前瞻长图只给出日期，测试里的维护时分不代表实际开服时间。
+        article = (ARTICLE.replace("2026年12月17日", "2027年1月7日")
+                   .replace("12月17日版本更新后", "1月7日更新维护后")
+                   .replace("妮夏", "绘莉").replace("1月7日05:59", "1月28日05:59"))
+        start = datetime(2027, 1, 7, 3, tzinfo=timezone.utc)
+        url = NOTICE.replace("20261216", "20270106")
+        self.assertFalse(released_characters(article, url, start - timedelta(seconds=1)))
+        self.assertFalse(released_characters(article, url, start, delayed=True))
+        self.assertFalse(released_characters(article.replace("维护时间", "未知时间"), url, start))
+        self.assertEqual([r["name"] for r in released_characters(article, url, start)], ["绘莉"])
+
     def test_only_verified_releases_persist_and_no_network_on_other_hosts(self):
         http = Mock(side_effect=lambda url, **kw: {NEWS + "index.html": INDEX, NOTICE: ARTICLE}[url])
         args = dict(proxy=None, cache=self.cache / "cn_releases.json", now=NOW, timeout=1)
@@ -115,6 +127,7 @@ class TestNteDomestic(unittest.TestCase):
         self.assertFalse(fetch_cn_releases(http, **{**args, "now": NOW - timedelta(minutes=1)}))
         merged = merge_cn_releases([{"entry_id": "871", "name": "妮夏", "update_at": "old"}], entries)
         self.assertEqual([(i["entry_id"], i["update_at"]) for i in merged], [("871", "old")])
+        self.assertEqual(merged[0]["cn_released_at"], entries[0]["start"])
 
     def test_catalog_has_cn_release_not_an_upcoming_link_or_future_story_character(self):
         links = sources.parse_prydwen_nte_catalog('<a href="/neverness-to-everness/characters/ellie">Ellie</a>')
@@ -131,6 +144,7 @@ class TestNteDomestic(unittest.TestCase):
         ):
             entries = self.game.probe_catalog()
         self.assertEqual([(e.entry_id, e.name) for e in entries], [("残虹", "残虹"), ("cn:妮夏", "妮夏")])
+        self.assertEqual(entries[1].released_at, released_characters(ARTICLE, NOTICE, NOW)[0]["start"])
         profile.assert_not_called()
 
     def test_station_identity_complete_cost_tables_and_no_duplicated_art(self):

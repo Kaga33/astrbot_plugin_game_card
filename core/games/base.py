@@ -38,9 +38,17 @@ _PROFILE_REPAIR_LOCK = threading.Lock()
 _PROFILE_BACKOFF: dict[Path, float] = {}
 
 
-def is_profile_query(name: str) -> bool:
+def is_profile_query(name: str, resolver: AliasResolver | None = None) -> bool:
     """限制自动补档的触发词，仍须按同一游戏的完整姓名复核目录。"""
-    if not name or len(name) > 20 or normalize_key(name) in GENERIC_QUERY_STOPWORDS:
+    if not name:
+        return False
+    if len(name) > 20:
+        # 只放行本游戏别名表完整收录的长英文标识，不能靠去标点或模糊匹配绕过限制。
+        if not resolver or len(name) > 64 or not name.isascii() or not name.replace("-", "").isalnum():
+            return False
+        canonical = resolver.exact.get(name) or resolver.lower.get(name.lower(), "")
+        return is_profile_query(canonical)
+    if normalize_key(name) in GENERIC_QUERY_STOPWORDS:
         return False
     return any(c.isalnum() for c in name) and not any(
         word in name for word in ("有没有", "怎么", "为什么", "什么", "哪里", "吗", "呢", "/", "\\", "..")
@@ -214,7 +222,7 @@ class BaseGameAdapter(ABC):
             png = gp.cards_dir / f"{hit.stem}.png"
             state = self.cached_card_state(gp, png)
             attempted = (state.repair_on_query and allow_online_sync and not force_render
-                         and is_profile_query(raw_name) and not png.is_symlink())
+                         and is_profile_query(raw_name, resolver) and not png.is_symlink())
             if attempted:
                 state = self._repair_cached_profile(gp, png, proxy=proxy, gate=profile_gate)
             if state.mismatched:
@@ -230,7 +238,7 @@ class BaseGameAdapter(ABC):
                         or self.cached_card_state(gp, png).mismatched):
                     raise
                 return name, png
-        if allow_online_sync and (force_sync or not force_render) and is_profile_query(raw_name):
+        if allow_online_sync and (force_sync or not force_render) and is_profile_query(raw_name, resolver):
             entries = unique_catalog_entries(self.probe_catalog(proxy=proxy))
             match = resolver.match_candidates(
                 raw_name, [e.name for e in entries if e.name],

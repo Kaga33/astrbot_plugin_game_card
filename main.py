@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover - test stub fallback
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 
 try:
+    from .core.subscriptions import MAX_PUSH_FAILURES
     from .core.sync_result import SyncSnapshot
     from .core.models import unique_catalog_entries
     from .core import (
@@ -64,6 +65,7 @@ try:
 except ImportError:
     if PLUGIN_DIR not in sys.path:
         sys.path.insert(0, PLUGIN_DIR)
+    from core.subscriptions import MAX_PUSH_FAILURES
     from core.sync_result import SyncSnapshot
     from core.models import unique_catalog_entries
     from core import (
@@ -135,7 +137,7 @@ def _build_multi_query_pattern(adapters: Sequence[Any] | None = None) -> re.Patt
     tokens.sort(key=len, reverse=True)
     alts = "|".join(re.escape(t) for t in tokens)
     return re.compile(
-        rf"({alts})\s*的?\s*([^，。！？,!?\n]{{1,20}}?)\s*的?\s*一图流",
+        rf"({alts})\s*的?\s*([a-z0-9-]{{21,64}}|[^，。！？,!?\n]{{1,20}}?)\s*的?\s*一图流",
         re.IGNORECASE,
     )
 
@@ -430,6 +432,7 @@ class GameCardPlugin(Star):
         self._multi_query_pattern = _build_multi_query_pattern(self.adapters)
 
         self._sync_lock = asyncio.Lock()
+        self._push_lock = asyncio.Lock()
         self._render_lock = asyncio.Lock()
         self._render_backoff: dict[tuple[str, str], float] = {}
         self._profile_repairs: dict[str, dict[str, None]] = {}
@@ -908,8 +911,10 @@ class GameCardPlugin(Star):
             return
 
         matched_name, cat_amb = catalog_name, []
-        if (not card_path and self.enable_on_demand_sync and game_id in self.enabled_games
-                and is_profile_query(raw_name)):
+        resolver = self.multi_resolver.get_resolver(game_id)
+        can_sync = (self.enable_on_demand_sync and game_id in self.enabled_games
+                    and is_profile_query(raw_name, resolver))
+        if not card_path and can_sync:
             if not matched_name:
                 matched_name, cat_amb = await self._lookup_catalog_entry_match(
                     game_id, raw_name, allow_prefix=True, allow_substring=allow_substring,
@@ -927,11 +932,7 @@ class GameCardPlugin(Star):
             png = self.paths.for_game(game_id).cards_dir / f"{local.stem}.png" if local.suffix.lower() == ".json" else local
             adapter = self._get_adapter(game_id)
             state = adapter.cached_card_state(self.paths.for_game(game_id), png) if adapter else None
-            repair = bool(
-                self.enable_on_demand_sync and game_id in self.enabled_games
-                and is_profile_query(raw_name) and not png.is_symlink()
-                and state and state.repair_on_query
-            )
+            repair = bool(can_sync and not png.is_symlink() and state and state.repair_on_query)
             announced = False
             if repair:
                 task, owner = self._profile_task(game_id, png)
@@ -968,7 +969,7 @@ class GameCardPlugin(Star):
             )
             return
 
-        if self.enable_on_demand_sync and is_profile_query(raw_name):
+        if can_sync and (not card_path or is_profile_query(raw_name, resolver)):
             if card_path and not matched_name:
                 matched_name, cat_amb = await self._lookup_catalog_entry_match(
                     game_id, raw_name, allow_prefix=False, allow_substring=False,
@@ -1096,48 +1097,51 @@ class GameCardPlugin(Star):
         return {"returncode": proc.returncode, "timed_out": False}
 
     async def _push_ready_items(self, ready_items: Sequence[ReadyPushItem]) -> int:
-        """向订阅了对应游戏的会话节流推送新就绪的一图流卡片。"""
-        sent_count = 0
-        for item in ready_items:
-            subscribers = self.sub_store.list_subscribers(item.game_id)
-            if not self.enable_push or not subscribers:
-                # 无订阅者或全局关闭推送时直接标为已推送，避免后续新建订阅时补推历史老角色
-                self.push_state.mark_pushed(item.game_id, item.entry_id)
-                continue
-
-            if not await self._refresh_cached_card(item.game_id, Path(item.card_path)):
-                logger.warning(f"[game_card] 角色资料不符，跳过推送 {item.game_id}/{item.char_name}")
-                continue
-            chain = _build_push_message_chain(item.summary_text, item.card_path)
-            item_sent = 0
-            for umo in subscribers:
-                try:
-                    await self.context.send_message(umo, chain)
-                    sent_count += 1
-                    item_sent += 1
-                except Exception as exc:
-                    logger.warning(f"[game_card] 推送 {item.char_name} 到 {umo} 失败: {exc}")
-                await asyncio.sleep(1.5)
-
-            if item_sent > 0:
-                self.push_state.mark_pushed(item.game_id, item.entry_id)
-            else:
-                fail_cnt, gave_up = self.push_state.record_push_failure(
-                    item.game_id,
-                    item.entry_id,
-                    max_retries=3,
+        """只重试本轮仍在订阅的失败会话。发消息不用同步锁。"""
+        async with self._push_lock:
+            plans = []
+            seen = set()
+            for item in ready_items:
+                key = (item.game_id, item.entry_id)
+                if key in seen:
+                    continue
+                seen.add(key)
+                targets = self.sub_store.subscribers_by_id(item.game_id)
+                pending = self.push_state.pending_deliveries(
+                    item.game_id, item.entry_id, list(targets), enabled=self.enable_push,
                 )
-                if gave_up:
-                    logger.warning(
-                        f"[game_card] {item.char_name} 向全部 {len(subscribers)} 个订阅会话推送均失败"
-                        f"（累计 {fail_cnt} 次），已停止重试并标为已推送"
+                if pending:
+                    plans.append((item, [(sid, targets[sid]) for sid in pending]))
+
+            sent_count = 0
+            for item, recipients in plans:
+                if not await self._refresh_cached_card(item.game_id, Path(item.card_path)):
+                    logger.warning(f"[game_card] 角色资料不符，跳过推送 {item.game_id}/{item.char_name}")
+                    continue
+                for sid, umo in recipients:
+                    # 等待渲染或消息节流期间可能发生退订，退订再订阅也不继承旧任务。
+                    if not self.enable_push or self.sub_store.subscription_id(umo, item.game_id) != sid:
+                        self.push_state.record_delivery(item.game_id, item.entry_id, sid, result="skipped")
+                        continue
+                    try:
+                        chain = _build_push_message_chain(item.summary_text, item.card_path)
+                        result = await self.context.send_message(umo, chain)
+                        sent = result is not False  # 兼容未提供返回值的宿主，False 表示平台未匹配。
+                    except Exception as exc:
+                        sent = False
+                        logger.warning(f"[game_card] 推送 {item.char_name} 失败 ({type(exc).__name__})")
+                    attempts = self.push_state.record_delivery(
+                        item.game_id, item.entry_id, sid, result="sent" if sent else "failed",
                     )
-                else:
-                    logger.warning(
-                        f"[game_card] {item.char_name} 向全部 {len(subscribers)} 个订阅会话推送均失败"
-                        f"（第 {fail_cnt}/3 次），将保留在就绪队列等待下轮重试"
-                    )
-        return sent_count
+                    if sent:
+                        sent_count += 1
+                    else:
+                        action = "停止重试" if attempts >= MAX_PUSH_FAILURES else "下轮重试"
+                        logger.warning(
+                            f"[game_card] {item.char_name} 有会话发送失败 ({attempts}/{MAX_PUSH_FAILURES})，{action}"
+                        )
+                    await asyncio.sleep(1.5)
+            return sent_count
 
     async def run_patrol_once(
         self,
@@ -1261,6 +1265,9 @@ class GameCardPlugin(Star):
         game_token = match.group(1).strip()
         raw_name = match.group(2).strip()
         game_id = resolve_game_id(game_token, adapters=self.adapters) or DEFAULT_GAME_ID
+        eligible = is_profile_query(raw_name, self.multi_resolver.get_resolver(game_id))
+        if len(raw_name) > 20 and not eligible:
+            return
         canonical, card_path, ambiguous = self._resolve_card_match(
             raw_name,
             game_id=game_id,
@@ -1275,7 +1282,7 @@ class GameCardPlugin(Star):
                 yield res
             return
 
-        if not is_profile_query(raw_name):
+        if not eligible:
             return
 
         gname = self._adapter_display_map().get(game_id, game_id)
@@ -1362,10 +1369,12 @@ class GameCardPlugin(Star):
             )
             return
 
-        if self.enable_on_demand_sync and is_profile_query(query):
+        if self.enable_on_demand_sync:
             catalog_hits: list[tuple[str, str]] = []
             catalog_amb: dict[str, list[str]] = {}
             for gid in self.enabled_games:
+                if not is_profile_query(query, self.multi_resolver.get_resolver(gid)):
+                    continue
                 matched, amb = await self._lookup_catalog_entry_match(
                     gid,
                     query,
@@ -1614,8 +1623,17 @@ class GameCardPlugin(Star):
             name = self._adapter_display_map().get(gid, gid)
             baseline = "已初始化" if summary["baseline_seeded"] else "待首轮初始化"
             lines.append(
-                f"- {name}：基线{baseline}｜观察中 {c.get('watching', 0)}｜已推送 {c.get('pushed', 0)}"
+                f"- {name}：基线{baseline}｜预告 {c['preview']}｜观察中 {c['watching']}"
             )
+            sid = self.sub_store.subscription_id(event.unified_msg_origin, gid)
+            if sid:
+                delivery = self.push_state.delivery_counts(gid, sid)
+                lines.append(
+                    f"  本次订阅 已发送 {delivery['sent']}｜待发送 {delivery['pending']}"
+                    f"｜已跳过 {delivery['skipped']}｜失败停止 {delivery['failed']}"
+                )
+        if subs:
+            lines.append("已发送按插件发送结果统计，不代表客户端已收到。")
         yield event.plain_result("\n".join(lines))
 
     @card_group.command("sub")

@@ -10,9 +10,10 @@ from typing import Any, ClassVar
 
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
+from ...legacy_guides import unverified_recommendations, verified_guide_view
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
-from ...paths import TEMPLATES_DIR, get_runtime_paths
-from ...quality import has_profile_mismatch, evaluate_card_quality
+from ...paths import TEMPLATES_DIR, GameRuntimePaths, get_runtime_paths
+from ...quality import evaluate_card_quality, has_invalid_team_members, has_profile_mismatch
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -65,6 +66,8 @@ def _needs_profile_update(data: dict[str, Any]) -> bool:
     materials = data.get("materials") or {}
     return (
         bool(_profile_gaps(data)) or bool((data.get("meta") or {}).get("cep_pending_potential"))
+        or unverified_recommendations("endfield", data) or has_invalid_team_members(data)
+        or not (data.get("weapons") or {}).get("items")
         or not ch.get("main_stat") or not ch.get("sub_stat")
         or not all(materials.get(k) for k in ("elite_materials", "skill_materials", "mastery_materials"))
     )
@@ -84,8 +87,6 @@ def is_endfield_char_missing_data(json_path: Path, expected_template_hash: str) 
         return True
     meta = data.get("meta") or {}
     if meta.get("template_hash") != expected_template_hash or _needs_profile_update(data):
-        return True
-    if not (data.get("weapons") or {}).get("items"):
         return True
     gear = data.get("gear") or {}
     if not (gear.get("sets") or gear.get("pieces") or gear.get("stat_focus")):
@@ -117,6 +118,15 @@ class EndfieldAdapter(BaseGameAdapter):
 
     def needs_profile_update(self, char_json: dict[str, Any]) -> bool:
         return _needs_profile_update(char_json)
+
+    def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
+        return unverified_recommendations(self.game_id, char_json) or has_invalid_team_members(char_json)
+
+    def prepare_render_context(
+        self, render_ctx: dict[str, Any], *, game_paths: GameRuntimePaths | None = None,
+    ) -> dict[str, Any]:
+        view = verified_guide_view(self.game_id, render_ctx)
+        return super().prepare_render_context(view, game_paths=game_paths)
 
     def probe_catalog(
         self,
@@ -151,6 +161,8 @@ class EndfieldAdapter(BaseGameAdapter):
     @staticmethod
     def _guide_gaps(char_json: dict[str, Any]) -> list[str]:
         missing = _profile_gaps(char_json)
+        if unverified_recommendations("endfield", char_json):
+            missing.append("unverified_recommendations")
         if (char_json.get("meta") or {}).get("guide_pending"):
             missing.append("guide_pending")
         if not (char_json.get("weapons") or {}).get("items"):
@@ -163,6 +175,8 @@ class EndfieldAdapter(BaseGameAdapter):
         teams = char_json.get("teams") or {}
         if not ((teams.get("items") or []) or (teams.get("general_note") or "").strip()):
             missing.append("teams")
+        elif has_invalid_team_members(char_json):
+            missing.append("invalid_team_members")
 
         return missing
 

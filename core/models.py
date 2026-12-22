@@ -24,6 +24,11 @@ class CatalogEntry:
     element: str = ""
     icon_url: str = ""
     raw: dict[str, Any] = field(default_factory=dict)
+    # 仅用目标区服的明确预告标记和已核实的开放时间。None 不等于预告已解除。
+    is_preview: bool | None = None
+    released_at: str = ""
+    # 计划时间只约束最早复查时刻，不充当实际开放记录。
+    review_after: str = ""
 
 
 def unique_catalog_entries(entries: Sequence[CatalogEntry]) -> list[CatalogEntry]:

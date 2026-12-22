@@ -11,11 +11,10 @@ from types import SimpleNamespace
 from unittest import mock
 from urllib.error import HTTPError
 
-from core.dict_cache import compute_url_hash, load_url_manifest
+from core.dict_cache import card_regressions, compute_url_hash, load_url_manifest, save_url_manifest
 from core.games.endfield import adapter, profile, sources
 from core.paths import RuntimePaths
 from core.renderer import create_jinja_env
-from core.dict_cache import card_regressions
 
 CID = "chr_0040_sweetpie"
 PERSONNEL = (
@@ -242,6 +241,95 @@ class EndfieldProfileTests(unittest.TestCase):
                 self.assertEqual(manifest[path], compute_url_hash(next_url))
         card.update(weapons={}, teams={}, graduation_stats={})
         self.assertIn("小刻", create_jinja_env().get_template("card_endfield.html").render(**card))
+
+    def test_legacy_thumbnail_rechecks_each_path_once_and_keeps_old_art_on_failure(self):
+        from PIL import Image
+
+        thumb = "https://example.org/images/zmd/thumb/a/ab/k.png/30px-k.png"
+        full = "https://example.org/images/zmd/a/ab/k.png"
+        detail = {"images": {"portrait_url": thumb, "cep_portrait_url": "https://example.org/cep.avif"}}
+        portrait = "assets/chars/小刻/portrait.png"
+        avatar = "assets/chars/小刻/avatar.png"
+        manifest = self.gp.assets_dir / ".url_manifest.json"
+        # 旧下载器把缩略图记成原图。另一槽位有文件但没有指纹。
+        for rel in (portrait, avatar):
+            path = self.gp.data_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (30, 60)).save(path)
+        old_image = (self.gp.data_dir / portrait).read_bytes()
+        save_url_manifest(manifest, {portrait: compute_url_hash(full)})
+        attempts = []
+        unavailable = {"portrait.png"}
+
+        def download(url, dest, **kwargs):
+            attempts.append((dest.name, url, kwargs["force"]))
+            if dest.name in unavailable or url != full:
+                return False
+            dest.write_bytes(b"full")
+            return True
+
+        with mock.patch.object(sources, "_download_image_png", side_effect=download):
+            card = self._assemble(detail, {}, game_paths=self.gp)
+            self.assertCountEqual(attempts, [("portrait.png", full, True), ("avatar.png", full, True)])
+            self.assertEqual(card["character"]["portrait_local"], portrait)
+            self.assertEqual((self.gp.data_dir / portrait).read_bytes(), old_image)
+            self.assertEqual((self.gp.data_dir / avatar).read_bytes(), b"full")
+            self.assertEqual(load_url_manifest(manifest)[avatar], compute_url_hash(full))
+            attempts.clear()
+            unavailable.clear()
+            self._assemble(detail, {}, game_paths=self.gp)
+            self.assertEqual(attempts, [("portrait.png", full, True)])
+            self.assertEqual((self.gp.data_dir / portrait).read_bytes(), b"full")
+            attempts.clear()
+            self._assemble(detail, {}, game_paths=self.gp)
+            self.assertFalse(attempts)
+
+    def test_broken_legacy_portrait_can_use_cep_or_remain_missing(self):
+        from io import BytesIO
+        from PIL import Image
+
+        full = "https://example.org/images/zmd/a/ab/k.png"
+        cep = "https://example.org/cep.avif"
+        detail = {"images": {"portrait_url": full, "cep_portrait_url": cep}}
+        rel = "assets/chars/小刻/portrait.png"
+        path = self.gp.data_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"broken")
+        manifest = {}
+        responses = {}
+        with mock.patch.object(sources, "build_opener") as opener:
+            opener.return_value.open.side_effect = lambda req, **kw: BytesIO(responses.get(req.full_url, b"bad"))
+            for available in (False, True):
+                if available:
+                    buf = BytesIO()
+                    Image.new("RGB", (400, 800)).save(buf, "PNG")
+                    responses[cep] = buf.getvalue()
+                card = self._assemble(detail, {}, game_paths=self.gp, url_manifest=manifest, failed_urls={full})
+                self.assertEqual(card["character"]["portrait_local"], rel if available else "")
+                if not available:
+                    self.assertNotIn(rel, manifest)
+        with Image.open(path) as image:
+            self.assertEqual(image.size, (400, 800))
+        self.assertEqual(manifest[rel], compute_url_hash(cep))
+
+    def test_recorded_thumbnail_needs_no_refresh_when_full_size_is_unavailable(self):
+        from PIL import Image
+
+        thumb = "https://example.org/images/zmd/thumb/a/ab/k.png/30px-k.png"
+        full = "https://example.org/images/zmd/a/ab/k.png"
+        paths = ["assets/chars/小刻/portrait.png", "assets/chars/小刻/avatar.png"]
+        for rel in paths:
+            path = self.gp.data_dir / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (30, 60)).save(path)
+        # 旧清单已经明确记了小图地址。主图本轮有失败缓存时应直接使用现有小图。
+        manifest = {rel: compute_url_hash(thumb) for rel in paths}
+        with mock.patch.object(sources, "_download_image_png", return_value=False) as download:
+            card = self._assemble({"images": {"portrait_url": thumb}}, {}, game_paths=self.gp,
+                                  url_manifest=manifest, failed_urls={full})
+            download.assert_not_called()
+        self.assertEqual(card["character"]["portrait_local"], paths[0])
+        self.assertEqual(card["character"]["avatar_local"], paths[1])
 
     def test_shared_portrait_url_only_falls_back_for_failed_avatar(self):
         thumb = "https://example.org/images/zmd/thumb/a/ab/k.png/30px-k.png"

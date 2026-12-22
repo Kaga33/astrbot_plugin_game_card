@@ -28,7 +28,7 @@ from ...dict_cache import (
 )
 from ...paths import GameRuntimePaths
 from ...storage import staging_file
-from ...quality import evaluate_card_quality, has_cjk
+from ...quality import evaluate_card_quality, has_cjk, valid_team_members
 
 BWIKI_API_URL = "https://wiki.biligame.com/zmd/api.php"
 BWIKI_REFERER = "https://wiki.biligame.com/zmd/"
@@ -1455,6 +1455,8 @@ def assemble_endfield_character(
             primary,
             rel_path,
             redownload_if_untracked=redownload_if_untracked,
+            # 旧版把 BWIKI 缩略图写在原图指纹下。现在直接返回原图地址时也要识别。
+            verify_source=bool(re.search(r"/images/zmd/[0-9a-f]/[0-9a-f]{2}/[^/]+$", primary)),
         )
 
     char_name = clean_cjk_name(catalog_op.get("name") or bwiki_detail.get("name") or "")
@@ -1814,10 +1816,9 @@ def assemble_endfield_character(
     def _add_team(member_entries: list[tuple[str, str]], tag: str, note: str) -> None:
         resolved_members: list[dict[str, Any]] = []
         for slug_or_name, wp_en in member_entries:
-            if not slug_or_name:
-                continue
+            if not slug_or_name.strip():
+                return
             info = _resolve_operator_info(slug_or_name, dicts, global_chars_by_slug, terms)
-            m_sname = safe_filename(info["name"])
             wp_zh = ""
             if wp_en:
                 mapped_wp = (dicts.get("wp_en_to_zh") or {}).get(norm_token(wp_en), "")
@@ -1825,24 +1826,19 @@ def assemble_endfield_character(
                     wp_zh = mapped_wp
                 elif has_cjk(wp_en):
                     wp_zh = wp_en
-            m_entry: dict[str, Any] = {
-                "name": info["name"],
-                "role": info["role"],
-                "weapon": wp_zh,
-                "avatar_local": "",
-            }
-            _bind_asset(m_entry, "avatar_local", info["avatar_url"], f"assets/chars/{m_sname}/avatar.png")
-            resolved_members.append(m_entry)
+            resolved_members.append({**info, "weapon": wp_zh})
 
-        # 当前干员置于首位，严格保留最多 4 名队友
-        resolved_members.sort(key=lambda m: 0 if m["name"] == char_name else 1)
-        resolved_members = resolved_members[:4]
-        if len(resolved_members) < 2:
+        # 确认队伍归属后再绑定头像，避免无效配队改写其他干员的素材。
+        if not valid_team_members(char_name, resolved_members):
             return
+        resolved_members.sort(key=lambda m: 0 if m["name"] == char_name else 1)
         t_key = tuple(sorted(m["name"] for m in resolved_members))
         if t_key in seen_team_keys:
             return
         seen_team_keys.add(t_key)
+        for member in resolved_members:
+            path = f"assets/chars/{safe_filename(member['name'])}/avatar.png"
+            _bind_asset(member, "avatar_local", member.pop("avatar_url"), path)
 
         wp_hint = " / ".join(f"{m['name']}({m['weapon']})" for m in resolved_members if m.get("weapon"))
         team_items.append(

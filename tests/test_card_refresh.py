@@ -232,16 +232,19 @@ class TestCardRefresh(unittest.TestCase):
             self.local_render(self.jp, self.png)
             return True, ""
 
-        with mock.patch.object(plugin.sub_store, "list_subscribers", return_value=["group:mock"]), \
-             mock.patch.object(plugin, "_run_card_subprocess", side_effect=redraw) as proc, \
-             mock.patch.object(plugin.push_state, "mark_pushed") as pushed, \
+        plugin.sub_store.subscribe("group:mock", ["zzz"])
+        plugin.push_state.record_sync_outcome("zzz", CatalogEntry("001", self.name), ready=True)
+        with mock.patch.object(plugin, "_run_card_subprocess", side_effect=redraw) as proc, \
              mock.patch("asyncio.sleep", new_callable=mock.AsyncMock):
             self.assertEqual(asyncio.run(plugin._push_ready_items([item])), 1)
             self.assertEqual(self.png.read_bytes(), b"new")
+            self.assertEqual(plugin.push_state.get_game_summary("zzz")["counts"]["pushed"], 1)
             self.data["meta"]["profile_name"] = "错配"
             self.save()
+            plugin.push_state.record_sync_outcome("zzz", CatalogEntry("002", self.name), ready=True)
+            item = ReadyPushItem("zzz", "绝区零", "002", self.name, self.png, self.jp, True)
             self.assertEqual(asyncio.run(plugin._push_ready_items([item])), 0)
-            pushed.assert_called_once()
+            self.assertEqual(len(plugin.push_state.get_pending_ready_items("zzz")), 1)
             proc.assert_called_once()
 
     def test_same_revision_missing_item_or_partial_group_preserves_old_card(self):
@@ -282,6 +285,56 @@ class TestCardRefresh(unittest.TestCase):
             result = asyncio.run(self.query(plugin, "/card zzz Alpha"))
             sync.assert_called_once_with("zzz", "双生")
             self.assertFalse(any(kind == "image" for kind, _ in result))
+
+    def test_long_english_alias_only_probes_its_own_game(self):
+        plugin = self.plugin()
+        plugin.enable_on_demand_sync = True
+        slug = "anby-demara-soldier-0"
+        target = "零号·安比"
+        with mock.patch.object(plugin._get_adapter("zzz"), "probe_catalog",
+                               return_value=[CatalogEntry("1", target)]) as probe, \
+             mock.patch.object(plugin._get_adapter("nte"), "probe_catalog") as other, \
+             mock.patch.object(plugin, "_sync_single_char_subprocess", return_value=(False, "")) as sync:
+            for text in ("/card " + slug + "-x", "/card zzz " + slug + "/",
+                         "绝区零 " + slug + "-x 一图流", "/card nte " + slug):
+                asyncio.run(self.query(plugin, text))
+            probe.assert_not_called()
+            sync.assert_not_called()
+            for text in ("/card " + slug, "/card zzz " + slug.upper(), "绝区零 " + slug + " 一图流"):
+                asyncio.run(self.query(plugin, text))
+                sync.assert_awaited_once_with("zzz", target)
+                sync.reset_mock()
+            probe.assert_called_once()
+            other.assert_not_called()
+
+    def test_long_english_alias_cli_creation_and_api_repair(self):
+        slug = "anby-demara-soldier-0"
+        self.name = "零号·安比"
+        self.data["character"]["name"] = self.name
+        self.jp = self.gp.chars_dir / f"{self.name}.json"
+        self.png = self.gp.cards_dir / f"{self.name}.png"
+
+        def finish(**kw):
+            self.assertEqual(kw["chars"], [self.name])
+            if not self.png.exists():
+                self.set_legacy_profile()
+                self.png.write_bytes(b"old")
+            else:
+                self.finish_profile()
+            return {"total": 1, "updated": 1}
+
+        with mock.patch.object(self.adapter, "probe_catalog", return_value=[CatalogEntry("1", "安比")]) as probe, \
+             mock.patch.object(self.adapter, "sync_all", side_effect=finish) as sync:
+            with self.assertRaises(FileNotFoundError):
+                self.adapter.ensure_character_card(slug, data_dir=self.root.data_dir)
+            sync.assert_not_called()
+            probe.return_value = [CatalogEntry("1", "安比"), CatalogEntry("2", self.name)]
+            self.assertEqual(cli.main(["--data-dir", str(self.root.data_dir), "--game", "zzz", slug]), 0)
+            self.assertEqual(self.png.read_bytes(), b"old")
+            reply = dispatch_api_request("/card?game=zzz&name=" + slug, allow_online_sync=True,
+                                         runtime_paths=self.root)
+            self.assertEqual((reply[0], reply[2]), (200, b"complete"))
+            self.assertEqual(sync.call_count, 2)
 
     def test_pending_ready_is_revalidated_after_reload(self):
         sched = UpdateScheduler(runtime_paths=self.root, adapters=[self.adapter])

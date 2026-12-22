@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import threading
 from functools import wraps
 import re
 import shutil
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .aliases import normalize_key
 from .models import CatalogEntry, unique_catalog_entries
@@ -20,9 +22,13 @@ from .storage import atomic_write_text
 
 _ALL_TOKENS = frozenset({"all", "全部", "所有", "全选", "*"})
 _ADMIN_ROLES = frozenset({"admin", "owner", "administrator", "creator", "群主", "管理员"})
-_SUB_STATUSES = frozenset({"seeded", "watching", "ready", "pushed", "expired"})
 DEFAULT_MAX_NEW_PER_CYCLE = 5
-_STATUS_PRIORITY = {"pushed": 5, "seeded": 4, "expired": 3, "ready": 2, "watching": 1}
+MAX_PUSH_FAILURES = 3
+MAX_GUIDE_AGE = timedelta(days=90)
+_FINISHED = ("pushed", "partial", "failed", "skipped")
+_STATUS_PRIORITY = {"pushed": 7, "partial": 6, "failed": 5, "skipped": 5,
+                    "seeded": 4, "expired": 3, "ready": 2, "watching": 1, "preview": 1}
+_SUB_STATUSES = frozenset(_STATUS_PRIORITY)
 _LEGACY_V2_DEFAULT_GAMES = ("wuthering_waves", "zzz", "endfield")
 
 
@@ -76,6 +82,100 @@ def _locked(method):
 
 def _unique_entries(entries: Sequence[CatalogEntry]) -> list[tuple[str, CatalogEntry]]:
     return [(str(e.entry_id or e.name).strip(), e) for e in unique_catalog_entries(entries)]
+
+
+def _valid_session(rec: Any) -> bool:
+    if not isinstance(rec, dict) or not isinstance(rec.get("games", []), list):
+        return False
+    ids = rec.get("ids", {})
+    return isinstance(ids, dict) and all(isinstance(sid, str) and sid for sid in ids.values())
+
+
+def _valid_push_record(rec: Any) -> bool:
+    if not isinstance(rec, dict) or not isinstance(rec.get("deliveries", {}), dict):
+        return False
+    if type(rec.get("push_fail_count", 0)) is not int:
+        return False
+    return all(
+        sid and isinstance(d, dict) and d.get("status") in ("pending", "sent", "skipped", "failed")
+        and type(d.get("failures")) is int and 0 <= d["failures"] <= MAX_PUSH_FAILURES
+        for sid, d in rec.get("deliveries", {}).items()
+    )
+
+
+def _stop_tracking(rec: dict[str, Any], ts: str, *, expired: bool = False) -> None:
+    """熔断或到期会终止剩余会话，保留已经写入的成功/失败结果。"""
+    rec["status"] = "expired" if expired else "seeded"
+    rec["last_checked_at"] = ts
+    if not expired:
+        rec["suppressed"] = True
+    for delivery in rec.get("deliveries", {}).values():
+        if delivery["status"] == "pending":
+            delivery["status"] = "skipped"
+
+
+def _legacy_pending_guide(rec: dict[str, Any]) -> bool:
+    missing = rec.get("missing_fields") or []
+    if not isinstance(missing, list):
+        return False
+    # 旧版鸣潮记录具体缺项，未单独保存 guide_pending。单个图标或材料缺项不算预告档案。
+    return "guide_pending" in missing or all(k in missing for k in ("weapons", "teams", "echoes", "skills"))
+
+
+def _review_time(rec: dict[str, Any], entry: CatalogEntry) -> datetime | None:
+    """排期与辅助请求成败无关。已核实的限制随同名记录迁移，新公告可修订。"""
+    if entry.review_after:
+        rec["review_after"] = entry.review_after
+    return _parse_iso(rec.get("review_after"))
+
+
+def _review_entry(
+    rec: dict[str, Any], entry: CatalogEntry, *, first: datetime | None, now: datetime,
+    seeded_at: str, review_baseline: bool,
+) -> str:
+    """根据同一角色的预告、开放与目录修订变化决定本轮状态，保留会话记录。"""
+    status = rec.get("status", "seeded")
+    if status not in _SUB_STATUSES:
+        return "seeded"
+    if status in _FINISHED or rec.get("suppressed"):
+        return status
+    if status in ("seeded", "expired") and (rec.get("pushed_at") or rec.get("deliveries")):
+        return status
+    scheduled = _review_time(rec, entry)
+    if scheduled and now < scheduled:
+        return "preview"
+    if status in ("seeded", "expired"):
+        original = first and rec.get("first_seen_at") == seeded_at
+        migration = review_baseline and (original or status == "expired")
+        unknown = original and (migration or rec.get("preview_unknown"))
+        if unknown and entry.is_preview is not None:
+            rec.pop("preview_unknown", None)
+        elif unknown:
+            rec["preview_unknown"] = True
+        released = _parse_iso(entry.released_at)
+        if entry.is_preview and (migration or unknown):
+            return "preview"
+        # 旧基线可能在预告期内建立，直至开池后才升级。仅恢复当时已见的预告。
+        if first and scheduled and first < scheduled <= now and now - scheduled <= MAX_GUIDE_AGE:
+            if entry.is_preview is not False:
+                return "preview"
+            rec["watch_started_at"] = _now_iso(now)
+            return "watching"
+        if first and released and first < released <= now and now - released <= MAX_GUIDE_AGE:
+            rec["watch_started_at"] = _now_iso(now)
+            return "watching"
+        if (migration and status == "expired" and first and now - first <= MAX_GUIDE_AGE
+                and _legacy_pending_guide(rec)):
+            return "watching"
+        return status
+
+    if entry.is_preview or (status == "preview" and entry.is_preview is None):
+        return "preview"
+    revision_changed = entry.update_at and entry.update_at != rec.get("update_at")
+    if status == "preview" or (status == "ready" and revision_changed):
+        rec["watch_started_at"] = _now_iso(now)
+        return "watching"
+    return status
 
 
 def can_manage_subscription(
@@ -229,8 +329,7 @@ class SubscriptionStore:
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 if (isinstance(loaded, dict) and isinstance(loaded.get("sessions"), dict)
-                        and all(isinstance(rec, dict) and isinstance(rec.get("games", []), list)
-                                for rec in loaded["sessions"].values())):
+                        and all(_valid_session(rec) for rec in loaded["sessions"].values())):
                     self._data = {
                         "version": int(loaded.get("version") or self.VERSION),
                         "sessions": dict(loaded["sessions"]),
@@ -290,6 +389,7 @@ class SubscriptionStore:
         if added or key not in sessions:
             sessions[key] = {
                 "games": current,
+                "ids": {**rec.get("ids", {}), **{gid: uuid4().hex for gid in added}},
                 "updated_at": _now_iso(now),
                 "updated_by": str(updated_by or ""),
             }
@@ -327,6 +427,7 @@ class SubscriptionStore:
             if remaining:
                 sessions[key] = {
                     "games": remaining,
+                    "ids": {g: sid for g, sid in rec.get("ids", {}).items() if g in remaining},
                     "updated_at": _now_iso(now),
                     "updated_by": str(updated_by or ""),
                 }
@@ -350,6 +451,21 @@ class SubscriptionStore:
         ]
 
     @_locked
+    def subscription_id(self, umo: str, game_id: str) -> str:
+        """一个会话每次重新订阅都使用新编号。旧版订阅沿用稳定编号，避免重启丢失重试进度。"""
+        rec = self._data["sessions"].get(umo)
+        if not rec or game_id not in rec.get("games", []):
+            return ""
+        sid = rec.get("ids", {}).get(game_id)
+        if sid:
+            return sid
+        return hashlib.sha256(f"{game_id}\0{umo}".encode()).hexdigest()
+
+    @_locked
+    def subscribers_by_id(self, game_id: str) -> dict[str, str]:
+        return {self.subscription_id(umo, game_id): umo for umo in self.list_subscribers(game_id)}
+
+    @_locked
     def list_all_sessions(self) -> dict[str, dict[str, Any]]:
         return dict(self._data.get("sessions") or {})
 
@@ -366,6 +482,7 @@ class CatalogDiff:
     updated_entries: list[CatalogEntry] = field(default_factory=list)
     expired_ids: list[str] = field(default_factory=list)
     anomaly_reseeded_count: int = 0
+    current_ready_count: int = 0
 
     @property
     def has_sync_targets(self) -> bool:
@@ -429,7 +546,7 @@ class PushStateStore:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 if (isinstance(loaded, dict) and isinstance(loaded.get("games"), dict)
                         and all(isinstance(node, dict) and isinstance(node.get("entries", {}), dict)
-                                and all(isinstance(rec, dict) for rec in node.get("entries", {}).values())
+                                and all(_valid_push_record(rec) for rec in node.get("entries", {}).values())
                                 for node in loaded["games"].values())):
                     self._data = {
                         "version": int(loaded.get("version") or self.VERSION),
@@ -476,14 +593,26 @@ class PushStateStore:
         return bool(self._game_node(game_id).get("baseline_seeded"))
 
     @_locked
+    def preview_candidates(self, game_id: str, entries: Sequence[CatalogEntry]) -> list[CatalogEntry]:
+        """只在首次建档、升级、出现新条目及等待预告解除时核对辅助来源。"""
+        node = self._game_node(game_id)
+        if not node.get("preview_reviewed"):
+            return list(entries)
+        known = node["entries"]
+        return [e for e in entries if known.get(e.entry_id, {}).get("status") in (None, "preview")
+                or known.get(e.entry_id, {}).get("review_pending")]
+
+    @_locked
     def seed_baseline(
         self,
         game_id: str,
         entries: Sequence[CatalogEntry],
         *,
         now: datetime | None = None,
+        preview_reviewed: bool = True,
+        max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
     ) -> int:
-        """首次初始化游戏基线：全部既有角色静默标为 seeded，绝不向群聊补推老角色。"""
+        """首轮只记状态。确认预告的条目等标记解除后再查攻略。"""
         valid_entries = _unique_entries(entries)
         if not valid_entries:
             return 0
@@ -491,8 +620,10 @@ class PushStateStore:
         ts = _now_iso(now)
         node = self._game_node(game_id)
         entry_map = node["entries"]
+        dt_now = _parse_iso(ts)
+        previews = []
         for eid, entry in valid_entries:
-            entry_map[eid] = {
+            entry_map[eid] = rec = {
                 "entry_id": eid,
                 "name": entry.name,
                 "status": "seeded",
@@ -502,7 +633,17 @@ class PushStateStore:
                 "pushed_at": "",
                 "missing_fields": [],
             }
+            scheduled = _review_time(rec, entry)
+            if entry.is_preview or (scheduled and dt_now < scheduled):
+                rec["status"] = "preview"
+                previews.append(rec)
+            elif entry.is_preview is None:
+                rec["preview_unknown"] = True
+        if max_new_per_cycle > 0 and len(previews) > max_new_per_cycle:
+            for rec in previews:
+                _stop_tracking(rec, ts)
         node["baseline_seeded"] = True
+        node["preview_reviewed"] = preview_reviewed
         node["seeded_at"] = ts
         node["last_probe_at"] = ts
         self.save()
@@ -514,6 +655,8 @@ class PushStateStore:
         *,
         max_allowed: int = DEFAULT_MAX_NEW_PER_CYCLE,
         include_watching: bool = True,
+        watch_since: datetime | None = None,
+        catalog: Sequence[CatalogEntry] | None = None,
         now: datetime | None = None,
     ) -> int:
         """去重并折叠异常批量残留的 ready/watching 记录，防止重启后继续刷屏。"""
@@ -524,24 +667,25 @@ class PushStateStore:
         suppressed = 0
 
         if max_allowed > 0:
+            # 同批异常仍按整批熔断。跨批次积压只统计本轮能复核的角色，换 ID 前先按姓名核对。
+            present = {normalize_key(e.name) for e in catalog} if catalog is not None else None
             cohort_counts: dict[str, int] = {}
             for rec in entry_map.values():
                 if not isinstance(rec, dict):
                     continue
-                if rec.get("status") not in ("watching", "ready", "pushed", "expired"):
+                if rec.get("status") not in ("watching", "ready", "preview", "expired", *_FINISHED):
                     continue
                 fsa = str(rec.get("first_seen_at") or "").strip()
                 if fsa:
                     cohort_counts[fsa] = cohort_counts.get(fsa, 0) + 1
 
-            target_statuses = ("ready", "watching") if include_watching else ("ready",)
+            target_statuses = ("ready", "watching", "preview") if include_watching else ("ready",)
             for rec in entry_map.values():
                 if not isinstance(rec, dict) or rec.get("status") not in target_statuses:
                     continue
                 fsa = str(rec.get("first_seen_at") or "").strip()
                 if fsa and cohort_counts.get(fsa, 0) > max_allowed:
-                    rec["status"] = "seeded"
-                    rec["last_checked_at"] = ts
+                    _stop_tracking(rec, ts)
                     suppressed += 1
                     mutated = True
 
@@ -549,24 +693,26 @@ class PushStateStore:
                 rec
                 for rec in entry_map.values()
                 if isinstance(rec, dict) and rec.get("status") == "ready"
+                and (present is None or normalize_key(rec.get("name") or "") in present)
             ]
             if len(ready_recs) > max_allowed:
                 for rec in ready_recs:
-                    rec["status"] = "seeded"
-                    rec["last_checked_at"] = ts
+                    _stop_tracking(rec, ts)
                 suppressed += len(ready_recs)
                 mutated = True
 
             if include_watching:
-                watching_recs = [
-                    rec
-                    for rec in entry_map.values()
-                    if isinstance(rec, dict) and rec.get("status") == "watching"
-                ]
+                watching_recs = []
+                for rec in entry_map.values():
+                    if rec.get("status") != "watching":
+                        continue
+                    started = _parse_iso(rec.get("watch_started_at") or rec.get("first_seen_at"))
+                    if watch_since and started and started < watch_since:
+                        continue  # 跨批次低频观察不构成单轮积压，异常同批记录已由上方熔断。
+                    watching_recs.append(rec)
                 if len(watching_recs) > max_allowed:
                     for rec in watching_recs:
-                        rec["status"] = "seeded"
-                        rec["last_checked_at"] = ts
+                        _stop_tracking(rec, ts)
                     suppressed += len(watching_recs)
                     mutated = True
 
@@ -580,6 +726,7 @@ class PushStateStore:
         game_id: str,
         *,
         max_ready: int = DEFAULT_MAX_NEW_PER_CYCLE,
+        catalog: Sequence[CatalogEntry] | None = None,
         now: datetime | None = None,
     ) -> int:
         """清理异常积压的待推送 ready 记录。"""
@@ -587,6 +734,7 @@ class PushStateStore:
             game_id,
             max_allowed=max_ready,
             include_watching=False,
+            catalog=catalog,
             now=now,
         )
 
@@ -599,9 +747,13 @@ class PushStateStore:
         now: datetime | None = None,
         watch_ttl_days: int = 14,
         max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
+        preview_reviewed: bool = True,
+        review_schedule: Mapping[tuple[str, str], str] | None = None,
     ) -> CatalogDiff:
         """比对阶段一探测目录与持久化状态，产出待同步/复检/更新条目列表。"""
         dt_now = now or datetime.now(timezone.utc).astimezone()
+        if dt_now.tzinfo is None:
+            dt_now = dt_now.replace(tzinfo=timezone.utc)
         ts = _now_iso(dt_now)
         node = self._game_node(game_id)
 
@@ -618,6 +770,8 @@ class PushStateStore:
                 game_id,
                 [entry for _, entry in valid_entries],
                 now=dt_now,
+                preview_reviewed=preview_reviewed,
+                max_new_per_cycle=max_new_per_cycle,
             )
             return CatalogDiff(
                 game_id=game_id,
@@ -625,10 +779,13 @@ class PushStateStore:
                 baseline_seeded_count=seeded_count,
             )
 
+        ttl = timedelta(days=max(1, int(watch_ttl_days)))
         anomaly_reseeded = self._sanitize_flood_backlog(
             game_id,
             max_allowed=max_new_per_cycle,
             include_watching=True,
+            watch_since=dt_now - ttl,
+            catalog=entries,
             now=dt_now,
         )
 
@@ -646,8 +803,14 @@ class PushStateStore:
         updated_entries: list[CatalogEntry] = []
         expired_ids: list[str] = []
         candidate_new: list[tuple[str, CatalogEntry]] = []
-
-        ttl = timedelta(days=max(1, int(watch_ttl_days)))
+        slow_checks: list[tuple[datetime, CatalogEntry]] = []
+        review_baseline = not node.get("preview_reviewed")
+        current_ready_count = 0
+        if review_baseline:
+            # 升级首轮非空目录也可能缺页。未出现的旧条目保留一次独立的复查机会。
+            for rec in entry_map.values():
+                if rec.get("status") in ("seeded", "expired") and not rec.get("suppressed"):
+                    rec["review_pending"] = True
 
         for eid, entry in valid_entries:
             existing = entry_map.get(eid)
@@ -656,6 +819,11 @@ class PushStateStore:
                 old_eid = by_norm_name.get(norm_name) if norm_name else None
                 if old_eid and old_eid != eid and isinstance(entry_map.get(old_eid), dict):
                     rec = entry_map.pop(old_eid)
+                    # 升级首轮恰逢换 ID 时，旧记录还没有排期。先按原 ID 和全名查证。
+                    if review_schedule and rec.get("name") == entry.name:
+                        scheduled_at = review_schedule.get((old_eid, entry.name))
+                        if scheduled_at:
+                            rec["review_after"] = scheduled_at
                     rec["entry_id"] = eid
                     rec["name"] = entry.name or rec.get("name", "")
                     entry_map[eid] = rec
@@ -666,63 +834,75 @@ class PushStateStore:
                 candidate_new.append((eid, entry))
                 continue
 
-            status = str(existing.get("status") or "seeded")
-            if status not in _SUB_STATUSES:
-                status = "seeded"
+            if normalize_key(existing.get("name") or "") != normalize_key(entry.name):
+                # 不将历史 ID 的资格或会话重试转给另一个角色。
+                continue
+            first = _parse_iso(existing.get("first_seen_at"))
+            status = existing["status"] = _review_entry(
+                existing, entry, first=first, now=dt_now, seeded_at=node.get("seeded_at", ""),
+                review_baseline=existing.pop("review_pending", False) or review_baseline,
+            )
 
-            if status == "watching":
-                first_dt = _parse_iso(existing.get("first_seen_at", ""))
-                if first_dt is not None and (dt_now - first_dt) > ttl:
-                    existing["status"] = "expired"
-                    existing["last_checked_at"] = ts
+            if status == "ready":
+                current_ready_count += 1
+            elif status == "watching":
+                started = _parse_iso(existing.get("watch_started_at")) or first or dt_now
+                age = dt_now - started
+                if age > max(ttl, MAX_GUIDE_AGE):
+                    _stop_tracking(existing, ts, expired=True)
                     expired_ids.append(eid)
+                elif age > ttl:
+                    last = _parse_iso(existing.get("last_checked_at")) or started
+                    changed = entry.update_at and entry.update_at != existing.get("update_at")
+                    if changed or dt_now - last >= timedelta(days=1):
+                        slow_checks.append((last, entry))
                 else:
-                    existing["name"] = entry.name or existing.get("name", "")
                     existing["last_checked_at"] = ts
                     watching_entries.append(entry)
-            elif status in ("seeded", "pushed"):
-                new_upd = str(entry.update_at or "")
-                old_upd = str(existing.get("update_at") or "")
-                if new_upd and new_upd != old_upd:
-                    existing["name"] = entry.name or existing.get("name", "")
+            elif status in ("seeded", *_FINISHED):
+                if entry.update_at and entry.update_at != existing.get("update_at"):
                     updated_entries.append(entry)
 
-        if max_new_per_cycle > 0 and len(candidate_new) > max_new_per_cycle:
-            for eid, entry in candidate_new:
-                entry_map[eid] = {
-                    "entry_id": eid,
-                    "name": entry.name,
-                    "status": "seeded",
-                    "update_at": str(entry.update_at or ""),
-                    "first_seen_at": ts,
-                    "last_checked_at": ts,
-                    "pushed_at": "",
-                    "missing_fields": [],
-                }
-            anomaly_reseeded += len(candidate_new)
-        else:
-            for eid, entry in candidate_new:
-                entry_map[eid] = {
-                    "entry_id": eid,
-                    "name": entry.name,
-                    "status": "watching",
-                    "update_at": str(entry.update_at or ""),
-                    "first_seen_at": ts,
-                    "last_checked_at": ts,
-                    "pushed_at": "",
-                    "missing_fields": [],
-                }
+        surge = max_new_per_cycle > 0 and len(candidate_new) > max_new_per_cycle
+        for eid, entry in candidate_new:
+            entry_map[eid] = {
+                "entry_id": eid,
+                "name": entry.name,
+                "status": "watching",
+                "update_at": str(entry.update_at or ""),
+                "first_seen_at": ts,
+                "last_checked_at": ts,
+                "pushed_at": "",
+                "missing_fields": [],
+            }
+            scheduled = _review_time(entry_map[eid], entry)
+            if surge:
+                _stop_tracking(entry_map[eid], ts)
+                anomaly_reseeded += 1
+            elif entry.is_preview or not preview_reviewed or (scheduled and dt_now < scheduled):
+                # 新条目与辅助目录同时出现故障时，先保留资格，待核实再启动阶段二。
+                entry_map[eid]["status"] = "preview"
+            else:
                 new_entries.append(entry)
+
+        node["preview_reviewed"] = preview_reviewed
 
         if max_new_per_cycle > 0 and len(watching_entries) > max_new_per_cycle:
             for entry in watching_entries:
                 weid = str(entry.entry_id or entry.name).strip()
                 wrec = entry_map.get(weid)
                 if isinstance(wrec, dict):
-                    wrec["status"] = "seeded"
-                    wrec["last_checked_at"] = ts
+                    _stop_tracking(wrec, ts)
                     anomaly_reseeded += 1
             watching_entries.clear()
+
+        # 只用剩余名额轮流复查一人。未轮到的记录不重置计时。
+        if slow_checks:
+            used = len(new_entries) + len(watching_entries) + current_ready_count
+            if max_new_per_cycle <= 0 or used < max_new_per_cycle:
+                _, entry = min(slow_checks, key=lambda pair: pair[0])
+                watching_entries.append(entry)
+                entry_map[str(entry.entry_id or entry.name).strip()]["last_checked_at"] = ts
 
         node["last_probe_at"] = ts
         self.save()
@@ -734,6 +914,7 @@ class PushStateStore:
             updated_entries=updated_entries,
             expired_ids=expired_ids,
             anomaly_reseeded_count=anomaly_reseeded,
+            current_ready_count=current_ready_count,
         )
 
     @_locked
@@ -804,29 +985,81 @@ class PushStateStore:
         return True
 
     @_locked
-    def record_push_failure(
-        self,
-        game_id: str,
-        entry_id: str,
-        *,
-        max_retries: int = 3,
-        now: datetime | None = None,
-    ) -> tuple[int, bool]:
-        """记录全订阅发送失败次数；未达上限保留 ready 待下次重试，达到上限则止损标为 pushed。"""
-        ts = _now_iso(now)
-        node = self._game_node(game_id)
-        rec = (node.get("entries") or {}).get(str(entry_id).strip())
-        if not isinstance(rec, dict):
-            return 0, True
-        fail_count = int(rec.get("push_fail_count") or 0) + 1
-        rec["push_fail_count"] = fail_count
+    def pending_deliveries(
+        self, game_id: str, entry_id: str, subscription_ids: Sequence[str], *, enabled: bool,
+    ) -> list[str]:
+        """首次分发固定本次订阅范围。后续只缩减范围，退订、关推送或无订阅均不补发。"""
+        rec = self._game_node(game_id)["entries"].get(entry_id)
+        if not rec or rec.get("status") != "ready":
+            return []
+        ts = _now_iso()
+        changed = False
+        active = set(subscription_ids) if enabled else set()
+        if "deliveries" not in rec:
+            # 旧版只在全部失败时保留 ready。沿用剩余尝试次数，不迁移历史 pushed 为会话成功。
+            failures = min(MAX_PUSH_FAILURES, max(0, int(rec.pop("push_fail_count", 0))))
+            rec["deliveries"] = {
+                sid: {"status": "pending" if failures < MAX_PUSH_FAILURES else "failed",
+                      "failures": failures}
+                for sid in subscription_ids if sid
+            }
+            changed = True
+        pending = []
+        for sid, delivery in rec["deliveries"].items():
+            if delivery["status"] != "pending":
+                continue
+            if sid in active:
+                pending.append(sid)
+            else:
+                delivery["status"] = "skipped"
+                changed = True
+        if changed or not pending:
+            self._finish_delivery_round(rec, ts)
+            self.save()
+        return pending
+
+    @staticmethod
+    def _finish_delivery_round(rec: dict[str, Any], ts: str) -> None:
+        states = {d["status"] for d in rec["deliveries"].values()}
         rec["last_checked_at"] = ts
-        gave_up = fail_count >= max(1, int(max_retries))
-        if gave_up:
-            rec["status"] = "pushed"
+        if "pending" in states:
+            return
+        if "sent" in states:
+            rec["status"] = "pushed" if states == {"sent"} else "partial"
             rec["pushed_at"] = ts
+        else:
+            rec["status"] = "failed" if "failed" in states else "skipped"
+
+    @_locked
+    def record_delivery(
+        self, game_id: str, entry_id: str, subscription_id: str, *, result: str,
+    ) -> int:
+        """每个会话执行完立即保存结果。返回该会话累计失败次数。"""
+        rec = self._game_node(game_id)["entries"].get(entry_id)
+        delivery = (rec or {}).get("deliveries", {}).get(subscription_id)
+        if not delivery or delivery["status"] != "pending" or rec["status"] != "ready":
+            return 0
+        if result == "failed":
+            delivery["failures"] += 1
+            if delivery["failures"] >= MAX_PUSH_FAILURES:
+                delivery["status"] = "failed"
+        elif result in ("sent", "skipped"):
+            delivery["status"] = result
+        else:
+            raise ValueError("未知会话推送结果")
+        self._finish_delivery_round(rec, _now_iso())
         self.save()
-        return fail_count, gave_up
+        return delivery["failures"]
+
+    @_locked
+    def delivery_counts(self, game_id: str, subscription_id: str) -> dict[str, int]:
+        """只统计这次订阅有明确记录的发送结果，不从旧版角色总数推断会话送达。"""
+        counts = dict.fromkeys(("pending", "sent", "failed", "skipped"), 0)
+        for rec in self._game_node(game_id)["entries"].values():
+            delivery = rec.get("deliveries", {}).get(subscription_id)
+            if delivery:
+                counts[delivery["status"]] += 1
+        return counts
 
     @_locked
     def get_pending_ready_items(self, game_id: str) -> list[dict[str, Any]]:
@@ -848,7 +1081,7 @@ class PushStateStore:
     def get_game_summary(self, game_id: str) -> dict[str, Any]:
         """汇总指定游戏的基线状态与各状态条目计数。"""
         node = self._game_node(game_id)
-        counts = {"seeded": 0, "watching": 0, "ready": 0, "pushed": 0, "expired": 0}
+        counts = dict.fromkeys(_SUB_STATUSES, 0)
         for rec in (node.get("entries") or {}).values():
             if not isinstance(rec, dict):
                 continue

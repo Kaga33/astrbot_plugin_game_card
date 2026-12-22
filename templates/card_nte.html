@@ -414,7 +414,7 @@
         </div>
 
         <div class="hero-tags">
-          {% if meta.guide_pending %}<span class="role-tag">国服角色档案 · 攻略待补全</span>{% endif %}
+          {% if meta.guide_pending %}<span class="role-tag">{{ '国服' if meta.cn_notice else '' }}角色档案 · 攻略待补全</span>{% endif %}
           {% for tag in character.role_tags if tag not in [character.role, character.element, character.element ~ '系'] %}
           <span class="role-tag">{{ tag }}</span>
           {% endfor %}

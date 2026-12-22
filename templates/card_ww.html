@@ -2,6 +2,19 @@
 
 {% block title %}{{ character.name }} - 鸣潮角色一图流{% endblock %}
 
+{% macro echo_option(echo, grouped=false) %}
+  <div class="echo-card{% if grouped %} echo-option{% endif %}">
+    {% if echo.icon_local %}<img class="echo-main-icon" src="{{ echo.icon_local }}" alt="{{ echo.name }}" />{% endif %}
+    <div>
+      <div class="echo-head">
+        <span class="echo-name">主声骸：{{ echo.name }}</span>
+        {% if echo.cost %}<span class="echo-tag">COST {{ echo.cost }}{% if echo.tier %} · {{ echo.tier }}{% endif %}</span>{% endif %}
+      </div>
+      {% if echo.note %}<div class="echo-desc">{{ echo.note }}</div>{% endif %}
+    </div>
+  </div>
+{% endmacro %}
+
 {% block theme_styles %}
   /* Element theme overrides */
   #card-root[data-element="spectro"] {
@@ -158,6 +171,20 @@
     color: var(--text-sub);
   }
   .echo-desc strong { color: var(--text-main); }
+  .echo-group {
+    background: var(--surface-2);
+    border-radius: 6px;
+    padding-bottom: 10px;
+  }
+  .echo-option {
+    margin: 0 10px;
+    padding: 9px;
+    background: var(--surface-inset);
+    align-items: center;
+  }
+  .echo-option + .echo-option { margin-top: 6px; }
+  .echo-option .echo-main-icon { width: 48px; height: 48px; }
+  .echo-option .echo-name { color: var(--accent-2); font-size: 14px; }
 
   .echo-right {
     background: var(--surface-2);
@@ -470,7 +497,11 @@
     <div{% if show_echo and show_terms %} class="echo-grid"{% endif %}>
       {% if show_echo %}
       <div class="echo-left">
+        {% set first_set = (echoes.sets or []) | selectattr('main_echoes') | first %}
+        {# 旧式手工覆盖仍以全局主声骸为准，不能把它分配给某一套。 #}
+        {% set grouped = first_set and (not (meta or {}).overrides_applied or main_echo == first_set.main_echoes[0]) %}
         {% for es in echoes.sets or [] %}
+        {% if grouped and es.main_echoes %}<div class="echo-group">{% endif %}
         <div class="echo-card">
           {% if es.icon_local %}<img class="echo-set-icon" src="{{ es.icon_local }}" alt="{{ es.name }}" />{% endif %}
           <div>
@@ -484,20 +515,13 @@
             </div>
           </div>
         </div>
+        {% if grouped and es.main_echoes %}
+          {% for option in es.main_echoes %}{{ echo_option(option, true) }}{% endfor %}
+          </div>
+        {% endif %}
         {% endfor %}
 
-        {% if main_echo.name %}
-        <div class="echo-card">
-          {% if main_echo.icon_local %}<img class="echo-main-icon" src="{{ main_echo.icon_local }}" alt="{{ main_echo.name }}" />{% endif %}
-          <div>
-            <div class="echo-head">
-              <span class="echo-name">主声骸：{{ main_echo.name }}</span>
-              {% if main_echo.cost %}<span class="echo-tag">COST {{ main_echo.cost }}{% if main_echo.tier %} · {{ main_echo.tier }}{% endif %}</span>{% endif %}
-            </div>
-            <div class="echo-desc">{{ main_echo.note }}</div>
-          </div>
-        </div>
-        {% endif %}
+        {% if main_echo.name and not grouped %}{{ echo_option(main_echo) }}{% endif %}
       </div>
 
       {% endif %}

@@ -22,6 +22,7 @@ from ...aliases import AliasResolver, safe_filename
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
+    compute_url_hash,
     first_asset_url,
     is_retryable_http_error,
     load_cached_dict,
@@ -338,6 +339,7 @@ def parse_obc_catalog(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]
                         "content_id": cid,
                         "name": name,
                         "raw_title": raw_title,
+                        "corner_mark": it.get("corner_mark"),
                         "rarity_grade": rarity_str,
                         "rarity": rarity,
                         "element": tags.get("属性", ""),
@@ -465,7 +467,7 @@ def _obc_profile(page: dict[str, Any], agent: dict[str, Any]) -> dict[str, Any]:
 
 
 def fetch_obc_profile(agent: dict[str, Any], *, proxy: str | None = None) -> dict[str, Any]:
-    """只为攻略尚未建档的代理人补查。遗漏游戏请求头可能命中其他游戏的同号页面。"""
+    """只为影画资料不全的代理人补查。遗漏游戏请求头可能命中其他游戏的同号页面。"""
     cid = str(agent.get("content_id") or "")
     if not cid.isdigit():
         return {}
@@ -484,19 +486,68 @@ def fetch_obc_profile(agent: dict[str, Any], *, proxy: str | None = None) -> dic
     return {}
 
 
+def index_mindscapes(nodes: Any) -> dict[int, dict[str, Any]]:
+    """按阶对齐。重复编号的两项均不采信，整组无编号的旧结构保留原顺序。"""
+    if not isinstance(nodes, list):
+        return {}
+    numbered = any(isinstance(n, dict) and "node_num" in n for n in nodes)
+    indexed = {}
+    seen = set()
+    for pos, node in enumerate(nodes, 1):
+        if not isinstance(node, dict):
+            continue
+        idx = node.get("node_num") if numbered else pos
+        if type(idx) is not int or not 1 <= idx <= 6:
+            continue
+        if idx in seen:
+            indexed.pop(idx, None)
+            continue
+        seen.add(idx)
+        indexed[idx] = node
+    return indexed
+
+
+def mindscape_title(node: dict[str, Any]) -> str:
+    title = clean_cjk_name(node.get("title"))
+    return "" if re.fullmatch(r"(?:(?:意象)?影画\s*)?\d+\s*画?", title) else title
+
+
+def mindscapes_incomplete(nodes: Any, *, allow_unpublished: bool = False) -> bool:
+    if len(index_mindscapes(nodes)) != 6 or len(nodes) != 6:
+        return True
+    titles = [mindscape_title(n) for n in nodes]
+    effects = [str(n.get("summary") or "").strip() for n in nodes]
+    # 全组仅有序号时兼容尚未公开或六份效果完整的旧资料，不允许部分效果缺失。
+    if allow_unpublished and not any(titles) and (not any(effects) or all(effects)):
+        return False
+    # 早期仅存六个真名的卡片没有 summary 字段。
+    return not all(titles) or (any("summary" in n for n in nodes) and not all(effects))
+
+
 def merge_obc_profile(detail: dict[str, Any], extra: dict[str, Any]) -> dict[str, Any]:
     """国际服可能只有六个序号和图标。按阶填入国服文字，原图标与原材料保持不变。"""
     result = detail.copy()
     if extra.get("quote") and not detail.get("quote"):
         result["quote"] = extra["quote"]
-    if extra.get("mindscapes"):
-        existing = {n.get("node_num"): n for n in detail.get("mindscapes") or []}
+    if not mindscapes_incomplete(extra.get("mindscapes")):
+        existing = index_mindscapes(detail.get("mindscapes"))
+        # HoYoWiki 只有顺序，缺中间一行时不能用后续行号。仅按两端唯一的真实名称认图。
+        unnumbered = result.pop("unnumbered_mindscapes", [])
+        names = [mindscape_title(n) for n in unnumbered]
+        confirmed = [mindscape_title(n) for n in extra["mindscapes"]]
         nodes = []
-        for src in extra["mindscapes"]:
-            node = existing.get(src["node_num"], {}).copy()
-            title = node.get("title") or ""
-            if not title or re.fullmatch(r"(?:(?:意象)?影画\s*)?\d+\s*画?", title):
+        for idx, src in sorted(index_mindscapes(extra["mindscapes"]).items()):
+            node = {**existing.get(idx, {}), "node_num": idx}
+            name = mindscape_title(src)
+            if name and names.count(name) == confirmed.count(name) == 1:
+                icon = unnumbered[names.index(name)].get("icon_url")
+                if icon:
+                    node["icon_url"] = icon
+            title = mindscape_title(node)
+            if not title:
                 node.update(src)
+            elif title == name and not str(node.get("summary") or "").strip():
+                node["summary"] = src.get("summary") or ""
             nodes.append(node)
         result["mindscapes"] = nodes
     return result
@@ -1131,6 +1182,8 @@ def parse_hoyowiki_agent_detail(
                         mindscape_banner_url = banner
                         break
                 for idx, ms in enumerate(cdata.get("list") or [], start=1):
+                    if not isinstance(ms, dict):
+                        continue
                     ms_name = clean_cjk_name(ms.get("name") or f"{idx}画")
                     # 影画的效果段后通常紧跟双换行分隔的剧情文案。
                     effect = re.split(
@@ -1240,7 +1293,8 @@ def parse_hoyowiki_agent_detail(
             if _has_cjk(str(value))
         ],
         "team_condition": team_condition,
-        "mindscapes": mindscapes[:6],
+        "mindscapes": mindscapes if len(mindscapes) == 6 else [],
+        "unnumbered_mindscapes": mindscapes if len(mindscapes) != 6 else [],
         "skills_info": skills_info,
         "base_stats_60": base_stats_60,
         "material_data_present": material_data_present,
@@ -2186,10 +2240,9 @@ def assemble_zzz_character(
     rec_nodes = [n for n in sorted(gains, key=gains.get, reverse=True) if gains[n] > 0][:2]
 
     mindscapes: list[dict[str, Any]] = []
-    raw_ms = hoyo_detail.get("mindscapes") or []
+    raw_ms = index_mindscapes(hoyo_detail.get("mindscapes"))
     for idx in range(1, 7):
-        raw_src = raw_ms[idx - 1] if idx - 1 < len(raw_ms) else {}
-        src = raw_src if isinstance(raw_src, dict) else {}
+        src = raw_ms.get(idx, {})
         ms_item = {
             "node": f"{idx}画",
             "node_num": idx,
@@ -2199,13 +2252,15 @@ def assemble_zzz_character(
             "gain_text": f"{gains[idx]:+.1f}%" if idx in gains else "",
             "icon_local": "",
         }
-        localizer.bind(
-            ms_item,
-            "icon_local",
-            src.get("icon_url", ""),
-            f"assets/chars/{sname}/m{idx}.png",
-            redownload_if_untracked=False,
-        )
+        icon_url = first_asset_url(src.get("icon_url"))
+        path = f"assets/chars/{sname}/m{idx}.png"
+        if icon_url and game_paths and (game_paths.data_dir / path).is_file():
+            # 旧短表可能把下一阶图标存进本阶。来源不符时分开存放，
+            # 防止下载失败复用错图，或整卡升级被拒后破坏旧资料引用。
+            fingerprint = compute_url_hash(icon_url)
+            if (localizer.url_manifest or {}).get(path) != fingerprint:
+                path = f"assets/chars/{sname}/m{idx}_{fingerprint}.png"
+        localizer.bind(ms_item, "icon_local", icon_url, path, redownload_if_untracked=True)
         mindscapes.append(ms_item)
 
     mindscape_summary = ""
@@ -2782,6 +2837,8 @@ def assemble_zzz_character(
             missing = "、".join(labels[key] for key in partial)
             card_json["materials"]["summary_note"] = f"{missing}材料尚未收齐，所列数量仅含已核实部分。"
 
+    if hoyo_detail.get("unnumbered_mindscapes") or (hoyo_detail.get("mindscapes") and not raw_ms):
+        card_json["meta"]["mindscapes_partial"] = True
     if guide_gaps(card_json):
         card_json["meta"]["guide_pending"] = True
     quality_issues = evaluate_card_quality("zzz", card_json)
@@ -2811,7 +2868,11 @@ def guide_gaps(card: dict[str, Any]) -> list[str]:
     if not (any(isinstance(d, dict) and d.get("name") for d in discs.get("four_pc") or [])
             or any(isinstance(m, dict) and m.get("stat") for m in discs.get("main_stats") or [])):
         missing.append("drive_discs")
-    own = (card.get("character") or {}).get("name")
+    character = card.get("character") or {}
+    allow_unpublished = not (card.get("meta") or {}).get("mindscapes_partial")
+    if "mindscapes" in character and mindscapes_incomplete(character["mindscapes"], allow_unpublished=allow_unpublished):
+        missing.append("mindscapes")
+    own = character.get("name")
     teams = (card.get("teams") or {}).get("items") or []
     if not any(isinstance(team, dict) and full_team(team.get("members"), own) for team in teams):
         missing.append("teams")
