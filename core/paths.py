@@ -231,6 +231,14 @@ def migrate_legacy_ww_layout(data_dir: Path | str) -> bool:
         return True
 
 
+def resolved_runtime_path(path: Path) -> Path:
+    """Windows 并发建目录时，第一次解析可能临时带有长路径前缀，重读后再判断重定向。"""
+    resolved = path.resolve()
+    if os.name == "nt" and resolved != path and str(resolved).startswith("\\\\?\\"):
+        resolved = path.resolve()
+    return resolved
+
+
 def checked_game_id(game_id: str) -> str:
     if not isinstance(game_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", game_id):
         raise ValueError("无效游戏标识")
@@ -258,7 +266,7 @@ class GameRuntimePaths:
         root = Path(root_data_dir).expanduser().resolve()
         gid = checked_game_id((game_id or DEFAULT_GAME_ID).strip() or DEFAULT_GAME_ID)
         game_base = root / "games" / gid
-        if game_base.resolve() != game_base:
+        if resolved_runtime_path(game_base) != game_base:
             raise ValueError("不允许通过链接重定向游戏目录")
         assets_dir = game_base / "assets"
         return cls(

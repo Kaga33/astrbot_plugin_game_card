@@ -6,23 +6,26 @@ import base64
 import hashlib
 import json
 import os
+import shutil
 import threading
 import time
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from jinja2 import Environment, FileSystemLoader, TemplateSyntaxError, meta, select_autoescape
 
 from .aliases import AliasResolver, _is_public_file, safe_filename
-from .storage import atomic_write_text
+from .card_transaction import card_guard, game_for_directory, guard_directory, pending_card
+from .storage import durable_write_text as atomic_write_text, file_lock
 from .dict_cache import are_same_portrait_assets, should_preserve_existing_card, trim_portrait_file_if_needed
-from .quality import evaluate_card_quality, has_profile_mismatch
+from .quality import evaluate_card_quality, has_profile_mismatch, is_name_index
 from .portrait import portrait_focus
 from .paths import (
     DEFAULT_GAME_ID,
@@ -328,38 +331,46 @@ def render_card_png(
         return im.size
 
 
-@contextmanager
-def _card_commit_lock(png: Path) -> Iterator[None]:
-    """只锁住同一游戏的短暂读写窗口，避免 CLI、巡检与查询跨进程交错替换。"""
-    png.parent.mkdir(parents=True, exist_ok=True)
-    with (png.parent / ".commit.lock").open("a+b") as lock:
-        if os.name == "nt":
-            import msvcrt
-
-            lock.seek(0)
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except PermissionError:
-                    if time.monotonic() >= deadline:
-                        raise
-                    time.sleep(0.05)
-        else:
-            import fcntl
-
-            fcntl.flock(lock, fcntl.LOCK_EX)
-        # 关闭文件会释放系统锁，包括进程异常退出的情形。
-        yield
-
-
 def _file_revision(path: Path) -> tuple[int, int, int] | None:
     try:
         st = path.stat()
         return st.st_ino, st.st_size, st.st_mtime_ns
     except FileNotFoundError:
         return None
+
+
+@contextmanager
+def _restore_on_failure(path: Path) -> Iterator[None]:
+    """独立导出到自定义路径时保留原有异常保护，不允许日志指定运行目录外的路径。"""
+    if path.is_symlink():
+        raise ValueError("拒绝替换卡片文件的符号链接")
+    before = _file_revision(path)
+    backup = path.with_name(f".{uuid4().hex}.bak")
+    if before is not None:
+        try:
+            os.link(path, backup)
+        except OSError:
+            # FAT 等不支持硬链接的文件系统仍可保留旧图。
+            try:
+                shutil.copy2(path, backup)
+            except OSError:
+                backup.unlink(missing_ok=True)
+                raise
+    try:
+        yield
+    except BaseException:
+        if before is None:
+            path.unlink(missing_ok=True)
+        elif _file_revision(path) != before:
+            os.replace(backup, path)
+        else:
+            backup.unlink(missing_ok=True)
+        raise
+    else:
+        if before is not None:
+            # JSON 已提交，清理备份失败不能触发外层旧图回滚。
+            with suppress(OSError):
+                backup.unlink(missing_ok=True)
 
 
 def _check_latest_data(jp: Path, data: dict[str, Any], game_id: str) -> None:
@@ -393,25 +404,50 @@ def _offline_render(
     jp: Path, png: Path, game_id: str, template_hash: str | None,
 ) -> Iterator[tuple[dict[str, Any], Path]]:
     """以同一份快照渲染和更新指纹。期间有同步或人工修改时丢弃过期结果。"""
-    with _card_commit_lock(png):
+    jp, png = jp.absolute(), png.absolute()
+    target_game = game_for_directory(png.parent)
+    source_game = game_for_directory(jp.parent)
+    gp = target_game or source_game
+    if gp and (game_id != gp.game_id or (source_game and source_game != gp)):
+        raise ValueError("卡片路径与游戏不符")
+    if target_game and (jp != gp.chars_dir / f"{png.stem}.json" or png != gp.cards_dir / f"{jp.stem}.png"):
+        raise ValueError("写入本地卡片须使用同一游戏和角色的正式资料")
+    if source_game and not target_game:
+        # 独立导出没有替换原图，不能让后续查询跳过原卡重绘。
+        template_hash = None
+
+    def guard():
+        return card_guard(gp) if gp else file_lock(png.parent / ".commit.lock")
+
+    with guard():
         revision = (_file_revision(jp), _file_revision(png))
         data = json.loads(jp.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
         raise ValueError(f"角色元数据损坏：{jp.stem}")
     if has_profile_mismatch(game_id, data, file_stem=jp.stem) or not (data.get("character") or {}).get("name"):
         raise ValueError(f"本地角色资料与文件不符：{jp.stem}")
-    tmp = png.with_name(f".{png.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png")
+    if is_name_index(data):
+        raise ValueError(f"「{jp.stem}」仅有姓名索引，无法离线重绘，请先同步该角色。")
+    tmp = png.with_name(f".{uuid4().hex}.tmp.png")
     try:
         yield data, tmp
         if not tmp.stat().st_size:
             raise ValueError("重绘结果为空")
-        with _card_commit_lock(png):
+        texts = {}
+        if template_hash and (data.get("meta") or {}).get("template_hash") != template_hash:
+            data.setdefault("meta", {})["template_hash"] = template_hash
+            texts[jp] = json.dumps(data, ensure_ascii=False, indent=2)
+        with guard():
             if revision != (_file_revision(jp), _file_revision(png)):
                 raise RuntimeError("渲染期间角色数据已更新，保留新版本")
-            os.replace(tmp, png)
-            if template_hash and (data.get("meta") or {}).get("template_hash") != template_hash:
-                data.setdefault("meta", {})["template_hash"] = template_hash
-                atomic_write_text(jp, json.dumps(data, ensure_ascii=False, indent=2))
+            if target_game:
+                transaction = pending_card(target_game, png, tmp, texts)
+            else:
+                transaction = _restore_on_failure(png)
+            with transaction:
+                os.replace(tmp, png)
+                if texts:
+                    atomic_write_text(jp, texts[jp])
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -435,6 +471,8 @@ def render_and_commit_character(
             or has_profile_mismatch(game_id, char_json, file_stem=Path(json_path).stem)
             or not (char_json.get("character") or {}).get("name")):
         raise ValueError("角色资料与目标不符，已取消写入")
+    if is_name_index(char_json):
+        raise ValueError("仅有姓名索引，已取消写入")
     leaks = [issue for issue in evaluate_card_quality(game_id, char_json)
              if issue.startswith(("english_leak:", "dirty_wiki_markup:"))]
     if leaks:
@@ -446,30 +484,39 @@ def render_and_commit_character(
         else:
             char_json.get("meta", {}).pop("profile_checked_at", None)
     serialized = json.dumps(char_json, ensure_ascii=False, indent=2)
-    png_target = Path(png_path)
+    png_target = Path(png_path).absolute()
+    json_path, md_path = Path(json_path).absolute(), Path(md_path).absolute()
+    gp = game_for_directory(png_target.parent)
+    if gp is None or gp.game_id != game_id or (runtime_paths is not None and
+            gp != _resolve_game_and_root_paths(runtime_paths, game_id)[1]):
+        raise ValueError("卡片路径与游戏不符")
+    if (json_path != gp.chars_dir / f"{png_target.stem}.json"
+            or md_path != gp.kb_docs_dir / f"{png_target.stem}.md"
+            or png_target != gp.cards_dir / f"{json_path.stem}.png"):
+        raise ValueError("卡片文件须同属一个游戏和角色")
     png_target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_png = png_target.with_name(
-        f".{png_target.stem}.{os.getpid()}.{threading.get_ident()}.tmp.png"
-    )
+    tmp_png = png_target.with_name(f".{uuid4().hex}.tmp.png")
     try:
         pw, ph = render_card_png(
             render_page,
             jinja_env,
             char_json,
             tmp_png,
-            runtime_paths=runtime_paths,
+            runtime_paths=gp,
             template_name=template_name,
             game_id=game_id,
             adapter=adapter,
         )
-        with _card_commit_lock(png_target):
-            _check_latest_data(Path(json_path), char_json, game_id)
-            os.replace(tmp_png, png_target)
-            atomic_write_text(md_path, kb_md)
-            atomic_write_text(json_path, serialized)
-    except Exception:
+        if not tmp_png.stat().st_size:
+            raise ValueError("渲染结果为空")
+        with card_guard(gp):
+            _check_latest_data(json_path, char_json, game_id)
+            with pending_card(gp, png_target, tmp_png, {md_path: kb_md, json_path: serialized}):
+                os.replace(tmp_png, png_target)
+                atomic_write_text(md_path, kb_md)
+                atomic_write_text(json_path, serialized)
+    finally:
         tmp_png.unlink(missing_ok=True)
-        raise
 
     return pw, ph
 
@@ -508,13 +555,13 @@ def render_single_json(
 ) -> tuple[Path, tuple[int, int]]:
     """独立渲染单个角色 JSON 为卡片 PNG（自动启停 Playwright）。"""
     jp = Path(json_path)
-    if not jp.is_file():
-        raise FileNotFoundError(f"角色数据文件不存在: {jp}")
-
+    with guard_directory(jp.parent):
+        if not jp.is_file():
+            raise FileNotFoundError(f"角色数据文件不存在: {jp}")
+        if game_id is None:
+            meta = json.loads(jp.read_text(encoding="utf-8")).get("meta") or {}
+            game_id = meta.get("game_id")
     root_paths = get_runtime_paths(data_dir)
-    if game_id is None:
-        meta = json.loads(jp.read_text(encoding="utf-8")).get("meta") or {}
-        game_id = meta.get("game_id")
     effective_gid = game_id or DEFAULT_GAME_ID
     game_paths = root_paths.for_game(effective_gid)
     adapter, resolved_tpl, tpl_path = _resolve_adapter_and_template(effective_gid, template_name)
@@ -569,7 +616,8 @@ def render_local_cards(
     jinja_env = create_jinja_env()
     resolver = adapter.get_resolver(runtime_paths=root_paths) if adapter is not None else AliasResolver()
 
-    json_files = sorted(p for p in game_paths.chars_dir.glob("*.json") if _is_public_file(p, ".json"))
+    with card_guard(game_paths):
+        json_files = sorted(p for p in game_paths.chars_dir.glob("*.json") if _is_public_file(p, ".json"))
     if char_names:
         wanted = {safe_filename(resolver.resolve_name(c)) for c in char_names if c and c.strip()}
         wanted |= {safe_filename(c) for c in char_names if c and c.strip()}

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .aliases import normalize_key, safe_filename
+from .card_transaction import card_guard
 from .games.base import BaseGameAdapter
 from .models import CatalogEntry, unique_catalog_entries
 from .paths import RuntimePaths, get_runtime_paths
@@ -41,6 +42,7 @@ class ReadyPushItem:
     is_ready: bool
     missing_fields: list[str] = field(default_factory=list)
     summary_text: str = ""
+    source_version: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -204,25 +206,26 @@ class UpdateScheduler:
                 ready=False, missing_fields=issues,
             )
 
-        if (json_path.is_symlink() or card_path.is_symlink() or not json_path.is_file()
-                or not card_path.is_file() or card_path.stat().st_size == 0):
-            recheck_later(["missing_card"])
-            return None
-        try:
-            char_json = json.loads(json_path.read_text(encoding="utf-8"))
-            if (has_profile_mismatch(adapter.game_id, char_json, file_stem=sname)
-                    or not (char_json.get("character") or {}).get("name")):
-                recheck_later(["profile_mismatch"])
+        with card_guard(game_paths):
+            if (json_path.is_symlink() or card_path.is_symlink() or not json_path.is_file()
+                    or not card_path.is_file() or card_path.stat().st_size == 0):
+                recheck_later(["missing_card"])
                 return None
-            revision = str((char_json.get("meta") or {}).get("catalog_update_at") or "")
-            if expected_revision and revision != expected_revision:
-                recheck_later(["catalog_revision"])
+            try:
+                char_json = json.loads(json_path.read_text(encoding="utf-8"))
+                if (has_profile_mismatch(adapter.game_id, char_json, file_stem=sname)
+                        or not (char_json.get("character") or {}).get("name")):
+                    recheck_later(["profile_mismatch"])
+                    return None
+                revision = str((char_json.get("meta") or {}).get("catalog_update_at") or "")
+                if expected_revision and revision != expected_revision:
+                    recheck_later(["catalog_revision"])
+                    return None
+                readiness = adapter.check_guide_readiness(char_json)
+                blocked = _block_push(adapter, char_json)
+            except (ValueError, OSError, TypeError, AttributeError, KeyError, IndexError):
+                recheck_later(["invalid_card"])
                 return None
-            readiness = adapter.check_guide_readiness(char_json)
-            blocked = _block_push(adapter, char_json)
-        except (ValueError, OSError, TypeError, AttributeError, KeyError, IndexError):
-            recheck_later(["invalid_card"])
-            return None
         # 只有角色档案时，即使宽松模式也不把它当正式攻略。重启恢复与刚同步的卡片同规则。
         if blocked or (require_ready and not readiness.ready):
             recheck_later(readiness.missing_fields)
@@ -237,6 +240,7 @@ class UpdateScheduler:
             json_path=json_path,
             is_ready=readiness.ready,
             missing_fields=list(readiness.missing_fields),
+            source_version=(revision, str((char_json.get("meta") or {}).get("fetched_at") or "")),
             summary_text=build_push_caption(adapter.display_name, char_json, is_ready=readiness.ready),
         )
 
@@ -253,6 +257,9 @@ class UpdateScheduler:
             cname = str(rec.get("name") or "")
             if not eid or not cname or (current is not None and (eid, normalize_key(cname)) not in current):
                 # 本轮没有实装证据时先不推，目录暂时落后也不丢重试资格。
+                continue
+            allows = getattr(adapter, "allows_card_delivery", None)
+            if allows and not allows(cname, self.paths):
                 continue
             item = self._build_ready_item_from_disk(
                 adapter,
@@ -275,6 +282,33 @@ class UpdateScheduler:
             a for a in self.adapters if enabled_set is None or a.game_id in enabled_set
         ]
 
+    def _review_previews(
+        self, adapter: BaseGameAdapter, entries: list[CatalogEntry], *,
+        now: datetime, proxy: str | None, revision: int,
+    ) -> tuple[list[CatalogEntry], list[str], bool]:
+        """只有已明确核验的候选才能解除预告，未核验条目按顺序等待。"""
+        review = getattr(adapter, "probe_previews", None)
+        if not review:
+            return entries, [], True
+        candidates, held = self.push_state.preview_candidates(adapter.game_id, entries, preview_revision=revision)
+        if not candidates:
+            return entries, [], True
+        ids = [e.entry_id for e in candidates]
+        try:
+            states = review(candidates, now=now, proxy=proxy, **({"held": held} if revision else {}))
+        except RuntimeError:
+            # 整批失败只暂停本轮候选，不能把全目录当作待查预告写入熔断队列。
+            return entries, ids, False
+        if isinstance(states, set):  # 兼容返回全部已核实预告 ID 的旧适配器
+            states = {eid: eid in states for eid in ids}
+        # 超出预算的条目下轮优先，其次复查本轮核对失败的条目。
+        pending = [eid for eid in ids if eid not in states]
+        pending.extend(eid for eid in ids if eid in states and states[eid] is None)
+        checked = set(ids)
+        entries = [replace(e, is_preview=states.get(e.entry_id)) if e.entry_id in checked else e
+                   for e in entries]
+        return entries, pending, True
+
     def probe_game(
         self,
         adapter: BaseGameAdapter,
@@ -292,7 +326,7 @@ class UpdateScheduler:
         ts = _now_iso(dt_now)
 
         # 阶段一：纯 HTTP 轻量探测
-        entries = unique_catalog_entries(adapter.probe_catalog(proxy=proxy))
+        entries = unique_catalog_entries(adapter.probe_catalog_for_runtime(runtime_paths=self.paths, proxy=proxy))
         if not entries:
             return GameCheckReport(
                 game_id=adapter.game_id,
@@ -302,18 +336,10 @@ class UpdateScheduler:
             )
         with _CATALOG_WRITE_LOCK:
             _update_catalog_cache(self.paths.catalog_cache_path, adapter.game_id, entries, ts=ts)
-        preview_reviewed = True
-        review = getattr(adapter, "probe_previews", None)
-        candidates = self.push_state.preview_candidates(adapter.game_id, entries) if review else []
-        if candidates:
-            try:
-                previews = review(candidates, now=dt_now, proxy=proxy)
-                checked = {e.entry_id for e in candidates}
-                entries = [replace(e, is_preview=e.entry_id in previews) if e.entry_id in checked else e
-                           for e in entries]
-            except RuntimeError:
-                # 辅助来源不可用时正常建基线，在下一轮重试核对，绝不靠图标推测。
-                preview_reviewed = False
+        preview_revision = getattr(adapter, "preview_revision", 0)
+        entries, pending_previews, preview_reviewed = self._review_previews(
+            adapter, entries, now=dt_now, proxy=proxy, revision=preview_revision,
+        )
         diff = self.push_state.diff_catalog(
             adapter.game_id,
             entries,
@@ -321,6 +347,8 @@ class UpdateScheduler:
             watch_ttl_days=watch_ttl_days,
             max_new_per_cycle=max_new_per_cycle,
             preview_reviewed=preview_reviewed,
+            pending_previews=pending_previews,
+            preview_revision=preview_revision,
             review_schedule=getattr(adapter, "review_schedule", None),
         )
 
@@ -356,14 +384,15 @@ class UpdateScheduler:
         if stem and sync_existing_updates:
             self.deferred_profile_repairs.discard(adapter.game_id)
             matches = [e for e in entries if e.name and safe_filename(e.name).casefold() == stem.casefold()]
-            if len(matches) == 1 and matches[0] not in push_candidates:
+            if (len(matches) == 1 and matches[0] not in push_candidates
+                    and matches[0].entry_id not in diff.waiting_preview_ids):
                 if max_silent_updates_per_cycle > 0 and len(silent_targets) >= max_silent_updates_per_cycle:
                     if matches[0] not in silent_targets[:max_silent_updates_per_cycle]:
                         self.deferred_profile_repairs.add(adapter.game_id)
                 elif matches[0].name not in seen_names:
                     gp = self.paths.for_game(adapter.game_id)
                     png = gp.cards_dir / f"{stem}.png"
-                    if png.is_file() and adapter.cached_card_state(gp, png).needs_profile:
+                    if not png.is_symlink() and adapter.cached_card_state(gp, png).needs_profile:
                         silent_targets.append(matches[0])
         if max_silent_updates_per_cycle > 0 and len(silent_targets) > max_silent_updates_per_cycle:
             silent_targets = silent_targets[:max_silent_updates_per_cycle]

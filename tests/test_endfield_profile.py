@@ -448,15 +448,16 @@ class EndfieldProfileTests(unittest.TestCase):
         self.assertFalse(partial.get("skill_materials"))
 
     def test_transient_retry_cached_fallback_and_bad_response_cannot_replace_cache(self) -> None:
-        unavailable = HTTPError("", 503, "", None, None)
         with (
+            HTTPError("", 503, "", None, None) as unavailable,
             mock.patch.object(profile, "http_get_text", side_effect=[unavailable, _page(), PERSONNEL]),
             mock.patch.object(profile.time, "sleep") as sleep,
         ):
             live = self._supplement({})
             sleep.assert_called_once_with(1.5)
         with (
-            mock.patch.object(profile, "http_get_text", side_effect=HTTPError("", 404, "", None, None)) as fetch,
+            HTTPError("", 404, "", None, None) as missing,
+            mock.patch.object(profile, "http_get_text", side_effect=missing) as fetch,
             mock.patch.object(profile.time, "sleep") as sleep,
         ):
             self.assertEqual(self._supplement({}), live)
@@ -603,7 +604,8 @@ class EndfieldProfileTests(unittest.TestCase):
             self.assertEqual(sources.fetch_prydwen_endfield_slugs(), ["kay"])
             sleep.assert_called_once_with(1.5)
         with (
-            mock.patch.object(sources, "http_get_text", side_effect=HTTPError("", 404, "", None, None)) as fetch,
+            HTTPError("", 404, "", None, None) as missing,
+            mock.patch.object(sources, "http_get_text", side_effect=missing) as fetch,
             self.assertRaises(HTTPError),
         ):
             sources.fetch_prydwen_endfield_character("kay")

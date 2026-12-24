@@ -8,6 +8,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .card_transaction import guard_directory
 from .paths import (
     ALIASES_PATH,
     DEFAULT_GAME_ID,
@@ -367,14 +368,15 @@ class AliasResolver:
     ) -> tuple[str, Path | None, list[str]]:
         """默认只匹配 PNG。提供资料目录时合并候选，让同名 JSON 优先于模糊 PNG。"""
         target_dir = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
-        return self._resolve_in_dir(
-            raw_name,
-            target_dir,
-            ".png",
-            fallback_chars_dir=fallback_chars_dir,
-            allow_prefix=allow_prefix,
-            allow_substring=allow_substring,
-        )
+        with guard_directory(target_dir):
+            return self._resolve_in_dir(
+                raw_name,
+                target_dir,
+                ".png",
+                fallback_chars_dir=fallback_chars_dir,
+                allow_prefix=allow_prefix,
+                allow_substring=allow_substring,
+            )
 
     def resolve_card_path(
         self,
@@ -395,13 +397,14 @@ class AliasResolver:
     ) -> tuple[str, Path | None, list[str]]:
         """定位已抓取本地角色 JSON，返回 (标准名, 文件路径或None, 歧义候选列表)。"""
         target_dir = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
-        return self._resolve_in_dir(
-            raw_name,
-            target_dir,
-            ".json",
-            allow_prefix=allow_prefix,
-            allow_substring=allow_substring,
-        )
+        with guard_directory(target_dir):
+            return self._resolve_in_dir(
+                raw_name,
+                target_dir,
+                ".json",
+                allow_prefix=allow_prefix,
+                allow_substring=allow_substring,
+            )
 
     def resolve_json_path(
         self,
@@ -418,7 +421,8 @@ class AliasResolver:
         d = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
         if not d.is_dir():
             return []
-        return sorted(p.stem for p in d.glob("*.png") if _is_public_file(p, ".png"))
+        with guard_directory(d):
+            return sorted(p.stem for p in d.glob("*.png") if _is_public_file(p, ".png"))
 
     @staticmethod
     def list_available_chars(data_chars_dir: Path | None = None) -> list[str]:
@@ -426,7 +430,8 @@ class AliasResolver:
         d = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
         if not d.is_dir():
             return []
-        return sorted(p.stem for p in d.glob("*.json") if _is_public_file(p, ".json"))
+        with guard_directory(d):
+            return sorted(p.stem for p in d.glob("*.json") if _is_public_file(p, ".json"))
 
 
 class MultiGameAliasResolver:

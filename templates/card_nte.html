@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% set meta = meta or {} %}
 
 {% block title %}{{ character.name }} - 异环角色一图流{% endblock %}
 
@@ -415,7 +416,7 @@
 
         <div class="hero-tags">
           {% if meta.guide_pending %}<span class="role-tag">{{ '国服' if meta.cn_notice else '' }}角色档案 · 攻略待补全</span>{% endif %}
-          {% for tag in character.role_tags if tag not in [character.role, character.element, character.element ~ '系'] %}
+          {% for tag in (character.role_tags or []) if tag not in [character.role, character.element, character.element ~ '系'] %}
           <span class="role-tag">{{ tag }}</span>
           {% endfor %}
         </div>
@@ -426,13 +427,14 @@
       {% endif %}
 
       {% set detailed_nodes = meta.guide_pending and character.awakenings and not character.awakening_summary %}
-      {% if (character.awakenings and not detailed_nodes) or character.resonances or character.resonance_note %}
+      {% set show_nodes = character.awakenings and not detailed_nodes %}
+      {% if show_nodes or character.resonances or character.resonance_note %}
       <div class="chain-block">
         <div class="chain-header">
-          <span class="chain-title">{{ '共鸣效果' if detailed_nodes else '自选觉醒与共鸣解析' }}</span>
-          <span class="sec-code">{{ 'RESONANCE // A3 · A6' if detailed_nodes else 'AWAKENING // A1 - A6' }}</span>
+          <span class="chain-title">{{ '自选觉醒与共鸣解析' if show_nodes else '共鸣效果' }}</span>
+          <span class="sec-code">{{ 'AWAKENING // A1 - A6' if show_nodes else 'RESONANCE // A3 · A6' }}</span>
         </div>
-        {% if not detailed_nodes %}
+        {% if show_nodes %}
         {% if character.awakening_summary %}<div class="chain-summary-text">{{ character.awakening_summary }}</div>{% endif %}
         <div class="chain-matrix">
           {% for aw in character.awakenings %}
@@ -562,7 +564,7 @@
       {% endif %}
 
       {% if not split_passives %}
-        {% for passive in skills.passives %}{{ effect_line(passive) }}{% endfor %}
+        {% for passive in skills.passives or [] %}{{ effect_line(passive) }}{% endfor %}
       {% endif %}
       {% if skills.trait_summary %}
       <div class="trait-box"><strong>{% if skills.trait_name %}特性「{{ skills.trait_name }}」{% else %}核心特性{% endif %}：</strong>{{ skills.trait_summary }}</div>
@@ -585,7 +587,7 @@
           {{ character.name }}携带{{ bench.set }}，主词条选{{ bench.main_stat }}。
         </div>
         <div class="bench-roster">
-          {% for member in bench.team %}
+          {% for member in bench.team or [] %}
           <div class="bench-member">
             <span><strong>{{ member }}</strong> · {{ bench.roles[loop.index0] }}</span>
             <span>{{ bench.arcs[loop.index0] }}</span>
@@ -620,7 +622,10 @@
   </section>
   {% endif %}
 
-  {% if cartridges.sets or cartridges.main_stats or cartridges.sub_stats %}
+  {% set cart_sets = (cartridges.sets or []) | selectattr('name') | list %}
+  {% set has_sets = cart_sets or (cartridges.console_spec and cartridges.console_spec.effect) %}
+  {% set has_stats = cartridges.main_stats or cartridges.sub_stats or cartridges.note %}
+  {% if has_sets or has_stats %}
   <section class="section">
     <div class="sec-head">
       <div class="sec-title-wrap">
@@ -630,9 +635,10 @@
       <span class="sec-code">CARTRIDGES // CONSOLE AFFIXES</span>
     </div>
 
-    <div class="cart-grid">
+    <div class="cart-grid"{% if not (has_sets and has_stats) %} style="grid-template-columns: 1fr"{% endif %}>
+      {% if has_sets %}
       <div class="cart-left">
-        {% for cs in cartridges.sets %}
+        {% for cs in cart_sets %}
         <div class="cart-card">
           {% if cs.icon_local %}<img class="cart-icon" src="{{ cs.icon_local }}" alt="{{ cs.name }}" />{% endif %}
           <div>
@@ -640,8 +646,8 @@
               <span class="cart-name">{{ cs.name }}</span>
               <span class="cart-tag">{{ cs.tag }}</span>
             </div>
-            <div class="cart-eff"><strong>2件套：</strong>{{ cs.two_pc }}</div>
-            <div class="cart-eff"><strong>4件套：</strong>{{ cs.four_pc }}</div>
+            {% if cs.two_pc %}<div class="cart-eff"><strong>2件套：</strong>{{ cs.two_pc }}</div>{% endif %}
+            {% if cs.four_pc %}<div class="cart-eff"><strong>4件套：</strong>{{ cs.four_pc }}</div>{% endif %}
           </div>
         </div>
         {% endfor %}
@@ -653,7 +659,10 @@
         {% endif %}
       </div>
 
+      {% endif %}
+      {% if has_stats %}
       <div class="cart-right">
+        {% if cartridges.main_stats %}
         <div>
           <div class="affix-label">空幕主词条优先级</div>
           <div class="affix-chain">
@@ -664,6 +673,8 @@
           </div>
         </div>
 
+        {% endif %}
+        {% if cartridges.sub_stats %}
         <div>
           <div class="affix-label">驱动块副词条优先级</div>
           <div class="affix-chain">
@@ -673,8 +684,10 @@
             {% endfor %}
           </div>
         </div>
+        {% endif %}
         {% if cartridges.note %}<div class="build-hint"><strong>选套建议</strong>{{ cartridges.note }}</div>{% endif %}
       </div>
+      {% endif %}
     </div>
   </section>
   {% endif %}
@@ -704,7 +717,7 @@
         </div>
 
         <div class="avatar-strip">
-          {% for m in tm.members %}
+          {% for m in tm.members or [] %}
           <div class="mate-item {% if m.name == character.name %}is-self{% endif %}">
             <div class="mate-avatar">
               {% if m.avatar_local %}

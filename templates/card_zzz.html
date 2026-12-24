@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% set meta = meta or {} %}
 
 {% block title %}{{ character.name }} - 绝区零角色一图流{% endblock %}
 
@@ -444,7 +445,7 @@
         </div>
 
         <div class="hero-tags">
-          {% for tag in character.role_tags if tag not in [character.specialty, character.element] %}
+          {% for tag in (character.role_tags or []) if tag not in [character.specialty, character.element] %}
           <span class="role-tag">{{ tag }}</span>
           {% endfor %}
         </div>
@@ -455,7 +456,7 @@
       {% endif %}
 
       {% set nodes = [] %}
-      {% for c in character.mindscapes %}
+      {% for c in character.mindscapes or [] %}
         {% if c.summary or c.gain_text or (c.title and not c.title.startswith('意象影画 ')) %}
           {% set _ = nodes.append(c) %}
         {% endif %}
@@ -615,7 +616,7 @@
     <div class="disc-grid"{% if not (has_sets and has_stats) %} style="grid-template-columns: 1fr"{% endif %}>
       {% if has_sets %}
       <div class="disc-left">
-        {% for ds in drive_discs.four_pc %}
+        {% for ds in drive_discs.four_pc or [] %}
         <div class="disc-card">
           {% if ds.icon_local %}<img class="disc-icon" src="{{ ds.icon_local }}" alt="{{ ds.name }}" />{% endif %}
           <div>
@@ -718,7 +719,7 @@
         </div>
 
         <div class="avatar-strip">
-          {% for m in tm.members %}
+          {% for m in tm.members or [] %}
           <div class="mate-item {% if m.name == character.name %}is-self{% endif %}">
             <div class="mate-avatar">
               {% if m.avatar_local %}

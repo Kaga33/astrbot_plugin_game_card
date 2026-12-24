@@ -16,7 +16,7 @@ from ...dict_cache import load_cached_dict, save_cached_dict
 from ...paths import BUNDLED_DATA_DIR
 from ...quality import detect_english_leak
 from . import everness
-from .domestic import CN_TIME, _NAME, _NOTICE
+from .domestic import CN_TIME, _NAME, _NOTICE, historical_release
 from .station import STATION, _SLOTS
 
 GUIDES = BUNDLED_DATA_DIR / "guides" / "nte"
@@ -48,9 +48,11 @@ def revision(name: str) -> str:
 
 def changed(card: dict) -> bool:
     meta = card.get("meta") or {}
-    if not meta.get("cn_notice"):
+    name = (card.get("character") or {}).get("name")
+    # 老版本新装时公告可能已经离开窗口。只有独立确认过开放的同名角色才补查随包攻略。
+    if not meta.get("cn_notice") and not historical_release(name):
         return False
-    installed = revision((card.get("character") or {}).get("name"))
+    installed = revision(name)
     return bool(installed and installed != meta.get("cn_guide_revision"))
 
 

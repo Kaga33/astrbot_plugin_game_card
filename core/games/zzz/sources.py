@@ -26,14 +26,9 @@ from ...dict_cache import (
     first_asset_url,
     is_retryable_http_error,
     load_cached_dict,
-    load_url_manifest,
     resolve_rsc_value,
     save_cached_dict,
-    save_url_manifest,
-    seed_url_manifest_entry,
-    should_redownload_asset,
     trim_transparent_image,
-    update_url_manifest_entry,
 )
 from ...paths import GameRuntimePaths
 from ...quality import detect_english_leak, evaluate_card_quality, has_cjk, has_profile_mismatch
@@ -2020,58 +2015,26 @@ def _asset_referer(url: str) -> str:
     return "https://baike.mihoyo.com/"
 
 
-def _localize_asset(
-    url: str,
-    rel_path: str,
+def _asset_localizer(
     game_paths: GameRuntimePaths | None,
     *,
     proxy: str | None = None,
     url_manifest: dict[str, str] | None = None,
     failed_urls: set[str] | None = None,
-    redownload_if_untracked: bool | None = None,
-) -> str:
-    if not url or game_paths is None:
-        return ""
-    dest = game_paths.data_dir / rel_path
-    existing_ok = dest.is_file() and dest.stat().st_size > 0
-    if failed_urls is not None and url in failed_urls:
-        return rel_path if existing_ok else ""
-    manifest_path = game_paths.assets_dir / ".url_manifest.json"
-    local_manifest = url_manifest if url_manifest is not None else load_url_manifest(manifest_path)
-    if redownload_if_untracked is None:
-        redownload_if_untracked = rel_path.endswith(("/portrait.png", "/stand.png"))
-    need_download = should_redownload_asset(
-        dest,
-        url,
-        local_manifest,
-        rel_path,
-        redownload_if_untracked=redownload_if_untracked,
+) -> AssetLocalizer:
+    return AssetLocalizer(
+        game_paths,
+        url_manifest=url_manifest,
+        failed_urls=failed_urls,
+        download_fn=lambda u, d, force=False: _download_image_png(
+            u,
+            d,
+            referer=_asset_referer(u),
+            proxy=proxy,
+            force=force,
+            trim_alpha=(d.name == "stand.png"),
+        ),
     )
-    if not need_download and existing_ok:
-        seed_url_manifest_entry(local_manifest, rel_path, url)
-        if url_manifest is None:
-            save_url_manifest(manifest_path, local_manifest)
-        return rel_path
-    ok = _download_image_png(
-        url,
-        dest,
-        referer=_asset_referer(url),
-        proxy=proxy,
-        force=need_download,
-    )
-    if ok:
-        update_url_manifest_entry(
-            None if url_manifest is not None else manifest_path,
-            local_manifest,
-            rel_path,
-            url,
-        )
-        return rel_path
-    if failed_urls is not None:
-        failed_urls.add(url)
-    if existing_ok:
-        return rel_path
-    return ""
 
 
 def _parse_pct_float(val: Any) -> float:
@@ -2121,19 +2084,7 @@ def assemble_zzz_character(
     hoyo_detail = hoyo_detail if isinstance(hoyo_detail, dict) else {}
     prydwen_data = prydwen_data if isinstance(prydwen_data, dict) else {}
     bwiki_data = bwiki_data if isinstance(bwiki_data, dict) else {}
-    localizer = AssetLocalizer(
-        game_paths,
-        url_manifest=url_manifest,
-        failed_urls=failed_urls,
-        download_fn=lambda u, d, force=False: _download_image_png(
-            u,
-            d,
-            referer=_asset_referer(u),
-            proxy=proxy,
-            force=force,
-            trim_alpha=(d.name == "stand.png"),
-        ),
-    )
+    localizer = _asset_localizer(game_paths, proxy=proxy, url_manifest=url_manifest, failed_urls=failed_urls)
 
     p_char_raw = prydwen_data.get("character")
     p_char: dict[str, Any] = p_char_raw if isinstance(p_char_raw, dict) else {}

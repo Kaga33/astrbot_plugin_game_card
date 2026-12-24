@@ -1,4 +1,4 @@
-"""不安装 AstrBot 也能验证宿主联调的文件范围和退出清理。"""
+"""不安装 AstrBot 也能验证指令边界、宿主联调的文件范围和退出清理。"""
 
 import os
 import stat
@@ -10,6 +10,48 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests import astrbot_host_smoke as host
+from tests.test_phase4_scheduler import _FakeContext, _FakeEvent, _restore_modules
+from tests.test_phase7_reliability import _load_main_module
+
+
+class TestHostCommands(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.module, saved = _load_main_module(Path(tmp.name), "game_card_host_commands")
+        self.addCleanup(_restore_modules, saved)
+
+    def test_direct_query_does_not_capture_spaced_subcommands(self):
+        direct = self.module.CARD_DIRECT_QUERY_PATTERN
+        for prefix in ("card", "/card", "[主人(123)] /card"):
+            for sep in (" ", "   ", "\t ", " \u3000"):
+                for sub in ("help text", "games", "sub 鸣潮", "subs", "unsub all", "sync nte fix"):
+                    message = prefix + sep + sub
+                    with self.subTest(message=message):
+                        self.assertIsNone(direct.search(message))
+                for query in ("联调角色", "鸣潮 联调角色", "subzero"):
+                    message = prefix + sep + query
+                    with self.subTest(message=message):
+                        self.assertEqual(direct.search(message).group(1), query)
+
+    async def test_query_with_suffix_is_handled_once_by_command(self):
+        plugin = self.module.GameCardPlugin(_FakeContext(), config={
+            "enable_auto_sync": False, "enable_on_demand_sync": False,
+        })
+        paths = plugin.paths.for_game(host.GAME)
+        paths.ensure_dirs()
+        image = paths.cards_dir / f"{host.SAMPLE}.png"
+        image.write_bytes(b"cached")
+        for message, handler in (
+            (f"/card 鸣潮 {host.SAMPLE}一图流", plugin.on_card_direct_query),
+            (f"card 鸣潮 {host.SAMPLE} 的一图流", plugin.on_card_direct_query),
+            (f"[主人(123)] /card 鸣潮 {host.SAMPLE}一图流", plugin.on_card_direct_query),
+            (f"/一图流 鸣潮 {host.SAMPLE}一图流", plugin.cmd_yituliu_alias),
+        ):
+            with self.subTest(message=message):
+                event = _FakeEvent(umo="group:test", message_str=message)
+                self.assertEqual([item async for item in plugin.on_game_card_query(event)], [])
+                self.assertEqual([item async for item in handler(event)], [("image", str(image))])
 
 
 class TestHostIsolation(unittest.TestCase):

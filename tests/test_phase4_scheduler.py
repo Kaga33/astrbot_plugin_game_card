@@ -55,6 +55,9 @@ class _FakeAdapter:
             raise self.probe_error
         return list(self.catalog)
 
+    def probe_catalog_for_runtime(self, *, runtime_paths: RuntimePaths, proxy=None):
+        return self.probe_catalog(proxy=proxy)
+
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         name = (char_json.get("character") or {}).get("name", "")
         ok, missing = self.ready_map.get(name, (True, []))
@@ -191,12 +194,11 @@ def _step_coro(coro):
 
 
 def _collect_async_gen(agen):
-    items = []
-    while True:
-        try:
-            items.append(_step_coro(agen.__anext__()))
-        except StopAsyncIteration:
-            return items
+    """用真实事件循环执行指令，覆盖目录探测任务的共享和取消。"""
+    async def collect():
+        return [item async for item in agen]
+
+    return asyncio.run(collect())
 
 
 class _ImmediateLock:

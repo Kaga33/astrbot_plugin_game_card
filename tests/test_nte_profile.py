@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import tempfile
 import unittest
-from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 from urllib.error import HTTPError
 
@@ -124,6 +123,7 @@ class TestNteProfile(unittest.TestCase):
                 self.assertEqual(station_rate(html.replace(before, after), *args), "")
         self.assertEqual(station_rate(html + html, *args), "")
         unavailable = HTTPError("url", 404, "not found", {}, None)
+        self.addCleanup(unavailable.close)
         profiles = NteProfiles(self.paths.data_dir, Mock(side_effect=[html, unavailable, unavailable]))
         self.assertEqual(profiles._rate("1004", *args), "10")
         self.assertEqual(profiles._rate("1004", *args), "10")
@@ -202,7 +202,9 @@ class TestNteProfile(unittest.TestCase):
         self.assertEqual(first["id"], "1036")
         self.assertTrue(get.call_args.args[0].endswith("/core/characters/1036.json"))
         self.assertEqual(sleep.call_count, 1)
-        unavailable = Mock(side_effect=HTTPError("url", 404, "not found", {}, None))
+        missing = HTTPError("url", 404, "not found", {}, None)
+        self.addCleanup(missing.close)
+        unavailable = Mock(side_effect=missing)
         self.assertEqual(NteProfiles(cache, unavailable).fetch("残虹"), first)
         self.assertEqual(sleep.call_count, 1)
         profiles.tables["core/characters"]["characters"].append({**self.entry, "id": "1020"})
@@ -212,7 +214,9 @@ class TestNteProfile(unittest.TestCase):
             NteProfiles(cache / "empty", unavailable).fetch("残虹")
 
     def test_missing_or_broken_table_retries_and_local_write_failure_keeps_data(self):
-        get = Mock(side_effect=[HTTPError("url", 404, "gone", {}, None), json.dumps({"forks": [{"id": "ok"}]})])
+        gone = HTTPError("url", 404, "gone", {}, None)
+        self.addCleanup(gone.close)
+        get = Mock(side_effect=[gone, json.dumps({"forks": [{"id": "ok"}]})])
         profiles = NteProfiles(self.paths.data_dir, get)
         with patch("core.games.nte.profile.load_cached_dict", return_value={"forks": "broken"}):
             self.assertEqual(profiles._index("forks"), {})

@@ -20,6 +20,7 @@ from core import (
     get_template_hash,
     resolve_game_id,
 )
+from core.dict_cache import trim_portrait_file_if_needed
 from core.games.nte.sources import (
     assemble_nte_character,
     build_nte_dictionaries,
@@ -43,7 +44,6 @@ from core.games.nte.sources import (
     translate_console_spec,
     translate_stat_expr,
     translate_team_name,
-    trim_portrait_file_if_needed,
     trim_transparent_image,
 )
 from core.paths import TEMPLATES_DIR, RuntimePaths
@@ -627,11 +627,12 @@ class TestPhase8Nte(unittest.TestCase):
     def test_prydwen_nte_character_retry_and_404_fail_fast(self) -> None:
         ok_html = _prydwen_nte_html_fixture(slug="nanally")
         with (
+            urllib.error.HTTPError("https://ex", 503, "Service Unavailable", {}, io.BytesIO(b"")) as transient,
             mock.patch(
                 "core.games.nte.sources.http_get_text",
                 side_effect=[
                     urllib.error.URLError("transient"),
-                    urllib.error.HTTPError("https://ex", 503, "Service Unavailable", {}, io.BytesIO(b"")),
+                    transient,
                     "<html><body>empty</body></html>",
                     ok_html,
                 ],
@@ -643,10 +644,8 @@ class TestPhase8Nte(unittest.TestCase):
             self.assertEqual(mock_sleep.call_count, 3)
 
         with (
-            mock.patch(
-                "core.games.nte.sources.http_get_text",
-                side_effect=urllib.error.HTTPError("https://ex", 404, "Not Found", {}, io.BytesIO(b"")),
-            ),
+            urllib.error.HTTPError("https://ex", 404, "Not Found", {}, io.BytesIO(b"")) as missing,
+            mock.patch("core.games.nte.sources.http_get_text", side_effect=missing),
             mock.patch("core.games.nte.sources.time.sleep") as mock_404_sleep,
         ):
             with self.assertRaises(urllib.error.HTTPError):

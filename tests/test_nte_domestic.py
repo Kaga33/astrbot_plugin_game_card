@@ -6,12 +6,11 @@ import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 from core import CatalogEntry, PushStateStore, RuntimePaths, UpdateScheduler
-from core.dict_cache import card_regressions
-from core.games.nte import adapter, sources
+from core.dict_cache import card_regressions, load_cached_dict, save_cached_dict
+from core.games.nte import adapter, cn_guide, domestic, sources
 from core.games.nte.adapter import NteAdapter
 from core.games.nte.domestic import NEWS, fetch_cn_releases, merge_cn_releases, released_characters
 from core.games.nte.station import fetch_station_profile, parse_station_profile
@@ -128,6 +127,198 @@ class TestNteDomestic(unittest.TestCase):
         merged = merge_cn_releases([{"entry_id": "871", "name": "妮夏", "update_at": "old"}], entries)
         self.assertEqual([(i["entry_id"], i["update_at"]) for i in merged], [("871", "old")])
         self.assertEqual(merged[0]["cn_released_at"], entries[0]["start"])
+
+    def test_historical_release_after_notice_rotation_is_read_only_and_catalog_scoped(self):
+        # 合成后续公告挤出 1.6。两篇公告的预算不变，不读取攻略或额外请求原公告。
+        later = datetime(2027, 3, 1, tzinfo=timezone.utc)
+        version, maintenance = NEWS + "20270127/1.html", NEWS + "20270217/2.html"
+        index = (INDEX + f'<a href="{version}"><h2>《异环》1.7版本更新公告</h2></a>'
+                 + f'<a href="{maintenance}"><h2>《异环》2月18日停服维护公告</h2></a>')
+        pages = {NEWS + "index.html": index, version: "", maintenance: ""}
+        cache = self.cache / "cn_releases.json"
+        with (
+            patch.object(domestic, "datetime", wraps=datetime) as clock,
+            patch.object(adapter, "http_get_text", side_effect=lambda url, **kw: pages[url]) as http,
+            patch.object(adapter, "fetch_bwiki_catalog", return_value=[{"name": "残虹"}]) as bw,
+            patch.object(adapter, "fetch_prydwen_nte_catalog", return_value=UPCOMING) as international,
+            patch.object(cn_guide, "_bundled", side_effect=AssertionError("阶段一不得读取攻略")),
+        ):
+            clock.now.return_value = later
+
+            def probe():
+                http.reset_mock()
+                entries = self.game.probe_catalog_for_runtime(runtime_paths=self.root)
+                self.assertEqual([c.args[0] for c in http.call_args_list], list(pages))
+                self.assertIn("残虹", [e.name for e in entries])
+                row, = [e for e in entries if e.name == "妮夏"]
+                self.assertEqual(row.raw["cn_notice"], NOTICE)
+                self.assertTrue(row.raw["cn_historical"])
+                self.assertEqual(row.released_at, "2026-12-17T11:00:00+08:00")
+                return row
+
+            self.assertEqual(probe().entry_id, "cn:妮夏")
+            international.side_effect = TimeoutError()
+            self.assertEqual(probe().entry_id, "cn:妮夏")
+            international.side_effect = None
+            international.return_value = [{"slug": "nitsa", "is_upcoming": False, "updatedAt": "p1"}]
+            row = probe()
+            self.assertEqual((row.entry_id, row.update_at), ("prydwen:nitsa", "p1"))
+            bw.return_value.append({"name": "妮夏", "entry_id": "157", "update_at": "b2"})
+            row = probe()
+            self.assertEqual((row.entry_id, row.update_at), ("157", "b2"))
+            bw.return_value = []
+            with self.assertRaises(RuntimeError):
+                self.game.probe_catalog_for_runtime(runtime_paths=self.root)
+        self.assertFalse(cache.exists())
+
+    def test_history_cannot_replace_empty_or_conflicting_primary_catalog_in_either_stage(self):
+        for rows, error in (
+            ([], RuntimeError),
+            ([{"entry_id": "1", "name": "妮夏"}, {"entry_id": "2", "name": "妮·夏"}], ValueError),
+            ([{"entry_id": "1", "name": "妮夏"}, {"entry_id": "1", "name": "残虹"}], ValueError),
+        ):
+            with self.subTest(rows=rows), patch.object(adapter, "fetch_bwiki_catalog", return_value=rows), \
+                    patch.object(adapter, "fetch_prydwen_nte_catalog") as prydwen, \
+                    patch.object(adapter, "fetch_bwiki_dictionaries") as dictionaries, \
+                    patch.object(adapter, "fetch_cn_releases") as notices:
+                with self.assertRaises(error):
+                    self.game.probe_catalog_for_runtime(runtime_paths=self.root)
+                with self.assertRaises(error):
+                    self.game.sync_all(chars=["妮夏"], data_dir=self.root.data_dir)
+                prydwen.assert_not_called()
+                dictionaries.assert_not_called()
+                notices.assert_not_called()
+
+    def test_historical_release_respects_opening_delay_and_live_cache_priority(self):
+        cache = self.cache / "cn_releases.json"
+        args = dict(proxy=None, timeout=1, cache=cache)
+        offline = Mock(side_effect=OSError())
+        self.assertFalse(fetch_cn_releases(offline, **args, now=NOW - timedelta(seconds=1)))
+        row, = fetch_cn_releases(offline, **args, now=NOW, persist=True)
+        self.assertEqual((row["name"], row["grade"], row["notice"]), ("妮夏", "S", NOTICE))
+        delayed = f'<a href="{NEWS}20261217/1.html"><h2>延迟开服公告</h2></a>'
+        self.assertFalse(fetch_cn_releases(Mock(return_value=delayed), **args, now=NOW))
+        self.assertFalse(fetch_cn_releases(offline, **args, now=NOW + timedelta(days=1), persist=True))
+        self.assertFalse(cache.exists())  # 不将随包回退另存成当轮抓取的公告。
+        http = Mock(side_effect=lambda url, **kw: {
+            NEWS + "index.html": INDEX, NOTICE: ARTICLE.replace("11:00", "12:00"),
+        }[url])
+        self.assertFalse(fetch_cn_releases(http, **args, now=NOW))
+        live = fetch_cn_releases(http, **args, now=NOW + timedelta(days=1), persist=True)
+        self.assertEqual(live, [{"name": "妮夏", "grade": "S", "notice": NOTICE,
+                                 "start": "2026-12-17T12:00:00+08:00"}])
+        self.assertEqual(fetch_cn_releases(offline, **args, now=NOW + timedelta(days=2)), live)
+
+    def test_corrected_opening_overrides_only_the_same_notice_in_history_and_cache(self):
+        old = released_characters(ARTICLE, NOTICE, NOW)[0]
+        other = {**old, "name": "合成甲"}
+        page = ARTICLE.replace("12月17日版本更新后", "12月19日11:00")
+        pages = {NEWS + "index.html": INDEX, NOTICE: page}
+        http = Mock(side_effect=lambda url, **kw: pages[url])
+        offline = Mock(side_effect=TimeoutError())
+        before = NOW + timedelta(days=1)
+        after = NOW + timedelta(days=2)
+        for warm in (False, True):
+            with self.subTest(warm=warm):
+                cache = self.cache / f"correction-{warm}" / "cn_releases.json"
+                args = dict(proxy=None, timeout=1, cache=cache)
+                if warm:
+                    save_cached_dict(cache, {"releases": [old, other]})
+                expected = [other] if warm else []
+                initial = cache.read_bytes() if warm else None
+                self.assertEqual(fetch_cn_releases(http, **args, now=before), expected)
+                self.assertEqual(cache.read_bytes() if cache.exists() else None, initial)
+                self.assertEqual(fetch_cn_releases(offline, **args, now=after + timedelta(days=1)), expected)
+                self.assertEqual(fetch_cn_releases(http, **args, now=before, persist=True), expected)
+                if warm:
+                    self.assertEqual(load_cached_dict(cache)["releases"], expected)
+                else:
+                    self.assertFalse(cache.exists())
+                self.assertEqual(fetch_cn_releases(offline, **args, now=after - timedelta(seconds=1)), expected)
+                updated = expected + released_characters(page, NOTICE, after)
+                self.assertEqual(fetch_cn_releases(http, **args, now=after, persist=True), updated)
+                self.assertEqual(load_cached_dict(cache), {"releases": updated})
+                self.assertEqual(fetch_cn_releases(offline, **args, now=after), updated)
+
+        # 同名其他公告独立核实，不能被旧地址的改期覆盖。未开放的新棋盘也不入缓存。
+        cache = self.cache / "elsewhere.json"
+        other_notice = {**old, "notice": NEWS + "20261217/1.html"}
+        save_cached_dict(cache, {"releases": [other_notice]})
+        self.assertEqual(fetch_cn_releases(http, proxy=None, cache=cache, timeout=1, now=before), [other_notice])
+        pages[NOTICE] = page.replace("妮夏", "绘莉")
+        cache = self.cache / "unreleased.json"
+        fetch_cn_releases(http, proxy=None, cache=cache, timeout=1, now=before, persist=True)
+        self.assertFalse(cache.exists())
+
+    def test_delayed_maintenance_blocks_the_cached_opening_on_the_same_day(self):
+        cache = self.cache / "cn_releases.json"
+        old = released_characters(ARTICLE, NOTICE, NOW)[0]
+        save_cached_dict(cache, {"releases": [old]})
+        delayed = f'<a href="{NEWS}20261217/1.html"><h2>延迟开服公告</h2></a>'
+        pages = {NEWS + "index.html": INDEX + delayed, NOTICE: ARTICLE}
+        http = Mock(side_effect=lambda url, **kw: pages[url])
+        args = dict(proxy=None, timeout=1, cache=cache)
+        self.assertFalse(fetch_cn_releases(http, **args, now=NOW))
+        pages[NEWS + "index.html"] = delayed
+        self.assertFalse(fetch_cn_releases(http, **args, now=NOW))
+        self.assertFalse(fetch_cn_releases(http, **args, now=NOW + timedelta(days=1)))
+        pages[NEWS + "index.html"] = INDEX
+        self.assertEqual(fetch_cn_releases(http, **args, now=NOW + timedelta(days=1)), [old])
+
+    def test_history_delay_is_bounded_and_cannot_create_a_release(self):
+        cache = self.cache / "cn_releases.json"
+        args = dict(proxy=None, timeout=1, cache=cache, now=NOW + timedelta(days=1))
+        offline = Mock(side_effect=TimeoutError())
+        history = fetch_cn_releases(offline, **args)
+        for notice, until in (
+            (NOTICE, "2026-12-17T11:00:00+08:00"), (NOTICE, None), (NOTICE, "2027-01-07"),
+            (NOTICE, "2099-01-01T00:00:00+08:00"), (NEWS + "20261217/1.html", "2027-01-07T11:00:00+08:00"),
+        ):
+            item = {"notice": notice, "until": until}
+            save_cached_dict(cache, {"releases": [], "history_delays": {"妮夏": item, "绘莉": item}})
+            self.assertEqual(fetch_cn_releases(offline, **args), history)
+
+    def test_notice_never_attaches_to_ambiguous_or_conflicting_identity(self):
+        release = domestic.historical_release("妮夏", NOW)
+        self.assertEqual(release, released_characters(ARTICLE, NOTICE, NOW)[0])
+        for row in (release, {**release, "historical": True}):
+            for character in ({"name": "妮·夏"}, {"name": "妮夏", "rarity_grade": "A"}, {"name": "妮夏", "rarity": 4}):
+                rows = [{"entry_id": "1", **character}]
+                self.assertEqual(merge_cn_releases(rows, [row]), rows)
+            for alias in ("妮·夏", "妮夏"):
+                rows = [{"entry_id": "1", "name": alias}, {"entry_id": "2", "name": "妮夏"}]
+                self.assertEqual(merge_cn_releases(rows, [row]), rows)
+            unknown = {"entry_id": "3", "name": "妮夏", "rarity_grade": "", "rarity": 0}
+            for grade, rarity in (("S", 5), ("A", 4)):
+                merged, = merge_cn_releases([unknown], [{**row, "grade": grade}])
+                self.assertEqual((merged["entry_id"], merged["rarity_grade"], merged["rarity"]), ("3", grade, rarity))
+
+    def test_phase_one_reads_only_the_selected_runtime_release_cache(self):
+        other = RuntimePaths.from_data_dir(self.root.data_dir / "another")
+
+        def cache(root, name):
+            target = root.for_game("nte").data_dir / "cache" / "cn_releases.json"
+            item = {"name": name, "grade": "A", "notice": NEWS + "20261214/1.html",
+                    "start": "2026-12-15T11:00:00+08:00"}
+            save_cached_dict(target, {"releases": [item]})
+            return target
+
+        paths = (cache(other, "合成甲"), cache(self.root, "合成乙"))
+        before = [p.read_bytes() for p in paths]
+        with (
+            patch.object(domestic, "datetime", wraps=datetime) as clock,
+            patch.object(adapter, "fetch_bwiki_catalog", return_value=[{"name": "残虹"}]),
+            patch.object(adapter, "fetch_prydwen_nte_catalog", return_value=[]),
+            patch.object(adapter, "http_get_text", side_effect=TimeoutError()),
+            patch.object(adapter, "get_runtime_paths", return_value=other) as default,
+        ):
+            clock.now.return_value = NOW + timedelta(days=5)
+            local = self.game.probe_catalog_for_runtime(runtime_paths=self.root)
+            default.assert_not_called()
+            self.assertEqual({e.name for e in local}, {"残虹", "妮夏", "合成乙"})
+            self.assertEqual({e.name for e in self.game.probe_catalog()}, {"残虹", "妮夏", "合成甲"})
+            default.assert_called_once_with(auto_migrate=False)
+        self.assertEqual([p.read_bytes() for p in paths], before)
 
     def test_catalog_has_cn_release_not_an_upcoming_link_or_future_story_character(self):
         links = sources.parse_prydwen_nte_catalog('<a href="/neverness-to-everness/characters/ellie">Ellie</a>')

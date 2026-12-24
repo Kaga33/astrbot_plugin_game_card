@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from .aliases import safe_filename
 from .legacy_guides import replaces_default_order
-from .storage import atomic_write_text
+from .storage import atomic_write_text, durable_write_text
 from .quality import evaluate_card_quality, has_profile_mismatch, nte_guide_gaps
 
 
@@ -56,7 +56,7 @@ def load_cached_dict(cache_path: Path) -> dict[str, Any] | None:
     return loaded
 
 
-def save_cached_dict(cache_path: Path, payload: dict[str, Any]) -> None:
+def save_cached_dict(cache_path: Path, payload: dict[str, Any], *, durable: bool = False) -> None:
     """原子持久化外部词典数据至磁盘缓存。"""
     p = Path(cache_path)
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -64,7 +64,8 @@ def save_cached_dict(cache_path: Path, payload: dict[str, Any]) -> None:
         "saved_at": _now_iso(),
         "data": payload,
     }
-    atomic_write_text(p, json.dumps(envelope, ensure_ascii=False, indent=2))
+    write = durable_write_text if durable else atomic_write_text
+    write(p, json.dumps(envelope, ensure_ascii=False, indent=2))
 
 
 def load_url_manifest(manifest_path: Path) -> dict[str, str]:

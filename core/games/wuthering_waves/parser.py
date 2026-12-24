@@ -6,7 +6,6 @@ import hashlib
 import io
 import tempfile
 from copy import deepcopy
-import json
 import re
 from collections import OrderedDict
 from datetime import datetime
@@ -14,6 +13,7 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+from ...sync_result import read_local_profile
 from ...aliases import normalize_key
 from ...dict_cache import (
     first_asset_url,
@@ -664,11 +664,8 @@ def find_topic_id(
 
 def is_char_missing_data(json_path: Path, template_hash: str) -> bool:
     """判断角色 JSON 是否存在武器/声骸/配队数据缺失或需要补刷。"""
-    if not json_path.exists() or json_path.stat().st_size == 0:
-        return True
-    try:
-        d = json.loads(json_path.read_text(encoding="utf-8"))
-    except Exception:
+    d = read_local_profile(json_path)
+    if d is None:
         return True
     if not isinstance(d, dict) or has_profile_mismatch(DEFAULT_GAME_ID, d, file_stem=json_path.stem):
         return True

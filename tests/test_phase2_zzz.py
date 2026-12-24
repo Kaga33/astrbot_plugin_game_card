@@ -26,11 +26,9 @@ from core.games.zzz import sources
 from core.games.zzz.adapter import _refresh_override_status, is_zzz_char_missing_data
 from core.games.zzz.sources import (
     _format_engine_substat,
-    _localize_asset,
     _resolve_prydwen_slug,
     assemble_zzz_character,
     build_en_zh_dictionaries,
-    build_zzz_kb_markdown,
     fetch_hoyowiki_agent_detail,
     fetch_hoyowiki_dictionaries,
     fetch_prydwen_character,
@@ -44,6 +42,14 @@ from core.games.zzz.sources import (
 from core.dict_cache import card_regressions, compute_url_hash, load_cached_dict, should_preserve_existing_card
 from core.quality import evaluate_card_quality
 from core.paths import TEMPLATES_DIR, RuntimePaths
+
+
+def _localize_one(url, rel_path, gp, *, url_manifest=None, failed_urls=None):
+    target = {}
+    localizer = sources._asset_localizer(gp, url_manifest=url_manifest, failed_urls=failed_urls)
+    localizer.bind(target, "local", url, rel_path)
+    localizer.flush(save_manifest=url_manifest is None)
+    return target["local"]
 
 
 def _obc_fixture() -> dict:
@@ -1325,11 +1331,13 @@ class TestPhase2Zzz(unittest.TestCase):
 
             fake_opener = _FakeOpener()
             with mock.patch("core.games.zzz.sources.build_opener", return_value=fake_opener):
-                _localize_asset("https://example.com/thumb.png", "assets/chars/test/stand.png", gp)
-                _localize_asset("https://example.com/thumb.png", "assets/chars/test/stand.png", gp)
+                _localize_one("https://example.com/thumb.png", "assets/chars/test/stand.png", gp)
+                _localize_one("https://example.com/thumb.png", "assets/chars/test/stand.png", gp)
                 self.assertEqual(fake_opener.calls, 1)
-                _localize_asset("https://example.com/official_full.png", "assets/chars/test/stand.png", gp)
+                _localize_one("https://example.com/official_full.png", "assets/chars/test/stand.png", gp)
                 self.assertEqual(fake_opener.calls, 2)
+                stored = json.loads((gp.assets_dir / ".url_manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(stored["assets/chars/test/stand.png"], compute_url_hash("https://example.com/official_full.png"))
 
             # 5. 多级智能匹配：蕾米 / remielle / 未来新角色零人工别名 + 歧义只提示不乱猜
             (gp.cards_dir / "蕾米埃尔·丹.png").write_bytes(b"PNG-REMI")
@@ -1469,7 +1477,7 @@ class TestPhase2Zzz(unittest.TestCase):
             opener = _FlakyOpener()
             with mock.patch("core.games.zzz.sources.build_opener", return_value=opener):
                 # 1. 本地已有非立绘资产且 manifest 未记录：不重下并回填 manifest
-                got1 = _localize_asset(
+                got1 = _localize_one(
                     "https://example.com/mat_v1.png",
                     shared_rel,
                     gp,
@@ -1481,7 +1489,7 @@ class TestPhase2Zzz(unittest.TestCase):
                 self.assertEqual(manifest.get(shared_rel), compute_url_hash("https://example.com/mat_v1.png"))
 
                 # 2. manifest 已记录后 URL 变更：自动重下并更新记录
-                got2 = _localize_asset(
+                got2 = _localize_one(
                     "https://example.com/mat_v2.png",
                     shared_rel,
                     gp,
@@ -1494,14 +1502,14 @@ class TestPhase2Zzz(unittest.TestCase):
 
                 # 3. 下载失败记录到 failed_urls 负缓存，后续同 URL 不重复撞网
                 opener.urls.clear()
-                fail1 = _localize_asset(
+                fail1 = _localize_one(
                     "https://example.com/broken.png",
                     "assets/shared/broken.png",
                     gp,
                     url_manifest=manifest,
                     failed_urls=failed_urls,
                 )
-                fail2 = _localize_asset(
+                fail2 = _localize_one(
                     "https://example.com/broken.png",
                     "assets/shared/broken.png",
                     gp,

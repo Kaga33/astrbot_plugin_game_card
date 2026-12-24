@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-import json
 import random
 import time
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ...card_transaction import recover_game
+from ...sync_result import read_local_profile
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...legacy_guides import unverified_recommendations, verified_guide_view
@@ -75,11 +76,8 @@ def _needs_profile_update(data: dict[str, Any]) -> bool:
 
 def is_endfield_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
     """判断本地终末地干员 JSON 是否缺失核心攻略字段或模板过期。"""
-    if not json_path.is_file() or json_path.stat().st_size == 0:
-        return True
-    try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-    except Exception:
+    data = read_local_profile(json_path)
+    if data is None:
         return True
     if not isinstance(data, dict):
         return True
@@ -209,6 +207,7 @@ class EndfieldAdapter(BaseGameAdapter):
         root_paths = get_runtime_paths(data_dir)
         game_paths = root_paths.for_game(self.game_id)
         game_paths.ensure_dirs()
+        recover_game(game_paths)
         template_hash = get_template_hash(self.get_template_path())
 
         if render_only:
@@ -309,24 +308,13 @@ class EndfieldAdapter(BaseGameAdapter):
                     md_path = game_paths.kb_docs_dir / f"{sname}.md"
                     rec_upd = op.get("update_at")
 
-                    if not force and not fix_missing and json_path.exists() and png_path.exists() and md_path.exists():
-                        if json_path.stat().st_size > 0 and png_path.stat().st_size > 0 and md_path.stat().st_size > 0:
-                            try:
-                                old = json.loads(json_path.read_text(encoding="utf-8"))
-                                meta = old.get("meta") or {}
-                                if (
-                                    meta.get("catalog_update_at") == rec_upd
-                                    and meta.get("template_hash") == template_hash
-                                    and meta.get("schema_version") == SCHEMA_VERSION
-                                    and not has_profile_mismatch(self.game_id, old, file_stem=sname)
-                                    and not self.needs_profile_update(old)
-                                    and not self.evaluate_quality(old)
-                                ):
-                                    print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
-                                    stats["skipped"] += 1
-                                    continue
-                            except Exception:
-                                pass
+                    if not force and not fix_missing and self.can_skip_sync(
+                        json_path, png_path, md_path, entry_id=op.get("entry_id"),
+                        update_at=rec_upd, template_hash=template_hash,
+                    ):
+                        print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
+                        stats["skipped"] += 1
+                        continue
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (page_id={op.get('entry_id')})...")
                     try:
@@ -381,14 +369,7 @@ class EndfieldAdapter(BaseGameAdapter):
                         meta["quality_issues"] = issues
                         meta["degraded"] = bool(issues)
 
-                        old_json: dict[str, Any] | None = None
-                        if json_path.is_file() and json_path.stat().st_size > 0:
-                            try:
-                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
-                                if isinstance(loaded_old, dict):
-                                    old_json = loaded_old
-                            except Exception:
-                                old_json = None
+                        old_json = read_local_profile(json_path)
                         regressions = card_regressions(old_json, char_json, game_id=self.game_id)
                         if regressions:
                             raise RuntimeError(

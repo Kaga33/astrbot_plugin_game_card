@@ -15,12 +15,14 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import threading
 import time
 from collections.abc import Mapping
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -35,12 +37,16 @@ from core import (
     get_runtime_paths,
     normalize_key,
 )
+from core.catalog import CatalogCache, SyncCooldown
+from core.card_transaction import CardRecoveryError, recover_game
+from core.games.base import CardDeliveryHeld
 
+_CATALOG_CACHE = CatalogCache()
 _SYNC_COOLDOWN_LOCK = threading.Lock()
-_LAST_ONLINE_SYNC_AT: dict[tuple[str, str], float] = {}
+_LAST_ONLINE_SYNC_AT: dict[tuple[Path, str, str], float] = {}
 
 
-def _reserve_online_sync(key: tuple[str, str], cooldown: float) -> int:
+def _reserve_online_sync(key: tuple[Path, str, str], cooldown: float) -> int:
     """所有联网入口按同一角色计时。返回需等待的秒数，0 表示已取得本次名额。"""
     with _SYNC_COOLDOWN_LOCK:
         now = time.monotonic()
@@ -48,7 +54,7 @@ def _reserve_online_sync(key: tuple[str, str], cooldown: float) -> int:
             _LAST_ONLINE_SYNC_AT.pop(stale, None)
         last_ts = _LAST_ONLINE_SYNC_AT.get(key)
         if last_ts is not None and (remaining := cooldown - (now - last_ts)) > 0:
-            return max(1, int(remaining) + 1)
+            return math.ceil(remaining)
         _LAST_ONLINE_SYNC_AT[key] = now
         return 0
 
@@ -70,6 +76,11 @@ def _extract_request_token(
 
 def _json_bytes(payload: dict[str, Any]) -> bytes:
     return json.dumps(payload, ensure_ascii=False).encode("utf-8")
+
+
+def _recovery_unavailable() -> tuple[HTTPStatus, str, bytes, dict[str, str]]:
+    return (HTTPStatus.SERVICE_UNAVAILABLE, "application/json; charset=utf-8",
+            _json_bytes({"error": "卡片恢复未完成，已暂停读取，请检查运行目录。"}), {"Cache-Control": "no-store"})
 
 
 def dispatch_api_request(
@@ -100,70 +111,73 @@ def dispatch_api_request(
                 {"WWW-Authenticate": "Bearer"},
             )
 
-    if path == "/games":
-        games_payload = []
-        for adapter in adapters:
-            gp = paths.for_game(adapter.game_id)
-            games_payload.append(
-                {
-                    "game_id": adapter.game_id,
-                    "display_name": adapter.display_name,
-                    "aliases": list(adapter.aliases),
+    try:
+        if path == "/games":
+            games_payload = []
+            for adapter in adapters:
+                gp = paths.for_game(adapter.game_id)
+                games_payload.append(
+                    {
+                        "game_id": adapter.game_id,
+                        "display_name": adapter.display_name,
+                        "aliases": list(adapter.aliases),
+                        "chars_count": len(AliasResolver.list_available_chars(gp.chars_dir)),
+                        "cards_count": len(AliasResolver.list_available_cards(gp.cards_dir)),
+                    }
+                )
+            return HTTPStatus.OK, "application/json; charset=utf-8", _json_bytes({"games": games_payload}), {}
+
+        if path == "/health":
+            by_game: dict[str, dict[str, int]] = {}
+            for adapter in adapters:
+                gp = paths.for_game(adapter.game_id)
+                by_game[adapter.game_id] = {
                     "chars_count": len(AliasResolver.list_available_chars(gp.chars_dir)),
                     "cards_count": len(AliasResolver.list_available_cards(gp.cards_dir)),
                 }
+            ww_stats = by_game.get(DEFAULT_GAME_ID, {"cards_count": 0, "chars_count": 0})
+            return (
+                HTTPStatus.OK,
+                "application/json; charset=utf-8",
+                _json_bytes(
+                    {
+                        "status": "ok",
+                        "service": PLUGIN_NAME,
+                        "version": get_project_version(),
+                        "cards_count": ww_stats["cards_count"],
+                        "chars_count": ww_stats["chars_count"],
+                        "online_sync_enabled": allow_online_sync,
+                        "games": by_game,
+                    }
+                ),
+                {},
             )
-        return HTTPStatus.OK, "application/json; charset=utf-8", _json_bytes({"games": games_payload}), {}
 
-    if path == "/health":
-        by_game: dict[str, dict[str, int]] = {}
-        for adapter in adapters:
+        if path == "/characters":
+            raw_game = (qs.get("game") or [DEFAULT_GAME_ID])[0].strip() or DEFAULT_GAME_ID
+            try:
+                adapter = get_adapter(raw_game)
+            except KeyError as e:
+                return HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", _json_bytes({"error": str(e)}), {}
+
             gp = paths.for_game(adapter.game_id)
-            by_game[adapter.game_id] = {
-                "chars_count": len(AliasResolver.list_available_chars(gp.chars_dir)),
-                "cards_count": len(AliasResolver.list_available_cards(gp.cards_dir)),
-            }
-        ww_stats = by_game.get(DEFAULT_GAME_ID, {"cards_count": 0, "chars_count": 0})
-        return (
-            HTTPStatus.OK,
-            "application/json; charset=utf-8",
-            _json_bytes(
-                {
-                    "status": "ok",
-                    "service": PLUGIN_NAME,
-                    "version": get_project_version(),
-                    "cards_count": ww_stats["cards_count"],
-                    "chars_count": ww_stats["chars_count"],
-                    "online_sync_enabled": allow_online_sync,
-                    "games": by_game,
-                }
-            ),
-            {},
-        )
-
-    if path == "/characters":
-        raw_game = (qs.get("game") or [DEFAULT_GAME_ID])[0].strip() or DEFAULT_GAME_ID
-        try:
-            adapter = get_adapter(raw_game)
-        except KeyError as e:
-            return HTTPStatus.BAD_REQUEST, "application/json; charset=utf-8", _json_bytes({"error": str(e)}), {}
-
-        gp = paths.for_game(adapter.game_id)
-        resolver = adapter.get_resolver(runtime_paths=paths)
-        return (
-            HTTPStatus.OK,
-            "application/json; charset=utf-8",
-            _json_bytes(
-                {
-                    "game_id": adapter.game_id,
-                    "display_name": adapter.display_name,
-                    "characters": resolver.list_available_chars(gp.chars_dir),
-                    "cards": resolver.list_available_cards(gp.cards_dir),
-                    "aliases_count": len(resolver.exact),
-                }
-            ),
-            {},
-        )
+            resolver = adapter.get_resolver(runtime_paths=paths)
+            return (
+                HTTPStatus.OK,
+                "application/json; charset=utf-8",
+                _json_bytes(
+                    {
+                        "game_id": adapter.game_id,
+                        "display_name": adapter.display_name,
+                        "characters": resolver.list_available_chars(gp.chars_dir),
+                        "cards": resolver.list_available_cards(gp.cards_dir),
+                        "aliases_count": len(resolver.exact),
+                    }
+                ),
+                {},
+            )
+    except CardRecoveryError:
+        return _recovery_unavailable()
 
     if path == "/card":
         raw_game = (qs.get("game") or [DEFAULT_GAME_ID])[0].strip() or DEFAULT_GAME_ID
@@ -184,32 +198,10 @@ def dispatch_api_request(
         force_render = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
         force_sync = (qs.get("sync") or ["0"])[0].lower() in ("1", "true", "yes")
 
-        profile_gate = None
-        if allow_online_sync and (not force_render or force_sync) and sync_cooldown_seconds > 0:
-            gp = paths.for_game(adapter.game_id)
-            resolver = adapter.get_resolver(runtime_paths=paths)
-            _, local_card, _ = resolver.resolve_card_match(
-                raw_name,
-                cards_dir=gp.cards_dir,
-                fallback_chars_dir=gp.chars_dir,
-                allow_prefix=True,
-                allow_substring=True,
-            )
-            target = local_card.stem if local_card else raw_name
-            cd_key = (adapter.game_id, normalize_key(target) or target)
-            if force_sync or local_card is None:
-                retry_after = _reserve_online_sync(cd_key, sync_cooldown_seconds)
-                if retry_after:
-                    return (
-                        HTTPStatus.TOO_MANY_REQUESTS,
-                        "application/json; charset=utf-8",
-                        _json_bytes({"error": f"在线同步触发过于频繁，请在 {retry_after} 秒后再试"}),
-                        {"Retry-After": str(retry_after)},
-                    )
-            else:
-                # 普通命中不占用名额。补档遇到冷却时仍允许返回可用的旧 PNG。
-                def profile_gate() -> bool:
-                    return not _reserve_online_sync(cd_key, sync_cooldown_seconds)
+        def reserve(stem: str) -> int:
+            # 只有需要联网的已消歧角色占用名额。前缀、英文标识和所有外号使用同一个键。
+            key = (paths.data_dir, adapter.game_id, normalize_key(stem) or stem)
+            return _reserve_online_sync(key, sync_cooldown_seconds)
 
         try:
             kwargs: dict[str, Any] = {
@@ -218,12 +210,21 @@ def dispatch_api_request(
                 "allow_online_sync": allow_online_sync,
                 "data_dir": paths.data_dir,
             }
-            if profile_gate is not None:
-                kwargs["profile_gate"] = profile_gate
+            if allow_online_sync:
+                kwargs["catalog_cache"] = _CATALOG_CACHE
+                if sync_cooldown_seconds > 0:
+                    kwargs["sync_gate"] = reserve
             if proxy:
                 kwargs["proxy"] = proxy
             canonical, card_path = adapter.ensure_character_card(raw_name, **kwargs)
-            png_bytes = card_path.read_bytes()
+            png_bytes = adapter.load_card_image(paths.for_game(adapter.game_id), card_path)
+        except CardDeliveryHeld as exc:
+            return HTTPStatus.CONFLICT, "application/json; charset=utf-8", _json_bytes({"error": str(exc)}), {}
+        except CardRecoveryError:
+            return _recovery_unavailable()
+        except SyncCooldown as exc:
+            return (HTTPStatus.TOO_MANY_REQUESTS, "application/json; charset=utf-8",
+                    _json_bytes({"error": str(exc)}), {"Retry-After": str(exc.seconds)})
         except FileNotFoundError as e:
             return HTTPStatus.NOT_FOUND, "application/json; charset=utf-8", _json_bytes({"error": str(e)}), {}
         except PermissionError as e:
@@ -354,6 +355,11 @@ def main(argv: list[str] | None = None) -> None:
     ).strip()
     CardHttpHandler.allow_online_sync = bool(args.allow_online_sync)
     CardHttpHandler.runtime_paths = get_runtime_paths(args.data_dir)
+    for adapter in discover_adapters():
+        try:
+            recover_game(CardHttpHandler.runtime_paths.for_game(adapter.game_id))
+        except (CardRecoveryError, OSError, ValueError) as exc:
+            print(f"[WARN] {adapter.game_id} 卡片恢复未完成，保留现场: {exc}")
     CardHttpHandler.proxy = args.proxy
     CardHttpHandler.api_token = effective_token
     CardHttpHandler.sync_cooldown_seconds = max(0.0, float(args.sync_cooldown)) if args.allow_online_sync else 0.0

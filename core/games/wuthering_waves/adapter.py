@@ -12,6 +12,8 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ...card_transaction import recover_game
+from ...sync_result import read_local_profile
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
@@ -19,10 +21,8 @@ from ...paths import (
     DEFAULT_GAME_ID,
     TEMPLATES_DIR,
     GameRuntimePaths,
-    RuntimePaths,
     get_runtime_paths,
 )
-from ...quality import has_profile_mismatch
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
@@ -62,6 +62,7 @@ _WIKI_HEADERS = {
     "Referer": "https://wiki.kurobbs.com/",
 }
 _CN_TIME = timezone(timedelta(hours=8))
+_PREVIEW_ERRORS = (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError)
 
 
 def _wiki_opener(proxy: str | None):
@@ -70,21 +71,37 @@ def _wiki_opener(proxy: str | None):
     return urllib.request.build_opener()
 
 
-def _active_teaser(entry: CatalogEntry, now_cn: datetime) -> bool:
-    """预告图标在专题上线后可能保留，只用来缩小核对范围。"""
+def _active_teaser(entry: CatalogEntry, now_cn: datetime, *, held: bool) -> bool | None:
+    """True 需核对专题，False 无预告或已过期。已知预告缺字段时保留未知。"""
     try:
         raw = entry.raw
-        content = raw["content"]
-        if (raw.get("invalid") or not entry.entry_id.isascii() or not entry.entry_id.isdigit()
-                or str(raw["entryId"]) != entry.entry_id or str(content["linkConfig"]["entryId"]) != entry.entry_id
-                or content.get("title") != entry.name or content.get("showTeaserIcon") is not True
-                or content.get("showTeaserIconNum") not in (1, 2)):
+        content = raw.get("content") or {}
+        no_marker = content.get("showTeaserIcon") is None and not content.get("teaserDateRange")
+        if no_marker and not held:
             return False
+        if (raw.get("invalid") or str(raw.get("entryId")) != entry.entry_id
+                or (content.get("title") and content["title"] != entry.name)
+                or (content.get("linkConfig") and str(content["linkConfig"]["entryId"]) != entry.entry_id)):
+            return None
+        if (held and (not content.get("linkConfig") or content.get("title") != entry.name)):
+            return None
+        if no_marker:
+            # 旧预告在正式上线后可能直接移除角标，仅由同名正式专题解锁。
+            return True
+        if content.get("showTeaserIcon") is False:
+            return False
+        number = content.get("showTeaserIconNum")
+        if (not entry.entry_id.isascii() or not entry.entry_id.isdigit() or not content.get("linkConfig")
+                or content.get("title") != entry.name or content.get("showTeaserIcon") is not True
+                or type(number) is not int or number not in (1, 2)):
+            return None
         start, end = (datetime.strptime(t, "%Y-%m-%d %H:%M:%S").replace(tzinfo=_CN_TIME)
                       for t in content["teaserDateRange"])
-        return start <= now_cn < end
+        if start >= end or now_cn < start:
+            return None
+        return now_cn < end
     except (AttributeError, KeyError, TypeError, ValueError):
-        return False
+        return None
 
 
 class WutheringWavesAdapter(BaseGameAdapter):
@@ -97,6 +114,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
     icon_filename: ClassVar[str] = "wuthering_waves.png"
     default_theme_rgb: ClassVar[str] = "243, 210, 107"
     schema_version: ClassVar[int] = SCHEMA_VERSION
+    # v2.7.0 曾将因预算跳过的前瞻当作已解除。仅升级后复核一次未终结的旧记录。
+    preview_revision: ClassVar[int] = 2
     # 国服首期唤取计划只约束最早复查时间。复刻不录入，改期时保留原始身份。
     review_schedule: ClassVar[dict[tuple[str, str], str]] = {
         # https://www.taptap.cn/moment/883417318233736070 第四张图，第二阶段角色活动唤取。
@@ -201,12 +220,20 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
     def probe_previews(
         self, entries: Sequence[CatalogEntry], *, now: datetime, proxy: str | None = None,
-    ) -> set[str]:
-        """核对攻略目录和至多两个前瞻档案。来源故障交给后续巡检补查。"""
+        held: frozenset[str] = frozenset(),
+    ) -> dict[str, bool | None]:
+        """逐角色核对预告。None 表示无法核实，未返回的 ID 超出本轮两份详情预算。"""
         now_cn = now.astimezone(_CN_TIME)
-        candidates = [e for e in entries if _active_teaser(e, now_cn)]
-        if not candidates or len(candidates) > 2:
-            return set()
+        results: dict[str, bool | None] = {}
+        candidates = []
+        for entry in entries:
+            active = _active_teaser(entry, now_cn, held=entry.entry_id in held)
+            if active:
+                candidates.append(entry)
+            else:
+                results[entry.entry_id] = active
+        if not candidates:
+            return results
 
         def read(endpoint: str, data: bytes = b"") -> dict[str, Any]:
             req = urllib.request.Request(
@@ -229,19 +256,34 @@ class WutheringWavesAdapter(BaseGameAdapter):
             # 沿用阶段二共鸣者目录的最低规模，避免将空树、截断或异常重复当作缺专题。
             if len(names) < 50 or len(names) != len(guides) or "" in names:
                 raise ValueError("角色攻略目录不完整")
+        except _PREVIEW_ERRORS:
+            results.update((entry.entry_id, None) for entry in candidates)
+            return results
 
-            previews: set[str] = set()
-            for entry in candidates:
-                if normalize_key(entry.name) in names:
-                    continue
+        remaining = 2
+        for entry in candidates:
+            if normalize_key(entry.name) in names:
+                results[entry.entry_id] = False
+                continue
+            if entry.raw["content"].get("showTeaserIcon") is None:
+                results[entry.entry_id] = None
+                continue
+            if not remaining:
+                continue
+            remaining -= 1
+            try:
                 detail = read("item/getEntryDetail", f"id={entry.entry_id}".encode("ascii"))
                 _check_character_entry(detail, entry.entry_id, entry.name)
-                if (detail["orgFullName"].split(">")[-1].strip() == "共鸣者前瞻"
-                        and not find_topic_id(None, detail, entry.name, entry.entry_id, {})):
-                    previews.add(entry.entry_id)
-            return previews
-        except (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise RuntimeError("库街区前瞻档案或专题暂时无法核实") from exc
+                group = detail["orgFullName"].split(">")[-1].strip()
+                if not group:
+                    raise ValueError("角色档案缺少栏目")
+                results[entry.entry_id] = (
+                    group == "共鸣者前瞻"
+                    and not find_topic_id(None, detail, entry.name, entry.entry_id, {})
+                )
+            except _PREVIEW_ERRORS:
+                results[entry.entry_id] = None
+        return results
 
     def check_guide_readiness(self, char_json: dict[str, Any]) -> ReadinessResult:
         missing = guide_gaps(char_json)
@@ -264,6 +306,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
         root_paths = get_runtime_paths(data_dir)
         game_paths = root_paths.for_game(self.game_id)
         game_paths.ensure_dirs()
+        recover_game(game_paths)
         template_hash = get_template_hash(self.get_template_path())
 
         if render_only:
@@ -379,24 +422,13 @@ class WutheringWavesAdapter(BaseGameAdapter):
                     md_path = game_paths.kb_docs_dir / f"{sname}.md"
                     rec_upd = (rec.get("content") or {}).get("updateAt")
 
-                    if not force and not fix_missing and json_path.exists() and png_path.exists() and md_path.exists():
-                        if json_path.stat().st_size > 0 and png_path.stat().st_size > 0 and md_path.stat().st_size > 0:
-                            try:
-                                old = json.loads(json_path.read_text(encoding="utf-8"))
-                                meta = old.get("meta") or {}
-                                if (
-                                    not has_profile_mismatch(self.game_id, old, file_stem=sname)
-                                    and meta.get("catalog_update_at") == rec_upd
-                                    and meta.get("template_hash") == template_hash
-                                    and meta.get("schema_version") == SCHEMA_VERSION
-                                    and not self.needs_profile_update(old)
-                                    and not self.evaluate_quality(old)
-                                ):
-                                    print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
-                                    stats["skipped"] += 1
-                                    continue
-                            except Exception:
-                                pass
+                    if not force and not fix_missing and self.can_skip_sync(
+                        json_path, png_path, md_path, entry_id=rec.get("entryId"),
+                        update_at=rec_upd, template_hash=template_hash,
+                    ):
+                        print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
+                        stats["skipped"] += 1
+                        continue
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (entryId={rec.get('entryId')})...")
                     try:
@@ -424,14 +456,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                         char_json["meta"]["degraded"] = bool(issues)
                         char_json["meta"]["guide_pending"] = has_profile_gaps(char_json)
 
-                        old_json: dict[str, Any] | None = None
-                        if json_path.is_file() and json_path.stat().st_size > 0:
-                            try:
-                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
-                                if isinstance(loaded_old, dict):
-                                    old_json = loaded_old
-                            except Exception:
-                                old_json = None
+                        old_json = read_local_profile(json_path)
                         regressions = card_regressions(old_json, char_json, game_id=self.game_id)
                         if regressions:
                             raise RuntimeError(

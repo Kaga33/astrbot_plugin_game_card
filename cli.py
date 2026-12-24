@@ -19,6 +19,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from core.card_transaction import CardRecoveryError
 from core import (
     DEFAULT_GAME_ID,
     AliasResolver,
@@ -170,7 +171,7 @@ def main(argv: list[str] | None = None) -> int:
         failures = 0
         for adapter in discover_adapters():
             try:
-                entries = adapter.probe_catalog(proxy=args.proxy)
+                entries = adapter.probe_catalog_for_runtime(runtime_paths=paths, proxy=args.proxy)
             except Exception as exc:
                 failures += 1
                 print(f"[ERROR] {adapter.game_id}: {exc}", file=sys.stderr)
@@ -199,32 +200,40 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.probe:
-        entries = adapter.probe_catalog(proxy=args.proxy)
+        try:
+            entries = adapter.probe_catalog_for_runtime(runtime_paths=paths, proxy=args.proxy)
+        except Exception as exc:
+            print(f"[ERROR] {adapter.game_id}: {exc}", file=sys.stderr)
+            return 1
         print(f"[{adapter.game_id}] {adapter.display_name}: 探测到 {len(entries)} 名角色")
         for item in entries[:10]:
             print(f"  - {item.name} (id={item.entry_id}, elem={item.element}, upd={item.update_at})")
         return 0
 
-    if args.list:
-        chars = AliasResolver.list_available_chars(game_paths.chars_dir)
-        cards = AliasResolver.list_available_cards(game_paths.cards_dir)
-        print(f"[{adapter.game_id}] 已同步角色数据 ({len(chars)}): {'、'.join(chars) if chars else '无'}")
-        print(f"[{adapter.game_id}] 已生成卡片 PNG ({len(cards)}): {'、'.join(cards) if cards else '无'}")
-        return 0
+    try:
+        if args.list:
+            chars = AliasResolver.list_available_chars(game_paths.chars_dir)
+            cards = AliasResolver.list_available_cards(game_paths.cards_dir)
+            print(f"[{adapter.game_id}] 已同步角色数据 ({len(chars)}): {'、'.join(chars) if chars else '无'}")
+            print(f"[{adapter.game_id}] 已生成卡片 PNG ({len(cards)}): {'、'.join(cards) if cards else '无'}")
+            return 0
 
-    if args.sync:
-        stats = adapter.sync_all(
-            chars=args.char or ([args.name] if args.name else None),
-            limit=args.limit,
-            force=args.force,
-            fix_missing=args.fix_missing,
-            render_only=args.render_only,
-            min_delay=args.min_delay,
-            max_delay=args.max_delay,
-            data_dir=paths.data_dir,
-            proxy=args.proxy,
-        )
-        return 1 if (isinstance(stats, dict) and int(stats.get("failed") or 0) > 0) else 0
+        if args.sync:
+            stats = adapter.sync_all(
+                chars=args.char or ([args.name] if args.name else None),
+                limit=args.limit,
+                force=args.force,
+                fix_missing=args.fix_missing,
+                render_only=args.render_only,
+                min_delay=args.min_delay,
+                max_delay=args.max_delay,
+                data_dir=paths.data_dir,
+                proxy=args.proxy,
+            )
+            return 1 if (isinstance(stats, dict) and int(stats.get("failed") or 0) > 0) else 0
+    except CardRecoveryError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
 
     if not args.name:
         parser.print_help()

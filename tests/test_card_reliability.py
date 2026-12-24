@@ -53,7 +53,7 @@ class ReliabilityTests(unittest.TestCase):
     def write_card(self, rev, stamp, name=None):
         n = name or self.name
         data = {"meta": {"game_id": "zzz", "catalog_update_at": rev, "fetched_at": stamp},
-                "character": {"name": n}}
+                "character": {"name": n, "element": "冰"}}
         (self.gp.chars_dir / f"{n}.json").write_text(json.dumps(data), encoding="utf-8")
         (self.gp.cards_dir / f"{n}.png").write_bytes(stamp.encode())
 

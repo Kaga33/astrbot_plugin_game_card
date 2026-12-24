@@ -4,12 +4,26 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .aliases import safe_filename
+from .card_transaction import card_guard, guard_directory
 from .paths import GameRuntimePaths
 from .quality import has_profile_mismatch
 from .renderer import _file_revision
+
+
+def read_local_profile(path: Path) -> dict[str, Any] | None:
+    """读取本地旧资料用于缺项复查与防降级。恢复失败不能按缺资料处理。"""
+    with guard_directory(path.parent):
+        if path.is_symlink():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError, RecursionError):
+            return None
+        return data if isinstance(data, dict) else None
 
 
 @dataclass(frozen=True)
@@ -21,6 +35,11 @@ class SyncSnapshot:
 
     @classmethod
     def read(cls, gp: GameRuntimePaths, name: str) -> tuple[SyncSnapshot, dict[str, Any]]:
+        with card_guard(gp):
+            return cls._read_locked(gp, name)
+
+    @classmethod
+    def _read_locked(cls, gp: GameRuntimePaths, name: str) -> tuple[SyncSnapshot, dict[str, Any]]:
         stem = safe_filename(name)
         jp = gp.chars_dir / f"{stem}.json"
         png = gp.cards_dir / f"{stem}.png"

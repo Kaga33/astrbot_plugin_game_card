@@ -24,7 +24,6 @@ from ...dict_cache import (
     load_cached_dict,
     resolve_rsc_value,
     save_cached_dict,
-    trim_portrait_file_if_needed,
     trim_transparent_image,
 )
 from ...paths import GameRuntimePaths
@@ -2303,9 +2302,10 @@ def build_nte_kb_markdown(card_json: dict[str, Any]) -> str:
     if stats:
         lines.extend(["", "## 面板参考"])
         lines.extend(f"- {s['label']} {s['value']} {s.get('sub', '')}".rstrip() for s in stats)
-    if ct.get("sets") or ct.get("main_stats") or ct.get("sub_stats"):
+    sets = [cs for cs in ct.get("sets") or [] if isinstance(cs, dict) and cs.get("name")]
+    if sets or ct.get("main_stats") or ct.get("sub_stats") or ct.get("note") or (ct.get("console_spec") or {}).get("effect"):
         lines.extend(["", "## 空幕卡带与词条"])
-    for cs in ct.get("sets") or []:
+    for cs in sets:
         lines.append(f"- **{cs.get('name')}**（{cs.get('tag', '')}）：2件 {cs.get('two_pc', '')} / 4件 {cs.get('four_pc', '')}")
     if ct.get("main_stats"):
         lines.append("- 空幕主词条：" + " > ".join(ct["main_stats"]))

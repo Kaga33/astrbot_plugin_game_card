@@ -207,6 +207,7 @@ class TestZzzProfile(unittest.TestCase):
         self.assertEqual({m["name"]: m["count"] for m in result["skill_materials"]},
                          {"丁尼": 1905000, "高维数据": 60, "猩红引擎": 9})
         unavailable = urllib.error.HTTPError("url", 404, "not found", {}, None)
+        self.addCleanup(unavailable.close)
         for bad in (unavailable, _page("他人"), _page("凯撒·金", id="1230")):
             self.assertFalse(fetch(bad)["skill_material_groups"]["core"])
         tw["data"]["page"]["name"] = "其他人"
@@ -522,6 +523,7 @@ class TestZzzProfile(unittest.TestCase):
             opener = build.return_value
             for code, attempts in [(503, 2), (404, 1)]:
                 opener.open.reset_mock()
-                opener.open.side_effect = urllib.error.HTTPError("https://example.com", code, "", {}, None)
-                self.assertFalse(sources._download_image_png("https://example.com/m5", Path(tmp) / "m5.png"))
+                with urllib.error.HTTPError("https://example.com", code, "", {}, None) as error:
+                    opener.open.side_effect = error
+                    self.assertFalse(sources._download_image_png("https://example.com/m5", Path(tmp) / "m5.png"))
                 self.assertEqual(opener.open.call_count, attempts)

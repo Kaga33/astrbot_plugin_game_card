@@ -14,10 +14,11 @@ from urllib.parse import quote
 
 from core.games.nte import cn_guide, everness
 from core.games.nte.adapter import NteAdapter
-from core.games.nte.domestic import CN_TIME, _NOTICE, released_characters
+from core.games.nte.domestic import CN_TIME, _NOTICE, historical_release, released_characters
 from core.games.nte.profile import NteProfiles
 from core.games.nte.sources import http_get_text, load_i18n_terms
 from core.games.nte.station import STATION, parse_station_profile
+from core.paths import RuntimePaths
 
 
 def article_digest(page: str, *, name: str, article: dict, opened: datetime, checked: date) -> str:
@@ -56,20 +57,26 @@ def check(name: str) -> None:
     if name != plan["name"] or not _NOTICE.fullmatch(notice):
         raise ValueError("无效的角色或官网公告")
     page = http_get_text(notice, max_bytes=2_000_000)
-    releases = released_characters(page, notice, datetime.now(CN_TIME))
+    now = datetime.now(CN_TIME)
+    releases = released_characters(page, notice, now)
     rows = [r for r in releases if r["name"] == name]
     if len(rows) != 1:
         raise ValueError("没有唯一且已开放的同名棋盘")
     opened = datetime.fromisoformat(rows[0]["start"])
+    historical = historical_release(name, now)
+    if historical and (historical["notice"] != notice or historical["grade"] != rows[0]["grade"]
+                       or datetime.fromisoformat(historical["start"]) != opened):
+        raise ValueError("历史实装记录与官网公告不符，请复核公告、等级与开放时间")
     entry = {"name": name, "cn_notice": notice, "rarity_grade": rows[0]["grade"]}
-    catalog = {e.name: e.raw for e in NteAdapter().probe_catalog()}
-    if name not in catalog:
-        raise ValueError("阶段一目录尚未确认该角色")
-    station = http_get_text(f"{STATION}/{quote(name, safe='')}", max_bytes=4_000_000)
-    profile = parse_station_profile(station, name)
     # 维护者复核只用本次公开响应，不写入插件运行目录或复用其旧缓存。
     with TemporaryDirectory() as tmp:
         cache_dir = Path(tmp)
+        entries = NteAdapter().probe_catalog_for_runtime(runtime_paths=RuntimePaths.from_data_dir(tmp))
+        catalog = {e.name: e.raw for e in entries}
+        if name not in catalog:
+            raise ValueError("阶段一目录尚未确认该角色")
+        station = http_get_text(f"{STATION}/{quote(name, safe='')}", max_bytes=4_000_000)
+        profile = parse_station_profile(station, name)
         everness.enrich_station_profile(profile, load_i18n_terms(), http_get_text, cache_dir=cache_dir, proxy=None)
         if not profile.get("everness_id") or profile["everness_id"] != plan["everness_id"]:
             raise ValueError("Everness 无法核实角色 ID")

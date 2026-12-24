@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import random
 import time
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ...card_transaction import recover_game
+from ...sync_result import read_local_profile
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
@@ -113,11 +114,8 @@ def _has_profile_gaps(data: dict[str, Any], *, check_icons: bool = False) -> boo
 
 def is_zzz_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
     """判断本地绝区零角色 JSON 是否缺失核心攻略数据或模板过期。"""
-    if not json_path.is_file() or json_path.stat().st_size == 0:
-        return True
-    try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-    except Exception:
+    data = read_local_profile(json_path)
+    if data is None:
         return True
     if not isinstance(data, dict) or has_profile_mismatch("zzz", data, file_stem=json_path.stem):
         return True
@@ -280,6 +278,7 @@ class ZzzAdapter(BaseGameAdapter):
         root_paths = get_runtime_paths(data_dir)
         game_paths = root_paths.for_game(self.game_id)
         game_paths.ensure_dirs()
+        recover_game(game_paths)
         template_hash = get_template_hash(self.get_template_path())
 
         if render_only:
@@ -378,25 +377,13 @@ class ZzzAdapter(BaseGameAdapter):
                     md_path = game_paths.kb_docs_dir / f"{sname}.md"
                     rec_upd = agent.get("update_at")
 
-                    if not force and not fix_missing and json_path.exists() and png_path.exists() and md_path.exists():
-                        if json_path.stat().st_size > 0 and png_path.stat().st_size > 0 and md_path.stat().st_size > 0:
-                            try:
-                                old = json.loads(json_path.read_text(encoding="utf-8"))
-                                meta = old.get("meta") or {}
-                                if (
-                                    meta.get("catalog_update_at") == rec_upd
-                                    and meta.get("template_hash") == template_hash
-                                    and str(meta.get("entry_id") or "") == str(agent.get("content_id") or "")
-                                    and meta.get("schema_version") == SCHEMA_VERSION
-                                    and not has_profile_mismatch(self.game_id, old, file_stem=sname)
-                                    and not _has_profile_gaps(old)
-                                    and not self.evaluate_quality(old)
-                                ):
-                                    print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
-                                    stats["skipped"] += 1
-                                    continue
-                            except Exception:
-                                pass
+                    if not force and not fix_missing and self.can_skip_sync(
+                        json_path, png_path, md_path, entry_id=agent.get("content_id"),
+                        update_at=rec_upd, template_hash=template_hash,
+                    ):
+                        print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
+                        stats["skipped"] += 1
+                        continue
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (obc_id={agent.get('content_id')})...")
                     try:
@@ -439,14 +426,7 @@ class ZzzAdapter(BaseGameAdapter):
                             except Exception as e:
                                 print(f"  -> [WARN] 米游社补充资料暂不可用 {name}: {e}")
 
-                        old_json = None
-                        if json_path.is_file() and not json_path.is_symlink():
-                            try:
-                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
-                                if isinstance(loaded_old, dict):
-                                    old_json = loaded_old
-                            except (OSError, ValueError):
-                                pass
+                        old_json = read_local_profile(json_path)
                         char_json, kb_md = assemble_zzz_character(
                             agent,
                             hoyo_detail,

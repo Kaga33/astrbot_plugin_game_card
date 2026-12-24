@@ -2,17 +2,18 @@
 
 from __future__ import annotations
 
-import json
 import random
 import time
 from pathlib import Path
 from typing import Any, ClassVar
 
+from ...card_transaction import recover_game
+from ...sync_result import read_local_profile
 from ...aliases import normalize_key, safe_filename
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...legacy_guides import unverified_recommendations, verified_guide_view
-from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
-from ...paths import TEMPLATES_DIR, GameRuntimePaths, get_runtime_paths
+from ...models import CatalogEntry, ReadinessResult, apply_char_overrides, unique_catalog_entries
+from ...paths import TEMPLATES_DIR, GameRuntimePaths, RuntimePaths, get_runtime_paths
 from ...quality import evaluate_card_quality, has_invalid_team_members, has_profile_mismatch, nte_guide_gaps
 from ...renderer import (
     create_jinja_env,
@@ -22,7 +23,7 @@ from ...renderer import (
 )
 from ..base import BaseGameAdapter
 from . import cn_guide
-from .domestic import fetch_cn_releases, merge_cn_releases
+from .domestic import allows_card_delivery, fetch_cn_releases, merge_cn_releases
 from .everness import enrich_station_profile
 from .profile import NteProfiles
 from .sources import (
@@ -48,15 +49,39 @@ from .sources import (
 from .station import fetch_station_profile
 
 
+def _catalog_entries(chars: list[dict]) -> list[CatalogEntry]:
+    """两个阶段使用相同的目录身份约束，历史公告不能单独替代主目录。"""
+    entries = unique_catalog_entries([
+        CatalogEntry(
+            entry_id=str(ch.get("entry_id") or ch.get("name") or ""),
+            name=str(ch.get("name") or ""),
+            update_at=str(ch.get("update_at") or ""),
+            rarity=int(ch.get("rarity") or 0),
+            element=str(ch.get("element") or ""),
+            icon_url=str(ch.get("icon_url") or ""),
+            raw=ch,
+            released_at=str(ch.get("cn_released_at") or ""),
+        )
+        for ch in chars
+    ])
+    if not entries:
+        raise RuntimeError("BWIKI 异环角色目录返回为空，中止本轮操作以防基线漂移")
+    return entries
+
+
 def _merge_catalog(
     bwiki: list[dict], prydwen: list[dict], terms: dict, *, cache_dir: Path,
     proxy: str | None, timeout: float = 15.0, persist: bool = False,
 ) -> list[dict]:
     merged = merge_prydwen_catalog_entries(bwiki, prydwen, terms)
+    withheld: set[str] = set()
     releases = fetch_cn_releases(
         http_get_text, proxy=proxy, timeout=timeout, cache=cache_dir / "cn_releases.json", persist=persist,
+        listed={ch["name"] for ch in merged if ch.get("name")}, withheld=withheld,
     )
-    return merge_cn_releases(merged, releases)
+    # 同一国服角色不能借 BWIKI 建页或国际服先行进入巡检及阶段二目标。
+    held = {normalize_key(name) for name in withheld}
+    return merge_cn_releases([ch for ch in merged if normalize_key(ch.get("name") or "") not in held], releases)
 
 
 def _profile_gaps(data: dict[str, Any]) -> list[str]:
@@ -128,7 +153,8 @@ def _cn_guide_gaps(data: dict[str, Any]) -> list[str]:
     meta = data.get("meta") or {}
     gaps = nte_guide_gaps(data) if meta.get("cn_notice") or meta.get("cn_guide") else []
     if meta.get("cn_guide"):
-        if any(not (s.get("two_pc") and s.get("four_pc")) for s in (data.get("cartridges") or {}).get("sets", [])):
+        sets = (data.get("cartridges") or {}).get("sets") or []
+        if any(not isinstance(s, dict) or not (s.get("two_pc") and s.get("four_pc")) for s in sets):
             gaps.append("cartridge_effects")
         if meta.get("cn_assets_pending"):
             gaps.append("cn_assets_pending")
@@ -137,11 +163,8 @@ def _cn_guide_gaps(data: dict[str, Any]) -> list[str]:
 
 def is_nte_char_missing_data(json_path: Path, expected_template_hash: str) -> bool:
     """判断本地《异环》角色 JSON 是否缺失核心攻略字段或模板过期。"""
-    if not json_path.is_file() or json_path.stat().st_size == 0:
-        return True
-    try:
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-    except Exception:
+    data = read_local_profile(json_path)
+    if data is None:
         return True
     if has_profile_mismatch("nte", data, file_stem=json_path.stem):
         return True
@@ -191,40 +214,35 @@ class NteAdapter(BaseGameAdapter):
     def profile_check_is_current(self, char_json: dict[str, Any]) -> bool:
         return not cn_guide.changed(char_json)
 
+    def allows_card_delivery(self, name: str, runtime_paths: RuntimePaths) -> bool:
+        cache = runtime_paths.for_game(self.game_id).data_dir / "cache" / "cn_releases.json"
+        return allows_card_delivery(name, cache)
+
+    def probe_catalog_for_runtime(
+        self, *, runtime_paths: RuntimePaths, proxy: str | None = None, timeout: float = 15.0,
+    ) -> list[CatalogEntry]:
+        return self.probe_catalog(runtime_paths=runtime_paths, proxy=proxy, timeout=timeout)
+
     def probe_catalog(
         self,
         *,
         proxy: str | None = None,
         timeout: float = 15.0,
+        runtime_paths: RuntimePaths | None = None,
     ) -> list[CatalogEntry]:
         """仅通过公开 HTTP 目录与国服开放公告发现角色，不因预告或剧情提前收录。"""
         chars = fetch_bwiki_catalog(proxy=proxy, timeout=timeout)
-        if not chars:
-            raise RuntimeError("BWIKI 异环角色目录返回为空，中止本轮探测以防基线漂移")
+        chars = [e.raw for e in _catalog_entries(chars)]
         try:
             prydwen_chars = fetch_prydwen_nte_catalog(proxy=proxy, timeout=timeout)
         except Exception:
             prydwen_chars = []
-        gp = get_runtime_paths(auto_migrate=False).for_game(self.game_id)
+        gp = (runtime_paths or get_runtime_paths(auto_migrate=False)).for_game(self.game_id)
         chars = _merge_catalog(
             chars, prydwen_chars, load_i18n_terms(), cache_dir=gp.data_dir / "cache",
             proxy=proxy, timeout=timeout,
         )
-        entries: list[CatalogEntry] = []
-        for ch in chars:
-            entries.append(
-                CatalogEntry(
-                    entry_id=str(ch.get("entry_id") or ch.get("name") or ""),
-                    name=str(ch.get("name") or ""),
-                    update_at=str(ch.get("update_at") or ""),
-                    rarity=int(ch.get("rarity") or 0),
-                    element=str(ch.get("element") or ""),
-                    icon_url=str(ch.get("icon_url") or ""),
-                    raw=ch,
-                    released_at=str(ch.get("cn_released_at") or ""),
-                )
-            )
-        return entries
+        return _catalog_entries(chars)
 
     @staticmethod
     def _guide_gaps(char_json: dict[str, Any]) -> list[str]:
@@ -278,6 +296,7 @@ class NteAdapter(BaseGameAdapter):
         root_paths = get_runtime_paths(data_dir)
         game_paths = root_paths.for_game(self.game_id)
         game_paths.ensure_dirs()
+        recover_game(game_paths)
         template_hash = get_template_hash(self.get_template_path())
 
         if render_only:
@@ -296,7 +315,7 @@ class NteAdapter(BaseGameAdapter):
 
         terms = load_i18n_terms()
         print("[INIT] Fetching BWIKI NTE character catalog...")
-        bwiki_catalog = fetch_bwiki_catalog(proxy=proxy)
+        bwiki_catalog = [e.raw for e in _catalog_entries(fetch_bwiki_catalog(proxy=proxy))]
         print(f"[INIT] Discovered {len(bwiki_catalog)} characters in BWIKI catalog.")
 
         print("[INIT] Fetching BWIKI NTE arcs & cartridges dictionaries...")
@@ -339,6 +358,7 @@ class NteAdapter(BaseGameAdapter):
         catalog = _merge_catalog(
             bwiki_catalog, prydwen_chars, terms, cache_dir=cache_dir, proxy=proxy, persist=True,
         )
+        catalog = [e.raw for e in _catalog_entries(catalog)]
         print(f"[INIT] Merged {len(catalog)} NTE characters including verified CN releases.")
         dicts = build_nte_dictionaries(
             catalog,
@@ -409,23 +429,13 @@ class NteAdapter(BaseGameAdapter):
                     md_path = game_paths.kb_docs_dir / f"{sname}.md"
                     rec_upd = ch.get("update_at")
 
-                    if not force and not fix_missing and json_path.exists() and png_path.exists() and md_path.exists():
-                        if json_path.stat().st_size > 0 and png_path.stat().st_size > 0 and md_path.stat().st_size > 0:
-                            try:
-                                old = json.loads(json_path.read_text(encoding="utf-8"))
-                                meta = old.get("meta") or {}
-                                if (
-                                    meta.get("catalog_update_at") == rec_upd
-                                    and meta.get("template_hash") == template_hash
-                                    and not has_profile_mismatch(self.game_id, old, file_stem=sname)
-                                    and not self.needs_profile_update(old)
-                                    and not self.evaluate_quality(old)
-                                ):
-                                    print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
-                                    stats["skipped"] += 1
-                                    continue
-                            except Exception:
-                                pass
+                    if not force and not fix_missing and self.can_skip_sync(
+                        json_path, png_path, md_path, entry_id=ch.get("entry_id"),
+                        update_at=rec_upd, template_hash=template_hash,
+                    ):
+                        print(f"[{idx + 1}/{len(targets)}] [SKIP] {name} (up-to-date)")
+                        stats["skipped"] += 1
+                        continue
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (page_id={ch.get('entry_id')})...")
                     try:
@@ -540,14 +550,7 @@ class NteAdapter(BaseGameAdapter):
                         if meta.get("overrides_applied") or meta.get("guide_pending"):
                             kb_md = build_nte_kb_markdown(char_json)
 
-                        old_json: dict[str, Any] | None = None
-                        if json_path.is_file() and json_path.stat().st_size > 0:
-                            try:
-                                loaded_old = json.loads(json_path.read_text(encoding="utf-8"))
-                                if isinstance(loaded_old, dict):
-                                    old_json = loaded_old
-                            except Exception:
-                                old_json = None
+                        old_json = read_local_profile(json_path)
                         regressions = card_regressions(old_json, char_json, game_id=self.game_id)
                         if regressions:
                             raise RuntimeError(

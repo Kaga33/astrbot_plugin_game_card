@@ -12,6 +12,7 @@ import threading
 import time
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from functools import wraps
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -28,9 +29,11 @@ except ImportError:  # pragma: no cover - test stub fallback
 PLUGIN_DIR = os.path.dirname(os.path.abspath(__file__))
 
 try:
+    from .core.card_transaction import CardRecoveryError, recover_game
+    from .core.games.base import CardDeliveryHeld
     from .core.subscriptions import MAX_PUSH_FAILURES
     from .core.sync_result import SyncSnapshot
-    from .core.models import unique_catalog_entries
+    from .core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from .core import (
         DEFAULT_GAME_ID,
         ENV_DATA_DIR,
@@ -65,9 +68,11 @@ try:
 except ImportError:
     if PLUGIN_DIR not in sys.path:
         sys.path.insert(0, PLUGIN_DIR)
+    from core.card_transaction import CardRecoveryError, recover_game
+    from core.games.base import CardDeliveryHeld
     from core.subscriptions import MAX_PUSH_FAILURES
     from core.sync_result import SyncSnapshot
-    from core.models import unique_catalog_entries
+    from core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from core import (
         DEFAULT_GAME_ID,
         ENV_DATA_DIR,
@@ -145,7 +150,7 @@ def _build_multi_query_pattern(adapters: Sequence[Any] | None = None) -> re.Patt
 MULTI_QUERY_PATTERN = _build_multi_query_pattern()
 QUERY_PATTERN = MULTI_QUERY_PATTERN
 CARD_DIRECT_QUERY_PATTERN = re.compile(
-    rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*[/!！.]?(?:card)\s+(?!(?:help|games|subs|sub|unsub|sync)\b)(.+)$",
+    rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*[/!！.]?(?:card)\s+(?!(?:help|games|subs|sub|unsub|sync)\b)(\S.*)$",
     re.IGNORECASE,
 )
 _CACHED_SYNC_PYTHON: str | None = None
@@ -238,11 +243,6 @@ def _parse_optional_game_list_config(raw: Any) -> list[str] | None:
         items = [x.strip() for x in re.split(r"[\s,，、]+", raw) if x.strip()]
         return items if items else None
     return None
-
-
-def _parse_game_list_config(raw: Any, fallback: list[str]) -> list[str]:
-    parsed = _parse_optional_game_list_config(raw)
-    return parsed if parsed is not None else list(fallback)
 
 
 def _has_existing_runtime_data(paths: RuntimePaths) -> bool:
@@ -352,10 +352,28 @@ def _extract_sender_role(event: Any) -> str:
     return ""
 
 
-def _build_push_message_chain(text: str, image_path: Path) -> MessageChain:
+def _handle_card_errors(handler):
+    @wraps(handler)
+    async def wrapped(self, event, *args, **kwargs):
+        try:
+            async for result in handler(self, event, *args, **kwargs):
+                yield result
+        except CardDeliveryHeld as exc:
+            event.stop_event()
+            yield event.plain_result(str(exc))
+        except CardRecoveryError as exc:
+            logger.error(f"[game_card] 卡片恢复未完成，暂停读取: {exc}")
+            event.stop_event()
+            yield event.plain_result("卡片恢复未完成，已暂停读取。请联系管理员检查卡片目录。")
+    return wrapped
+
+
+def _build_push_message_chain(text: str, image_path: Path, image: bytes) -> MessageChain:
     chain = MessageChain().message(text)
     path_str = str(image_path)
-    if hasattr(chain, "file_image"):
+    if hasattr(getattr(Comp, "Image", None), "fromBytes") and hasattr(chain, "chain"):
+        chain.chain.append(Comp.Image.fromBytes(image))
+    elif hasattr(chain, "file_image"):
         chain.file_image(path_str)
     elif Comp is not None and hasattr(Comp, "Image") and hasattr(chain, "chain"):
         chain.chain.append(Comp.Image.fromFileSystem(path_str))
@@ -384,6 +402,11 @@ class GameCardPlugin(Star):
 
         self.adapters = discover_adapters()
         registered_ids = [a.game_id for a in self.adapters]
+        for game_id in registered_ids:
+            try:
+                recover_game(self.paths.for_game(game_id))
+            except (CardRecoveryError, OSError, ValueError) as exc:
+                logger.error(f"[game_card] {game_id} 卡片恢复未完成，保留现场: {exc}")
         reconciled = reconcile_game_list_config(
             registered_ids=registered_ids,
             configured_enabled=_parse_optional_game_list_config(self.config.get("enabled_games")),
@@ -450,7 +473,7 @@ class GameCardPlugin(Star):
         self._help_subproc_timeout: float = 60.0
         self._on_demand_lock_wait: float = 3.0
         self._catalog_name_cache: dict[str, tuple[float, list[str], dict[str, str]]] = {}
-        self._catalog_probe_inflight: dict[str, asyncio.Task[list[Any]]] = {}
+        self._catalog_probe_inflight: dict[str, asyncio.Task[CatalogNames]] = {}
         self._in_flight_chars: set[tuple[str, str]] = set()
 
         logger.info(
@@ -542,7 +565,7 @@ class GameCardPlugin(Star):
         cached = self._catalog_name_cache.get(game_id)
         if cached is not None:
             fetched_at, cached_names, cached_en = cached
-            if (now - fetched_at) < 600.0:
+            if (now - fetched_at) < HIT_TTL:
                 res = resolver.match_candidates(
                     query,
                     cached_names,
@@ -554,68 +577,37 @@ class GameCardPlugin(Star):
                     return res.canonical, []
                 if res.ambiguous:
                     return None, res.ambiguous
-                if (now - fetched_at) <= 60.0:
+                if (now - fetched_at) < MISS_TTL:
                     return None, []
 
-        try:
-            running_loop: asyncio.AbstractEventLoop | None = asyncio.get_running_loop()
-        except RuntimeError:
-            running_loop = None
-
-        try:
-            if running_loop is not None:
-                existing_task = self._catalog_probe_inflight.get(game_id)
-                if existing_task is not None and not existing_task.done():
-                    entries = await asyncio.shield(existing_task)
-                else:
-                    probe_task = asyncio.create_task(
-                        asyncio.to_thread(
-                            adapter.probe_catalog,
-                            proxy=self.http_proxy or None,
-                        )
-                    )
-                    self._catalog_probe_inflight[game_id] = probe_task
-                    try:
-                        entries = await probe_task
-                    finally:
-                        if self._catalog_probe_inflight.get(game_id) is probe_task:
-                            self._catalog_probe_inflight.pop(game_id, None)
-            else:
+        async def fetch_names() -> CatalogNames:
+            try:
                 entries = await asyncio.to_thread(
-                    adapter.probe_catalog,
-                    proxy=self.http_proxy or None,
+                    adapter.probe_catalog_for_runtime, runtime_paths=self.paths, proxy=self.http_proxy or None,
                 )
-        except Exception as exc:
-            logger.warning(f"[game_card] 阶段一目录探测 {game_id} 失败: {exc}")
-            if cached is not None:
-                res = resolver.match_candidates(
-                    query,
-                    cached[1],
-                    en_names=cached[2],
-                    allow_prefix=allow_prefix,
-                    allow_substring=allow_substring,
-                )
-                return res.canonical, res.ambiguous
-            return None, []
+                names, english = catalog_names(entries)
+                if names:
+                    self._catalog_name_cache[game_id] = (time.monotonic(), names, english)
+                else:
+                    self._catalog_name_cache.pop(game_id, None)
+                return names, english
+            except (ValueError, RuntimeError) as exc:
+                self._catalog_name_cache.pop(game_id, None)
+                logger.warning(f"[game_card] {game_id} 本轮目录校验失败：{exc}")
+                return [], {}
+            except Exception as exc:
+                logger.warning(f"[game_card] 阶段一目录探测 {game_id} 失败: {exc}")
+                return (cached[1], cached[2]) if cached is not None else ([], {})
+            finally:
+                if self._catalog_probe_inflight.get(game_id) is asyncio.current_task():
+                    self._catalog_probe_inflight.pop(game_id, None)
 
-        fresh_names: list[str] = []
-        fresh_en: dict[str, str] = {}
-        try:
-            entries = unique_catalog_entries(entries)
-        except ValueError as exc:
-            logger.warning(f"[game_card] {game_id} 本轮不使用身份冲突的目录：{exc}")
-            self._catalog_name_cache.pop(game_id, None)
-            return None, []
-        for e in entries:
-            ename = str(getattr(e, "name", "") or "").strip()
-            fresh_names.append(ename)
-            raw_obj = getattr(e, "raw", None)
-            if isinstance(raw_obj, dict):
-                en_val = str(raw_obj.get("en_name") or raw_obj.get("prydwen_slug") or "").strip()
-                if en_val:
-                    fresh_en[ename] = en_val
-
-        self._catalog_name_cache[game_id] = (time.monotonic(), fresh_names, fresh_en)
+        probe = self._catalog_probe_inflight.get(game_id)
+        if probe is None or probe.done():
+            probe = asyncio.create_task(fetch_names())
+            self._catalog_probe_inflight[game_id] = probe
+        # 任一提问者离开都不应取消同游戏其他会话共用的目录探测。
+        fresh_names, fresh_en = await asyncio.shield(probe)
         res = resolver.match_candidates(
             query,
             fresh_names,
@@ -694,6 +686,8 @@ class GameCardPlugin(Star):
                 pending[card.stem] = None
         if state.mismatched:
             return False
+        if state.index_only:
+            return True  # 只允许复用仍存在的原图，缺图由查询入口给出补档提示。
         if (preserve_incomplete and state.needs_profile and not state.review_recommendations
                 and card.is_file() and card.stat().st_size):
             return True
@@ -713,6 +707,8 @@ class GameCardPlugin(Star):
             state = await asyncio.to_thread(adapter.cached_card_state, gp, card)
             if state.mismatched:
                 return False
+            if state.index_only:
+                return True
             missing = not card.is_file() or not card.stat().st_size
             if (not missing and not state.needs_render) or self._render_backoff.get(key, 0) > time.monotonic():
                 return True
@@ -881,6 +877,15 @@ class GameCardPlugin(Star):
         logger.warning(f"[game_card] 单卡任务 {game_id}/{char_name} 返回 {proc.returncode}: {err_tail}")
         return False, err_tail
 
+    async def _card_image_result(self, event: AstrMessageEvent, game_id: str, png: Path):
+        adapter = self._get_adapter(game_id)
+        if adapter is None:
+            raise CardRecoveryError("未找到角色所属游戏")
+        data = await asyncio.to_thread(adapter.load_card_image, self.paths.for_game(game_id), png)
+        if hasattr(getattr(Comp, "Image", None), "fromBytes") and hasattr(event, "chain_result"):
+            return event.chain_result([Comp.Image.fromBytes(data)])
+        return event.image_result(str(png))
+
     async def _reply_card_with_on_demand(
         self,
         event: AstrMessageEvent,
@@ -931,6 +936,8 @@ class GameCardPlugin(Star):
             local = Path(card_path)
             png = self.paths.for_game(game_id).cards_dir / f"{local.stem}.png" if local.suffix.lower() == ".json" else local
             adapter = self._get_adapter(game_id)
+            if adapter:
+                adapter.check_card_delivery(png.stem, self.paths)
             state = adapter.cached_card_state(self.paths.for_game(game_id), png) if adapter else None
             repair = bool(can_sync and not png.is_symlink() and state and state.repair_on_query)
             announced = False
@@ -944,13 +951,20 @@ class GameCardPlugin(Star):
                             announced = True
                             yield event.plain_result(f"正在补齐《{gname}》「{canonical}」的旧卡资料，请稍候…")
                     await asyncio.shield(task)
-                    state = None  # 等待期间数据可能已变化，发送前按新文件复核。
+                    state = adapter.cached_card_state(self.paths.for_game(game_id), png)
             if await self._refresh_cached_card(game_id, png, preserve_incomplete=repair, state=state):
                 if not announced:
                     event.stop_event()
                 if png.is_file() and png.stat().st_size and not png.is_symlink():
                     logger.info(f"[game_card] 命中查询({game_id}): {raw_name} -> {canonical} ({png})")
-                    yield event.image_result(str(png))
+                    yield await self._card_image_result(event, game_id, png)
+                elif state and state.index_only:
+                    if game_id not in self.enabled_games:
+                        yield event.plain_result(f"《{gname}》当前未启用，「{canonical}」仅有姓名索引，无法生成卡片。")
+                    else:
+                        yield event.plain_result(
+                            f"「{canonical}」仅有姓名索引，缺少可用卡片和档案。请稍后重试或请管理员同步该角色。"
+                        )
                 else:
                     yield event.plain_result(f"「{canonical}」已有本地资料，暂时无法生成卡片，请稍后再试或检查渲染环境。")
                 return
@@ -983,6 +997,10 @@ class GameCardPlugin(Star):
                 )
                 return
             if matched_name:
+                # 旧的内存目录命中也要服从其他进程刚记录的国服改期。
+                adapter = self._get_adapter(game_id)
+                if adapter:
+                    adapter.check_card_delivery(matched_name, self.paths)
                 key = (game_id, matched_name)
                 if key in self._in_flight_chars:
                     event.stop_event()
@@ -1016,7 +1034,7 @@ class GameCardPlugin(Star):
                     logger.info(
                         f"[game_card] 按需同步成功({game_id}): {raw_name} -> {matched_name} ({new_card_path})"
                     )
-                    yield event.image_result(str(new_card_path))
+                    yield await self._card_image_result(event, game_id, new_card_path)
                     return
 
                 detail = f"（{err_tail}）" if err_tail else ""
@@ -1115,16 +1133,30 @@ class GameCardPlugin(Star):
 
             sent_count = 0
             for item, recipients in plans:
-                if not await self._refresh_cached_card(item.game_id, Path(item.card_path)):
-                    logger.warning(f"[game_card] 角色资料不符，跳过推送 {item.game_id}/{item.char_name}")
+                adapter = self._get_adapter(item.game_id)
+                if adapter is None:
+                    continue
+                try:
+                    adapter.check_card_delivery(item.char_name, self.paths)
+                    if not await self._refresh_cached_card(item.game_id, Path(item.card_path)):
+                        logger.warning(f"[game_card] 角色资料不符，跳过推送 {item.game_id}/{item.char_name}")
+                        continue
+                    image = await asyncio.to_thread(
+                        adapter.load_card_image, self.paths.for_game(item.game_id), item.card_path,
+                        source_version=item.source_version,
+                    )
+                except (OSError, ValueError, CardRecoveryError, CardDeliveryHeld) as exc:
+                    logger.warning(f"[game_card] 暂缓推送 {item.game_id}/{item.char_name}: {exc}")
                     continue
                 for sid, umo in recipients:
                     # 等待渲染或消息节流期间可能发生退订，退订再订阅也不继承旧任务。
                     if not self.enable_push or self.sub_store.subscription_id(umo, item.game_id) != sid:
                         self.push_state.record_delivery(item.game_id, item.entry_id, sid, result="skipped")
                         continue
+                    if not adapter.allows_card_delivery(item.char_name, self.paths):
+                        break
                     try:
-                        chain = _build_push_message_chain(item.summary_text, item.card_path)
+                        chain = _build_push_message_chain(item.summary_text, item.card_path, image)
                         result = await self.context.send_message(umo, chain)
                         sent = result is not False  # 兼容未提供返回值的宿主，False 表示平台未匹配。
                     except Exception as exc:
@@ -1254,9 +1286,13 @@ class GameCardPlugin(Star):
             logger.info("[game_card] 后台自动巡检协程已停止")
 
     @filter.regex(MULTI_QUERY_PATTERN)
+    @_handle_card_errors
     async def on_game_card_query(self, event: AstrMessageEvent):
         """监听「<游戏> xx 一图流」自然语言消息并回复本地高清一图流图片（缺失时支持按需同步）。"""
         msg = _strip_leading_identity_tags(_get_event_message_text(event))
+        # 部分宿主对正则执行全文搜索。同一条明确指令只交给指令入口处理。
+        if re.match(r"^[/!！.]?(?:card|一图流)\s+", msg, re.IGNORECASE):
+            return
         pattern = getattr(self, "_multi_query_pattern", MULTI_QUERY_PATTERN)
         match = pattern.search(msg) or MULTI_QUERY_PATTERN.search(msg)
         if not match:
@@ -1308,6 +1344,7 @@ class GameCardPlugin(Star):
         ):
             yield res
 
+    @_handle_card_errors
     async def _handle_card_query(self, event: AstrMessageEvent, raw_query: str) -> Any:
         """统一处理 /card <游戏> <角色>、/card <角色> 与 /一图流 查图请求。"""
         query = str(raw_query or "").strip()
@@ -1317,6 +1354,10 @@ class GameCardPlugin(Star):
             return
 
         parts = query.split(None, 1)
+        # 兼容在明确指令中保留自然语言后缀，仅在完整匹配游戏和姓名时拆分。
+        natural = self._multi_query_pattern.fullmatch(query)
+        if natural:
+            parts = [natural.group(1), natural.group(2)]
         first_gid = resolve_game_id(parts[0], adapters=self.adapters)
         names_map = self._adapter_display_map()
 
@@ -1594,6 +1635,7 @@ class GameCardPlugin(Star):
             yield res
 
     @card_group.command("games")
+    @_handle_card_errors
     async def card_games(self, event: AstrMessageEvent) -> Any:
         """查看当前支持的所有游戏、别名与本地已缓存卡片统计"""
         lines = ["当前支持的角色一图流游戏："]
@@ -1916,12 +1958,13 @@ class GameCardPlugin(Star):
             logger.error(f"[game_card] 发送同步结果消息失败: {e}")
 
     async def terminate(self) -> None:
-        repairs = list(self._profile_tasks.values())
+        repairs = [*self._profile_tasks.values(), *self._catalog_probe_inflight.values()]
         for task in repairs:
             task.cancel()
         if repairs:
             await asyncio.gather(*repairs, return_exceptions=True)
             self._profile_tasks.clear()
+            self._catalog_probe_inflight.clear()
         for task in (self._patrol_task, self._sync_task):
             if task and not task.done():
                 task.cancel()

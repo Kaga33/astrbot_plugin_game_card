@@ -126,7 +126,57 @@ def _review_time(rec: dict[str, Any], entry: CatalogEntry) -> datetime | None:
     """排期与辅助请求成败无关。已核实的限制随同名记录迁移，新公告可修订。"""
     if entry.review_after:
         rec["review_after"] = entry.review_after
+    # 仅因排期进入等待的角色，到点可正常复查。曾确认预告则还要等到明确解除。
+    if entry.is_preview is True and rec.get("review_after"):
+        rec["preview_observed"] = True
+    elif entry.is_preview is False:
+        rec.pop("preview_observed", None)
     return _parse_iso(rec.get("review_after"))
+
+
+def _historical_release(entry: CatalogEntry, seeded_at: datetime | None, now: datetime) -> bool:
+    """已有历史开放证据的补录不占本轮新品名额。仅用于完全没有旧状态的条目。"""
+    if not seeded_at and (entry.raw or {}).get("cn_historical") is True:
+        return True
+    released = _parse_iso(entry.released_at)
+    if not released or released > now:
+        return False
+    return (seeded_at is not None and released <= seeded_at) or now - released > MAX_GUIDE_AGE
+
+
+def _save_preview_queue(
+    node: dict, entries: Sequence[tuple[str, CatalogEntry]], pending: Sequence[str],
+) -> None:
+    """缺页时保留待核实角色。同名换 ID 已由本轮核验接管，不能再用旧 ID 排队。"""
+    queue = list(pending)
+    if node.get("pending_previews"):
+        present = {normalize_key(e.name) for _, e in entries}
+        for eid in node["pending_previews"]:
+            prior = node["entries"].get(eid)
+            if prior and not prior.get("suppressed") and normalize_key(prior.get("name")) not in present:
+                queue.append(eid)
+    if queue:
+        node["pending_previews"] = queue
+    else:
+        node.pop("pending_previews", None)
+
+
+def _suppress_preview_flood(node: dict, limit: int, ts: str) -> int:
+    """首次建档与旧基线复核共用熔断，预算未轮到的候选也计入同批。"""
+    if limit <= 0:
+        return 0
+    pending = set(node.get("pending_previews", []))
+    batch = [
+        rec for eid, rec in node["entries"].items()
+        if rec.get("first_seen_at") == node.get("seeded_at") and not rec.get("suppressed")
+        and (rec.get("status") == "preview"
+             or (rec.get("status") == "seeded" and eid in pending and rec.get("preview_unknown")))
+    ]
+    if len(batch) <= limit:
+        return 0
+    for rec in batch:
+        _stop_tracking(rec, ts)
+    return len(batch)
 
 
 def _review_entry(
@@ -483,6 +533,7 @@ class CatalogDiff:
     expired_ids: list[str] = field(default_factory=list)
     anomaly_reseeded_count: int = 0
     current_ready_count: int = 0
+    waiting_preview_ids: set[str] = field(default_factory=set)
 
     @property
     def has_sync_targets(self) -> bool:
@@ -546,6 +597,8 @@ class PushStateStore:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
                 if (isinstance(loaded, dict) and isinstance(loaded.get("games"), dict)
                         and all(isinstance(node, dict) and isinstance(node.get("entries", {}), dict)
+                                and isinstance(node.get("pending_previews", []), list)
+                                and all(isinstance(eid, str) for eid in node.get("pending_previews", []))
                                 and all(_valid_push_record(rec) for rec in node.get("entries", {}).values())
                                 for node in loaded["games"].values())):
                     self._data = {
@@ -593,14 +646,40 @@ class PushStateStore:
         return bool(self._game_node(game_id).get("baseline_seeded"))
 
     @_locked
-    def preview_candidates(self, game_id: str, entries: Sequence[CatalogEntry]) -> list[CatalogEntry]:
-        """只在首次建档、升级、出现新条目及等待预告解除时核对辅助来源。"""
+    def preview_candidates(
+        self, game_id: str, entries: Sequence[CatalogEntry], *, preview_revision: int = 0,
+    ) -> tuple[list[CatalogEntry], frozenset[str]]:
+        """返回按待查顺序排列的候选和缺标记时仍需等待的 ID，兼容同名换 ID。"""
         node = self._game_node(game_id)
-        if not node.get("preview_reviewed"):
-            return list(entries)
         known = node["entries"]
-        return [e for e in entries if known.get(e.entry_id, {}).get("status") in (None, "preview")
-                or known.get(e.entry_id, {}).get("review_pending")]
+        by_name = {normalize_key(rec.get("name") or ""): eid for eid, rec in known.items()}
+        pending = node.get("pending_previews", [])
+        order = {eid: i for i, eid in enumerate(pending)}
+        upgrade = preview_revision and node.get("preview_revision") != preview_revision
+        candidates = []
+        held = set()
+        for entry in entries:
+            eid = entry.entry_id
+            prior = eid if eid in known else by_name.get(normalize_key(entry.name))
+            rec = known.get(prior, {})
+            status = rec.get("status")
+            if (rec.get("suppressed") or status in _FINISHED
+                    or (status in ("seeded", "expired") and (rec.get("pushed_at") or rec.get("deliveries")))):
+                continue
+            # 目录可在换 ID 或修订不变时后补角标。未终结条目每轮先由适配器本地筛查。
+            recheck = (upgrade and status == "seeded") or (
+                preview_revision and status in ("watching", "ready")
+            )
+            if (not node.get("preview_reviewed") or status in (None, "preview")
+                    or rec.get("review_pending") or prior in order
+                    or ((recheck or rec.get("preview_unknown")) and entry.raw)):
+                candidates.append((order.get(prior, len(pending)), entry))
+                if (prior in order or rec.get("preview_observed")
+                        or (status == "preview" and not rec.get("review_after")
+                            and not rec.get("review_pending"))):
+                    held.add(eid)
+        candidates.sort(key=lambda pair: pair[0])
+        return [entry for _, entry in candidates], frozenset(held)
 
     @_locked
     def seed_baseline(
@@ -621,7 +700,6 @@ class PushStateStore:
         node = self._game_node(game_id)
         entry_map = node["entries"]
         dt_now = _parse_iso(ts)
-        previews = []
         for eid, entry in valid_entries:
             entry_map[eid] = rec = {
                 "entry_id": eid,
@@ -636,16 +714,13 @@ class PushStateStore:
             scheduled = _review_time(rec, entry)
             if entry.is_preview or (scheduled and dt_now < scheduled):
                 rec["status"] = "preview"
-                previews.append(rec)
             elif entry.is_preview is None:
                 rec["preview_unknown"] = True
-        if max_new_per_cycle > 0 and len(previews) > max_new_per_cycle:
-            for rec in previews:
-                _stop_tracking(rec, ts)
         node["baseline_seeded"] = True
         node["preview_reviewed"] = preview_reviewed
         node["seeded_at"] = ts
         node["last_probe_at"] = ts
+        _suppress_preview_flood(node, max_new_per_cycle, ts)
         self.save()
         return len(entry_map)
 
@@ -748,6 +823,8 @@ class PushStateStore:
         watch_ttl_days: int = 14,
         max_new_per_cycle: int = DEFAULT_MAX_NEW_PER_CYCLE,
         preview_reviewed: bool = True,
+        pending_previews: Sequence[str] = (),
+        preview_revision: int = 0,
         review_schedule: Mapping[tuple[str, str], str] | None = None,
     ) -> CatalogDiff:
         """比对阶段一探测目录与持久化状态，产出待同步/复检/更新条目列表。"""
@@ -765,6 +842,11 @@ class PushStateStore:
                 is_first_seed=not bool(node.get("baseline_seeded")),
             )
 
+        upgrade = preview_revision and node.get("preview_revision") != preview_revision
+        if preview_reviewed:
+            if preview_revision:
+                node["preview_revision"] = preview_revision
+            _save_preview_queue(node, valid_entries, pending_previews)
         if not node.get("baseline_seeded") or not node.get("entries"):
             seeded_count = self.seed_baseline(
                 game_id,
@@ -803,13 +885,20 @@ class PushStateStore:
         updated_entries: list[CatalogEntry] = []
         expired_ids: list[str] = []
         candidate_new: list[tuple[str, CatalogEntry]] = []
+        pending_ids = set(pending_previews)
+        historical_ids: set[str] = set()
+        seeded_at = _parse_iso(node.get("seeded_at"))
         slow_checks: list[tuple[datetime, CatalogEntry]] = []
         review_baseline = not node.get("preview_reviewed")
         current_ready_count = 0
-        if review_baseline:
+        if review_baseline or upgrade:
             # 升级首轮非空目录也可能缺页。未出现的旧条目保留一次独立的复查机会。
             for rec in entry_map.values():
-                if rec.get("status") in ("seeded", "expired") and not rec.get("suppressed"):
+                status = rec.get("status")
+                if not rec.get("suppressed") and (
+                    status == "seeded" or (review_baseline and status == "expired")
+                    or (upgrade and status in ("watching", "ready"))
+                ):
                     rec["review_pending"] = True
 
         for eid, entry in valid_entries:
@@ -832,6 +921,8 @@ class PushStateStore:
 
             if not isinstance(existing, dict):
                 candidate_new.append((eid, entry))
+                if _historical_release(entry, seeded_at, dt_now):
+                    historical_ids.add(eid)
                 continue
 
             if normalize_key(existing.get("name") or "") != normalize_key(entry.name):
@@ -843,7 +934,13 @@ class PushStateStore:
                 review_baseline=existing.pop("review_pending", False) or review_baseline,
             )
 
-            if status == "ready":
+            if eid in pending_ids and status in ("ready", "watching"):
+                if preview_reviewed:
+                    existing["status"] = "preview"
+                else:
+                    # 全批失败时不能推断普通角色有角标。保留原状态和会话，复核后恢复。
+                    existing["review_pending"] = True
+            elif status == "ready":
                 current_ready_count += 1
             elif status == "watching":
                 started = _parse_iso(existing.get("watch_started_at")) or first or dt_now
@@ -859,11 +956,11 @@ class PushStateStore:
                 else:
                     existing["last_checked_at"] = ts
                     watching_entries.append(entry)
-            elif status in ("seeded", *_FINISHED):
+            elif status in ("seeded", *_FINISHED) and eid not in pending_ids:
                 if entry.update_at and entry.update_at != existing.get("update_at"):
                     updated_entries.append(entry)
 
-        surge = max_new_per_cycle > 0 and len(candidate_new) > max_new_per_cycle
+        surge = max_new_per_cycle > 0 and len(candidate_new) - len(historical_ids) > max_new_per_cycle
         for eid, entry in candidate_new:
             entry_map[eid] = {
                 "entry_id": eid,
@@ -876,16 +973,23 @@ class PushStateStore:
                 "missing_fields": [],
             }
             scheduled = _review_time(entry_map[eid], entry)
-            if surge:
+            if eid in historical_ids:
+                entry_map[eid]["status"] = "seeded"
+            elif surge:
                 _stop_tracking(entry_map[eid], ts)
                 anomaly_reseeded += 1
-            elif entry.is_preview or not preview_reviewed or (scheduled and dt_now < scheduled):
+            elif (entry.is_preview or eid in pending_ids or not preview_reviewed
+                  or (scheduled and dt_now < scheduled)):
                 # 新条目与辅助目录同时出现故障时，先保留资格，待核实再启动阶段二。
                 entry_map[eid]["status"] = "preview"
+                if not preview_reviewed and not entry.is_preview:
+                    entry_map[eid]["review_pending"] = True
             else:
                 new_entries.append(entry)
 
-        node["preview_reviewed"] = preview_reviewed
+        # 后续临时故障不能撤销已经完成的基线复核，否则会重新激活旧角色。
+        node["preview_reviewed"] = preview_reviewed or bool(node.get("preview_reviewed"))
+        anomaly_reseeded += _suppress_preview_flood(node, max_new_per_cycle, ts)
 
         if max_new_per_cycle > 0 and len(watching_entries) > max_new_per_cycle:
             for entry in watching_entries:
@@ -915,6 +1019,9 @@ class PushStateStore:
             expired_ids=expired_ids,
             anomaly_reseeded_count=anomaly_reseeded,
             current_ready_count=current_ready_count,
+            waiting_preview_ids=pending_ids | {
+                eid for eid, rec in entry_map.items() if rec.get("status") == "preview"
+            },
         )
 
     @_locked
@@ -990,7 +1097,7 @@ class PushStateStore:
     ) -> list[str]:
         """首次分发固定本次订阅范围。后续只缩减范围，退订、关推送或无订阅均不补发。"""
         rec = self._game_node(game_id)["entries"].get(entry_id)
-        if not rec or rec.get("status") != "ready":
+        if not rec or rec.get("status") != "ready" or rec.get("review_pending"):
             return []
         ts = _now_iso()
         changed = False
@@ -1063,13 +1170,13 @@ class PushStateStore:
 
     @_locked
     def get_pending_ready_items(self, game_id: str) -> list[dict[str, Any]]:
-        """返回处于 ready 但尚未完成 mark_pushed 的角色记录。"""
+        """返回仍有推送资格的 ready 记录，等待复核的角色暂不进入待发。"""
         node = self._game_node(game_id)
         entries = node.get("entries") or {}
         return [
             dict(rec)
             for rec in entries.values()
-            if isinstance(rec, dict) and rec.get("status") == "ready"
+            if isinstance(rec, dict) and rec.get("status") == "ready" and not rec.get("review_pending")
         ]
 
     @_locked

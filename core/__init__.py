@@ -63,8 +63,8 @@ from .paths import (
 )
 from .quality import detect_english_leak, evaluate_card_quality, has_cjk
 from .registry import discover_adapters, get_adapter, list_game_ids, resolve_game_id
+from .storage import atomic_write_text
 from .renderer import (
-    atomic_write_text,
     create_jinja_env,
     fmt_count,
     get_template_hash,

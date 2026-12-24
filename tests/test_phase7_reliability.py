@@ -525,7 +525,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     render_and_commit_character(
                         None,
                         None,  # type: ignore[arg-type]
-                        {"version": "new", "character": {"name": "星见雅"}},
+                        {"version": "new", "character": {"name": "星见雅", "element": "冰"}},
                         "new md",
                         json_path,
                         md_path,
@@ -547,7 +547,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 size = render_and_commit_character(
                     None,
                     None,  # type: ignore[arg-type]
-                    {"version": "new", "character": {"name": "星见雅"}},
+                    {"version": "new", "character": {"name": "星见雅", "element": "冰"}},
                     "new md",
                     json_path,
                     md_path,
@@ -619,11 +619,16 @@ with tempfile.TemporaryDirectory() as tmp:
 
             # 2. 在线同步冷却限流返回 429
             zzz_adapter = get_adapter("zzz")
-            with mock.patch.object(
-                zzz_adapter,
-                "ensure_character_card",
-                return_value=("挽昼", gp_zzz.cards_dir / "星见雅.png"),
-            ):
+            def sync_target(*, chars, **kwargs):
+                self.assertEqual(chars, ["挽昼"])
+                (gp_zzz.chars_dir / "挽昼.json").write_text(
+                    '{"character":{"name":"挽昼","element":"冰"}}', encoding="utf-8",
+                )
+                (gp_zzz.cards_dir / "挽昼.png").write_bytes(b"new")
+                return {"total": 1, "updated": 1}
+
+            with mock.patch.object(zzz_adapter, "probe_catalog", return_value=[CatalogEntry("1", "挽昼")]), \
+                    mock.patch.object(zzz_adapter, "sync_all", side_effect=sync_target) as sync:
                 st1, _, _, _ = dispatch_api_request(
                     "/card?game=zzz&name=挽昼",
                     runtime_paths=paths,
@@ -632,13 +637,14 @@ with tempfile.TemporaryDirectory() as tmp:
                 )
                 self.assertEqual(st1, HTTPStatus.OK)
                 st2, _, _, hdr2 = dispatch_api_request(
-                    "/card?game=zzz&name=挽昼",
+                    "/card?game=zzz&name=挽昼&sync=1",
                     runtime_paths=paths,
                     allow_online_sync=True,
                     sync_cooldown_seconds=60.0,
                 )
                 self.assertEqual(st2, HTTPStatus.TOO_MANY_REQUESTS)
                 self.assertIn("Retry-After", hdr2)
+                sync.assert_called_once()
 
             # 3. 适配器抛普通异常时返回 500 JSON，不崩溃
             with mock.patch.object(

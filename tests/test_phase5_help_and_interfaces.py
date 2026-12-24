@@ -466,7 +466,9 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
 
                     # 5. 本地已有 JSON 但缺 PNG：走离线 render_single_json，不调子进程同步
                     gp_zzz = plugin.paths.for_game("zzz")
-                    (gp_zzz.chars_dir / "星见雅.json").write_text('{"character":{"name":"星见雅"}}', encoding="utf-8")
+                    (gp_zzz.chars_dir / "星见雅.json").write_text(
+                        '{"character":{"name":"星见雅","element":"冰"}}', encoding="utf-8",
+                    )
 
                     def fake_render_single(json_path, target_png, **_kwargs):
                         Path(target_png).write_bytes(b"RENDERED-FROM-JSON")
@@ -659,7 +661,7 @@ class TestOnDemandCatalogHit(unittest.IsolatedAsyncioTestCase):
 
     async def test_catalog_alias_uses_old_profile_repair_and_safe_fallback(self):
         self.jp.write_text(json.dumps({
-            "character": {"name": "双生", "mindscapes": []}, "meta": {"template_hash": "old"},
+            "character": {"name": "双生", "element": "冰", "mindscapes": []}, "meta": {"template_hash": "old"},
         }), encoding="utf-8")
         self.png.write_bytes(b"legacy")
         self.sync.return_value = (False, "offline")

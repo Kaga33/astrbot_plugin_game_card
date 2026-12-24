@@ -182,6 +182,45 @@ class TestPreviewPatrol(unittest.TestCase):
         self.assertFalse(self.calls)
         self.assertEqual(self.cycle(3, replace(NEW, released_at=stamp)), [NEW.name])
 
+    def test_historical_additions_do_not_count_as_new_or_trip_surge(self):
+        self.cycle(0)
+        release = "2026-12-01T08:00:00+08:00"
+        historical = [CatalogEntry(str(i), f"补录{i}", released_at=release) for i in range(3, 9)]
+        recent = replace(NEW, released_at="2026-12-01T08:01:00+08:00", raw={"cn_historical": True})
+        self.assertEqual(self.cycle(1, *historical, recent), [NEW.name])
+        self.store.mark_pushed(self.game.game_id, NEW.entry_id)
+        self.reload()
+        self.assertFalse(self.cycle(2, *historical, recent))
+        self.assertEqual(self.store.get_game_summary("zzz")["counts"]["seeded"], 7)
+        self.assertEqual(self.calls, [[NEW.name]])
+
+    def test_late_discovery_respects_observation_window_and_legacy_seed(self):
+        self.cycle(0)
+        old = replace(NEW, released_at=(START + timedelta(days=1)).isoformat())
+        within = CatalogEntry("3", "仍可观察", released_at=(START + timedelta(days=2)).isoformat())
+        self.assertEqual(self.cycle(92, old, within), [within.name])
+        self.store.mark_pushed("zzz", "3")
+        node = self.store.reload()["games"]["zzz"]
+        node.pop("seeded_at")
+        self.store.save()
+        self.reload()
+        historical = CatalogEntry("4", "补录", released_at=(START + timedelta(days=92)).isoformat(),
+                                  raw={"cn_historical": True})
+        normal = CatalogEntry("5", "新登场", released_at=historical.released_at)
+        self.assertEqual(self.cycle(93, historical, normal), [normal.name])
+        self.assertEqual(self.store.reload()["games"]["zzz"]["entries"]["4"]["status"], "seeded")
+
+    def test_historical_evidence_on_catalog_switch_preserves_existing_delivery(self):
+        self.cycle(0)
+        self.assertEqual(self.cycle(1, NEW), [NEW.name])
+        self.store.pending_deliveries("zzz", NEW.entry_id, ["a", "b"], enabled=True)
+        self.store.record_delivery("zzz", NEW.entry_id, "a", result="sent")
+        moved = replace(NEW, entry_id="3", released_at=START.isoformat(), raw={"cn_historical": True})
+        self.reload()
+        self.assertEqual(self.cycle(2, moved), [NEW.name])
+        self.assertEqual(self.store.pending_deliveries("zzz", "3", ["a", "b"], enabled=True), ["b"])
+        self.assertEqual(self.calls, [[NEW.name]])
+
     def test_new_candidate_waits_after_auxiliary_failure(self):
         self.game.probe_previews = Mock(side_effect=[set(), RuntimeError(), {"2"}, set()])
         self.cycle(0)
@@ -337,6 +376,8 @@ class TestPreviewPatrol(unittest.TestCase):
             (SubscriptionStore, self.root.subscriptions_path, {"sessions": {"g": {"ids": []}}}),
             (PushStateStore, self.root.push_state_path,
              {"games": {"zzz": {"entries": {"2": {"deliveries": {"s": {"status": "invalid"}}}}}}}),
+            (PushStateStore, self.root.push_state_path,
+             {"games": {"wuthering_waves": {"entries": {}, "pending_previews": [None]}}}),
         ]:
             path.write_text(json.dumps(data), encoding="utf-8")
             backup = cls(path).last_corrupt_backup

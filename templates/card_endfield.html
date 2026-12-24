@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% set meta = meta or {} %}
 
 {% block title %}{{ character.name }} - 明日方舟：终末地干员一图流{% endblock %}
 
@@ -480,7 +481,7 @@
 
           <div class="hero-tags">
             {% if meta.guide_pending %}<span class="role-tag">干员档案 · 攻略待补全</span>{% endif %}
-            {% for tag in character.role_tags if tag not in [character.element, character.op_class, character.weapon_type] %}
+            {% for tag in (character.role_tags or []) if tag not in [character.element, character.op_class, character.weapon_type] %}
             <span class="role-tag">{{ tag }}</span>
             {% endfor %}
           </div>
@@ -505,7 +506,7 @@
     </div>
 
     {% set nodes = [] %}
-    {% for p in character.potentials %}
+    {% for p in character.potentials or [] %}
       {% if p.summary or (p.title and p.title|replace(' ', '') != '潜能' ~ (p.node_num or loop.index)) %}
         {% set _ = nodes.append(p) %}
       {% endif %}
@@ -642,7 +643,7 @@
     <div class="gear-grid">
       {% if has_gear %}
       <div class="gear-left">
-        {% for gs in gear.sets %}
+        {% for gs in gear.sets or [] %}
         <div class="gear-set-card">
           {% if gs.icon_local %}<img class="gear-icon" src="{{ gs.icon_local }}" alt="{{ gs.name }}" />{% endif %}
           <div>
@@ -724,7 +725,7 @@
         </div>
 
         <div class="avatar-strip">
-          {% for m in tm.members %}
+          {% for m in tm.members or [] %}
           <div class="mate-item {% if m.name == character.name %}is-self{% endif %}">
             <div class="mate-avatar">
               {% if m.avatar_local %}

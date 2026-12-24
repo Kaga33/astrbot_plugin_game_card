@@ -69,6 +69,25 @@ def detect_english_leak(text: Any) -> bool:
     return False
 
 
+def is_name_index(data: dict[str, Any]) -> bool:
+    """旧版用姓名和别名做索引，模板指纹与空字段不能把它变成可绘制的档案。"""
+    ch = data.get("character") or {}
+    if not isinstance(ch, dict) or not ch.get("name"):
+        return False
+
+    def populated(value: Any) -> bool:
+        if isinstance(value, dict):
+            return any(populated(v) for v in value.values())
+        if isinstance(value, list):
+            return any(populated(v) for v in value)
+        return bool(value.strip()) if isinstance(value, str) else bool(value)
+
+    identity = {"name", "en_name", "aliases", "id", "entry_id", "game_id", "slug", "prydwen_slug"}
+    return not (any(populated(v) for k, v in ch.items() if k not in identity)
+                or any(populated(v) for k, v in data.items()
+                       if k not in {"character", "meta", "version", "schema_version", "entry_id", "game_id"}))
+
+
 def has_profile_mismatch(game_id: str, data: dict[str, Any], *, file_stem: str = "") -> bool:
     """只拦截有明确证据的异角色资料，兼容未记录来源身份的历史卡。"""
     if not isinstance(data, dict):

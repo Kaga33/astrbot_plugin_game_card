@@ -7,12 +7,11 @@ import json
 import tempfile
 import time
 import unittest
-from pathlib import Path
 from unittest import mock
 
 import cli
 from api_server import dispatch_api_request
-from core import AliasResolver, CatalogEntry, RuntimePaths, UpdateScheduler, get_adapter
+from core import AliasResolver, CatalogEntry, RuntimePaths, UpdateScheduler, discover_adapters, get_adapter
 from core.dict_cache import should_preserve_existing_card
 from core.quality import has_profile_mismatch
 from core.scheduler import ReadyPushItem
@@ -40,13 +39,59 @@ class TestCardRefresh(unittest.TestCase):
         self.jp = self.gp.chars_dir / f"{self.name}.json"
         self.png.write_bytes(b"old")
         self.data = {
-            "character": {"name": self.name},
+            "character": {"name": self.name, "element": "冰"},
             "meta": {"game_id": "zzz", "template_hash": "old", "fetched_at": "2026-01-01 00:00:00"},
         }
         self.save()
 
     def save(self):
         self.jp.write_text(json.dumps(self.data, ensure_ascii=False), encoding="utf-8")
+
+    def test_incremental_skip_requires_matching_identity_revision_and_complete_files(self):
+        for game in discover_adapters():
+            with self.subTest(game=game.game_id), \
+                    mock.patch.object(game, "needs_profile_update", return_value=False) as gaps, \
+                    mock.patch.object(game, "evaluate_quality", return_value=[]) as issues:
+                gp = self.root.for_game(game.game_id)
+                gp.ensure_dirs()
+                jp = gp.chars_dir / "测试角色.json"
+                png = gp.cards_dir / "测试角色.png"
+                md = gp.kb_docs_dir / "测试角色.md"
+                png.write_bytes(b"image")
+                md.write_bytes(b"kb")
+                data = {"character": {"name": jp.stem, "element": "冰"}, "meta": {
+                    "entry_id": "721", "catalog_update_at": "", "template_hash": "layout",
+                    "schema_version": game.schema_version, "game_id": game.game_id,
+                }}
+
+                def skip(eid=721, rev=""):
+                    jp.write_text(json.dumps(data), encoding="utf-8")
+                    return game.can_skip_sync(jp, png, md, entry_id=eid, update_at=rev, template_hash="layout")
+
+                self.assertTrue(skip())
+                self.assertFalse(skip(None))
+                self.assertFalse(skip("721", "new"))
+                for old_id in ("prydwen:old", "cn:测试角色", "", "720"):
+                    data["meta"]["entry_id"] = old_id
+                    self.assertFalse(skip())
+                data["meta"]["entry_id"] = "721"
+                data["meta"]["schema_version"] -= 1
+                self.assertFalse(skip())
+                data["meta"]["schema_version"] = game.schema_version
+                data["character"]["name"] = "其他角色"
+                self.assertFalse(skip())
+                data["character"]["name"] = jp.stem
+                issues.return_value = ["missing_materials"]
+                self.assertFalse(skip())
+                issues.return_value = []
+                gaps.return_value = True
+                self.assertFalse(skip())
+                gaps.return_value = False
+                self.assertTrue(skip())
+                for path in (png, md):
+                    path.write_bytes(b"")
+                    self.assertFalse(skip())
+                    path.write_bytes(b"ok")
 
     def local_render(self, jp, target, **_kwargs):
         self.assertEqual((jp, target), (self.jp, self.png))
@@ -387,9 +432,11 @@ class TestCardRefresh(unittest.TestCase):
             tmp.write_bytes(b"obsolete")
             return 900, 1000
 
-        with mock.patch("core.renderer.render_card_png", side_effect=concurrent), self.assertRaises(ValueError):
+        with mock.patch("core.renderer.render_card_png", side_effect=concurrent) as render, \
+                self.assertRaisesRegex(ValueError, "资料更完整"):
             render_and_commit_character(None, None, self.data.copy(), "test", self.jp,
-                                        self.gp.kb_docs_dir / "test.md", self.png, game_id="zzz")
+                                        self.gp.kb_docs_dir / f"{self.name}.md", self.png, game_id="zzz")
+        render.assert_called_once()
         self.assertEqual(self.png.read_bytes(), b"old")
         self.assertFalse(should_preserve_existing_card(
             {"character": {"name": "错人", "portrait_local": "other.png"}}, self.data, game_id="zzz",
@@ -577,20 +624,20 @@ class TestCardRefresh(unittest.TestCase):
         query = "/card?game=zzz&name=" + self.name
         opts = dict(runtime_paths=self.root, allow_online_sync=True, sync_cooldown_seconds=60)
         self.set_legacy_profile(current_style=False)
-        with mock.patch.object(self.adapter, "probe_catalog", return_value=[]) as probe, \
-             mock.patch.object(self.adapter, "sync_all") as sync, \
+        with mock.patch.object(self.adapter, "probe_catalog", return_value=[CatalogEntry("1", self.name)]) as probe, \
+             mock.patch.object(self.adapter, "sync_all", return_value={"failed": 1}) as sync, \
              mock.patch("core.games.base.render_single_json") as draw:
-            self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 404)
-            sync.assert_not_called()
+            self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 500)
             self.assertEqual(dispatch_api_request(query, **opts)[2], b"old")
+            sync.assert_called_once()
+            sync.reset_mock()
             probe.assert_called_once()
-            probe.reset_mock()
             draw.assert_not_called()
             with mock.patch("api_server._LAST_ONLINE_SYNC_AT", {}):
                 self.assertEqual(dispatch_api_request(query, **opts)[2], b"old")
                 probe.assert_called_once()
                 self.assertEqual(dispatch_api_request(query + "&sync=1", **opts)[0], 429)
-                sync.assert_not_called()
+                sync.assert_called_once()
 
     def test_online_partial_check_expires_and_is_never_renewed_by_rendering(self):
         self.set_legacy_profile(current_style=False)

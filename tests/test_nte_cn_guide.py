@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 from core import CatalogEntry, RuntimePaths
 from core.dict_cache import card_regressions, load_cached_dict
-from core.games.nte import adapter, cn_guide, everness, sources
+from core.games.nte import adapter, cn_guide, domestic, everness, sources
 from core.games.nte.domestic import CN_TIME
 from core.games.nte.profile import NteProfiles
 from core.games.nte.station import _SLOTS
@@ -200,6 +200,21 @@ class TestDomesticGuide(unittest.TestCase):
             check_nte_guide.check("妮夏")
             self.assertEqual(digest.call_count, len(digests))
 
+    def test_maintenance_rejects_history_disagreeing_with_original_notice(self):
+        with (
+            patch.object(check_nte_guide, "http_get_text", return_value=""),
+            patch.object(check_nte_guide, "released_characters") as parsed,
+            patch.object(adapter.NteAdapter, "probe_catalog") as probe,
+            patch.object(check_nte_guide, "datetime", wraps=datetime) as clock,
+        ):
+            clock.now.return_value = datetime(2027, 2, 1, tzinfo=CN_TIME)
+            for grade, hour in (("A", 11), ("S", 10)):
+                parsed.return_value = [{"name": "妮夏", "grade": grade, "notice": NOTICE,
+                                        "start": f"2026-12-17T{hour}:00:00+08:00"}]
+                with self.assertRaisesRegex(ValueError, "历史"):
+                    check_nte_guide.check("妮夏")
+            probe.assert_not_called()
+
     def test_only_original_article_author_text_and_dates_count_in_maintenance_check(self):
         source = self.plan["articles"][0]
         opened = datetime(2026, 12, 17, 11, tzinfo=CN_TIME)
@@ -280,7 +295,7 @@ class TestDomesticGuide(unittest.TestCase):
                     read.return_value = bad
                     sources.http_get_text("https://example.org/", max_bytes=3)
 
-    def _sync(self, *, primary=None, online=None, on_query=False, prydwen=True):
+    def _sync(self, *, primary=None, online=None, on_query=False, prydwen=True, releases=None):
         def fake_png(page, env, card, out, **kwargs):
             out.write_bytes(b"fixture")
             return 1800, 3200
@@ -294,7 +309,7 @@ class TestDomesticGuide(unittest.TestCase):
         with (
             patch.dict("sys.modules", {"playwright.sync_api": MagicMock()}),
             patch.object(adapter, "fetch_bwiki_catalog", return_value=[{"name": "残虹"}]),
-            patch.object(adapter, "fetch_cn_releases", return_value=[release]),
+            patch.object(adapter, "fetch_cn_releases", releases or Mock(return_value=[release])),
             patch.object(adapter, "fetch_bwiki_dictionaries", return_value=([], {})),
             patch.object(adapter, "fetch_prydwen_nte_catalog", return_value=[
                 {"slug": "nitsa", "is_upcoming": True}] if prydwen else []),
@@ -315,9 +330,7 @@ class TestDomesticGuide(unittest.TestCase):
             patch("core.renderer.render_card_png", side_effect=fake_png),
         ):
             if on_query:
-                with patch.object(self.game, "probe_catalog", return_value=[
-                    CatalogEntry(entry_id="cn:妮夏", name="妮夏"), CatalogEntry(entry_id="1", name="残虹"),
-                ]) as probe:
+                with patch.object(self.game, "probe_catalog", wraps=self.game.probe_catalog) as probe:
                     self.game.ensure_character_card("妮夏", data_dir=self.root.data_dir)
                     probe.assert_called_once()
             else:
@@ -332,6 +345,39 @@ class TestDomesticGuide(unittest.TestCase):
         self.assertNotIn("PRYDWEN", card["meta"]["profile_sources"])
         self.assertTrue(self.game.check_guide_readiness(card).ready)
         self.assertFalse(self.game.block_incomplete_push(card))
+
+    def test_cold_query_after_rotation_then_repair_profile_missing_notice(self):
+        def query():
+            everness_client = _everness_client(_detail())
+            def get(url, **kwargs):
+                if url == domestic.NEWS + "index.html":
+                    raise TimeoutError()
+                return everness_client(url, **kwargs)
+
+            with patch.object(domestic, "datetime", wraps=datetime) as clock:
+                clock.now.return_value = datetime(2027, 2, 1, tzinfo=CN_TIME)
+                card, _ = self._sync(online=get, on_query=True, prydwen=False, releases=domestic.fetch_cn_releases)
+            self.assertEqual(card["meta"]["cn_notice"], NOTICE)
+            self.assertEqual(card["meta"]["everness_id"], "1078")
+            self.assertTrue(card["meta"]["cn_guide"])
+            self.assertTrue(self.game.check_guide_readiness(card).ready)
+            self.assertFalse((self.cache / "cn_releases.json").exists())
+            return card
+
+        old = query()
+        for key in ("cn_notice", "cn_guide", "cn_guide_revision"):
+            old["meta"].pop(key)
+        old["meta"]["profile_checked_at"] = int(time.time())
+        path = self.paths.chars_dir / "妮夏.json"
+        png = self.paths.cards_dir / "妮夏.png"
+        path.write_text(json.dumps(old), encoding="utf-8")
+        with patch.object(domestic, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = datetime(2027, 2, 1, tzinfo=CN_TIME)
+            self.assertTrue(self.game.cached_card_state(self.paths, png).repair_on_query)
+            with patch.object(cn_guide, "revision", return_value="some-file"):
+                self.assertFalse(cn_guide.changed({"character": {"name": "绘莉"}}))
+        query()
+        self.assertFalse(self.game.cached_card_state(self.paths, png).repair_on_query)
 
     def test_preview_becomes_verified_guide_with_separate_benchmarks_and_sources(self):
         card, md = self._sync()
@@ -365,8 +411,12 @@ class TestDomesticGuide(unittest.TestCase):
         p = self.paths.cards_dir / "妮夏.png"
         p.write_bytes(b"old")
         jp = self.paths.chars_dir / "妮夏.json"
-        old = {"character": {"name": "妮夏"}, "meta": {"cn_notice": NOTICE, "guide_pending": True,
-               "profile_checked_at": int(time.time()), "template_hash": get_template_hash(self.game.get_template_path())}}
+        old = {
+            "character": {"name": "妮夏", "element": "魂"},
+            "skills": {"priority": [{"name": "封锁"}]},
+            "meta": {"cn_notice": NOTICE, "guide_pending": True, "profile_checked_at": int(time.time()),
+                     "template_hash": get_template_hash(self.game.get_template_path())},
+        }
         jp.write_text(json.dumps(old), encoding="utf-8")
         state = self.game.cached_card_state(self.paths, p)
         self.assertFalse(state.needs_render)
@@ -443,6 +493,26 @@ class TestDomesticGuide(unittest.TestCase):
         self.assertFalse(self.game.check_guide_readiness(card).ready)
         self.assertTrue(all(not m.get("avatar_local") for team in card["teams"]["items"]
                             for m in team["members"] if m["name"] != "妮夏"))
+
+    def test_null_cartridge_sets_keep_bundled_guide_pending_even_on_old_cards(self):
+        custom = self.root.overrides_dir / "nte/妮夏.json"
+        custom.parent.mkdir(parents=True, exist_ok=True)
+        custom.write_text('{"cartridges":{"sets":null}}', encoding="utf-8")
+        card, _ = self._sync()
+        self.assertTrue(card["meta"]["cn_guide"])
+        self.assertEqual(card["meta"]["cn_guide_revision"], cn_guide.revision("妮夏"))
+        self.assertIsNone(card["cartridges"]["sets"])
+        self.assertTrue(card["meta"].pop("guide_pending"))
+        # 旧缓存可能没有待补标记，判定须独立核查卡带及效果，保留已有词条。
+        for sets, reason in ((None, "cartridge_set"), ([None], "cartridge_effects")):
+            with self.subTest(sets=sets):
+                card["cartridges"]["sets"] = sets
+                self.assertIn("空幕卡带与词条", sources.build_nte_kb_markdown(card))
+                self.assertTrue(self.game.needs_profile_update(card))
+                readiness = self.game.check_guide_readiness(card)
+                self.assertFalse(readiness.ready)
+                self.assertIn(reason, readiness.missing_fields)
+                self.assertTrue(self.game.block_incomplete_push(card))
 
     def test_verified_icons_appear_in_profile_without_suggesting_a_skill_priority(self):
         with patch.object(cn_guide, "load_guide", return_value={}):

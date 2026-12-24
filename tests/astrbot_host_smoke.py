@@ -1,6 +1,7 @@
 """可选宿主联调。安装 AstrBot 和插件依赖后运行 python tests/astrbot_host_smoke.py。
 
-独立进程使用临时宿主目录、合成角色与随包 PNG。没有平台账号，不接入消息网络。
+独立进程使用临时宿主目录、合成角色与随包 PNG。原始消息经事件总线和完整消息管道，
+只在本地接收回复及主动推送。没有平台账号，不接入消息网络。
 """
 
 import asyncio
@@ -14,7 +15,7 @@ import tempfile
 from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 NAME = "astrbot_plugin_game_card"
 GAME = "wuthering_waves"
@@ -96,7 +97,7 @@ def _seed(plugin, core):
     gp = plugin.paths.for_game(GAME)
     gp.ensure_dirs()
     card = {
-        "meta": {"game_id": GAME, "catalog_update_at": "v1", "ww_source_revision": 2,
+        "meta": {"game_id": GAME, "entry_id": "2", "catalog_update_at": "v1", "ww_source_revision": 2,
                  "template_hash": core.get_template_hash(plugin._get_adapter(GAME).get_template_path())},
         "character": {"name": SAMPLE, "resonance_chains": [
             {"node_num": i, "title": f"节点{i}", "summary": "说明"} for i in range(1, 7)
@@ -123,7 +124,10 @@ async def _test():
     from astrbot.core import astrbot_config, db_helper, sp
     import astrbot.api  # 4.17 需要先初始化公共 API。
     from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
+    from astrbot.core.event_bus import EventBus
     from astrbot.core.message.components import Image, Plain
+    from astrbot.core.pipeline.context import PipelineContext
+    from astrbot.core.pipeline.scheduler import PipelineScheduler
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
     from astrbot.core.platform.astrbot_message import AstrBotMessage, MessageMember
     from astrbot.core.platform.message_type import MessageType
@@ -131,11 +135,35 @@ async def _test():
     from astrbot.core.platform_message_history_mgr import PlatformMessageHistoryManager
     from astrbot.core.provider.func_tool_manager import FunctionToolManager
     from astrbot.core.star.context import Context
-    from astrbot.core.star.star_handler import star_handlers_registry
     from astrbot.core.star.star_manager import PluginManager
     from astrbot.core.umop_config_router import UmopConfigRouter
 
     attempts, received = [], []
+
+    async def assert_original_image(image):
+        # 平台可能延后读取图片。模拟另一笔同步原子换图，已生成的回复和推送仍应是原卡。
+        card = plugin.paths.for_game(GAME).cards_dir / f"{SAMPLE}.png"
+        staged = card.with_name(f".{SAMPLE}.next.png")
+        assert card.read_bytes() == expected
+        staged.write_bytes(replacement)
+        staged.replace(card)
+        try:
+            actual = Path(await image.convert_to_file_path()).read_bytes()
+            assert actual == expected, "宿主延后读取时拿到了另一版卡片"
+        finally:
+            staged.write_bytes(expected)
+            staged.replace(card)
+
+    class LocalEvent(AstrMessageEvent):
+        async def send(self, message):
+            self.replies.append(tuple(message.chain))
+            self._has_send_oper = True
+
+    class ObservedPipeline(PipelineScheduler):
+        async def execute(self, event):
+            # 事件总线另起任务。等待整条管道完成后再数回复，避免第一条到达时漏掉重复消息。
+            event.scheduled.set_result(asyncio.current_task())
+            await super().execute(event)
 
     class LocalPlatform:
         def meta(self):
@@ -148,7 +176,7 @@ async def _test():
                 raise RuntimeError("模拟第二个群首次发送失败")
             text, image = chain.chain
             assert isinstance(text, Plain) and SAMPLE in text.text and isinstance(image, Image)
-            assert Path(await image.convert_to_file_path()).read_bytes() == expected
+            await assert_original_image(image)
             received.append(sid)
 
     platform = LocalPlatform()
@@ -160,26 +188,88 @@ async def _test():
     config = AstrBotConfigManager(astrbot_config, router, sp)
     if hasattr(config, "initialize"):
         await config.initialize()
-    ctx = Context(asyncio.Queue(), astrbot_config, db_helper, SimpleNamespace(llm_tools=FunctionToolManager()),
+    queue = asyncio.Queue()
+    astrbot_config["provider_settings"]["enable"] = False
+    astrbot_config["platform_settings"]["rate_limit"]["count"] = 30
+    providers = SimpleNamespace(llm_tools=FunctionToolManager(), get_using_provider=lambda **kw: None,
+                                get_using_provider_async=AsyncMock(return_value=None))
+    ctx = Context(queue, astrbot_config, db_helper, providers,
                   SimpleNamespace(platform_insts=[platform]), None, PlatformMessageHistoryManager(db_helper),
                   None, config, None, None)
     pm = PluginManager(ctx, astrbot_config)
+    pipeline = PipelineContext(astrbot_config, pm, "default")
+    if hasattr(pipeline, "agent_runtimes"):
+        # 4.30 即便关闭 AI 也检查本地运行时是否注册。联调中没有任何模型服务。
+        pipeline.agent_runtimes["astrbot"] = None
+    pipeline_scheduler = ObservedPipeline(pipeline)
+    bus = EventBus(queue, {"default": pipeline_scheduler}, config)
+    dispatcher = None
+    commands = 0
+    single_replies = 0
 
-    async def command(sid, cmd, handler_name):
+    async def command(sid, cmd, expected_handler):
+        nonlocal commands, single_replies
+        commands += 1
         msg = AstrBotMessage()
         msg.type = MessageType.GROUP_MESSAGE
-        msg.self_id, msg.message_id = "bot", "42"
+        msg.self_id, msg.message_id = "bot", str(commands)
         msg.sender = MessageMember("operator", "管理员")
         msg.message_str, msg.message = cmd, [Plain(cmd)]
         msg.session_id = msg.group_id = sid
         msg.raw_message = {"sender": {"role": "admin"}}
-        event = AstrMessageEvent(cmd.removeprefix("/"), msg, platform.meta(), sid)
-        event.is_at_or_wake_command = True
-        handlers = star_handlers_registry.get_handlers_by_module_name(meta.module_path)
-        handler, = [h for h in handlers if h.handler_name == handler_name]
-        assert handler.event_filters and all(f.filter(event, astrbot_config) for f in handler.event_filters)
-        result = [r async for r in handler.handler(event, **(event.get_extra("parsed_params") or {}))]
-        return result[0].chain[0].text
+        event = LocalEvent(cmd, msg, platform.meta(), sid)
+        event.replies = []
+        event.scheduled = asyncio.get_running_loop().create_future()
+        await queue.put(event)
+        task = await asyncio.wait_for(event.scheduled, timeout=5)
+        await asyncio.wait_for(task, timeout=5)
+        activated = [h.handler_name for h in event.get_extra("activated_handlers", [])]
+        if expected_handler is None:
+            assert not activated and not event.replies, (cmd, activated, event.replies)
+            return None
+        # 4.17 的正则从开头匹配，4.30 会在指令中搜索到「鸣潮…一图流」。
+        # 后者可先激活自然语言处理器，但只能由明确指令执行查询。
+        allowed = [[expected_handler]]
+        if cmd.endswith("一图流") and expected_handler in ("on_card_direct_query", "cmd_yituliu_alias"):
+            allowed.append(["on_game_card_query", expected_handler])
+        assert activated in allowed, (cmd, activated)
+        assert len(event.replies) == 1 and len(event.replies[0]) == 1, (cmd, event.replies)
+        single_replies += 1
+        return event.replies[0][0]
+
+    async def subscribe(sid, cmd="/card sub 鸣潮"):
+        reply = await command(sid, cmd, "card_sub")
+        assert isinstance(reply, Plain) and "本次新增订阅" in reply.text and "鸣潮" in reply.text
+
+    async def subscriptions(sid, cmd="/card subs"):
+        reply = await command(sid, cmd, "card_subs")
+        assert isinstance(reply, Plain) and "当前会话已订阅推送" in reply.text
+        return reply.text
+
+    async def query_cards():
+        for cmd, handler in (
+            (f"/card {SAMPLE}", "on_card_direct_query"),
+            (f"/card 鸣潮 {SAMPLE}", "on_card_direct_query"),
+            (f"/card   鸣潮  {SAMPLE}", "on_card_direct_query"),
+            (f"card {SAMPLE}", "on_card_direct_query"),
+            (f"/card 鸣潮 {SAMPLE}一图流", "on_card_direct_query"),
+            (f"card 鸣潮 {SAMPLE} 的一图流", "on_card_direct_query"),
+            (f"/一图流 鸣潮 {SAMPLE}", "cmd_yituliu_alias"),
+            (f"/一图流 鸣潮 {SAMPLE}一图流", "cmd_yituliu_alias"),
+            (f"鸣潮{SAMPLE}一图流", "on_game_card_query"),
+        ):
+            with patch.object(plugin, "_handle_card_query", wraps=plugin._handle_card_query) as explicit, \
+                    patch.object(plugin, "_reply_card_with_on_demand", wraps=plugin._reply_card_with_on_demand) as lookup:
+                reply = await command("a", cmd, handler)
+                lookup.assert_called_once()
+                if handler == "on_game_card_query":
+                    explicit.assert_not_called()
+                else:
+                    explicit.assert_called_once()
+            assert isinstance(reply, Image), (cmd, reply)
+            await assert_original_image(reply)
+        # 群聊不带唤醒前缀时，保留命令既不执行也不应误入角色查询。
+        await command("a", "card  subs", None)
 
     async def patrol():
         # 重载后从插件包重新取类，避免跨版本混用目录和调度器。
@@ -198,12 +288,17 @@ async def _test():
         assert meta and meta.star_cls, pm.failed_plugin_info
         plugin = meta.star_cls
         assert plugin.paths.data_dir == Path.cwd() / "data/plugin_data" / NAME
+        await pipeline_scheduler.initialize()
+        dispatcher = asyncio.create_task(bus.dispatch())
         for group in ("a", "b"):
-            await command(group, "/card sub 鸣潮", "card_sub")
+            await subscribe(group)
         expected = _seed(plugin, import_module(f"data.plugins.{NAME}.core"))
+        replacement = (Path("data/plugins") / NAME / "assets/game_icons" / f"{GAME}.png").read_bytes()
+        assert replacement != expected
+        await query_cards()
         assert await patrol() == 1
-        assert "已发送 1" in await command("a", "/card subs", "card_subs")
-        assert "待发送 1" in await command("b", "/card subs", "card_subs")
+        assert "已发送 1" in await subscriptions("a")
+        assert "待发送 1" in await subscriptions("b", "/card   subs")
         task = plugin._patrol_task
         ok, error = await pm.reload(NAME)
         assert ok, error
@@ -211,16 +306,22 @@ async def _test():
         assert plugin is not meta.star_cls and task.done()
         plugin = meta.star_cls
         assert plugin._patrol_task is not None
-        await command("c", "/card sub 鸣潮", "card_sub")
+        await subscribe("c", "/card  sub 鸣潮")
+        await query_cards()
         assert await patrol() == 1
         assert await patrol() == 0
         assert attempts == ["a", "b", "b"] and received == ["a", "b"]
-        assert "已发送 1" in await command("b", "/card subs", "card_subs")
-        assert "已发送 0" in await command("c", "/card subs", "card_subs")
+        assert "已发送 1" in await subscriptions("b")
+        assert "已发送 0" in await subscriptions("c")
         await pm._terminate_plugin(meta)
         assert plugin._patrol_task is None
-        print("HOST TEST OK", attempts, received)
+        print("HOST TEST OK", attempts, received, "messages", commands, "single replies", single_replies)
     finally:
+        if dispatcher is not None:
+            dispatcher.cancel()
+            await asyncio.gather(dispatcher, return_exceptions=True)
+            if hasattr(bus, "close"):
+                await bus.close()
         await db_helper.engine.dispose()
 
 

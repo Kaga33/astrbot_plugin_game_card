@@ -12,12 +12,18 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, ClassVar
 
-from ..aliases import AliasResolver, GENERIC_QUERY_STOPWORDS, normalize_key, safe_filename
+from ..aliases import AliasResolver, GENERIC_QUERY_STOPWORDS, MatchResult, normalize_key, safe_filename
+from ..card_transaction import CardRecoveryError, card_guard, guard_directory
+from ..catalog import CatalogCache, CatalogNames, SyncCooldown, catalog_names
 from ..sync_result import SyncSnapshot
-from ..models import CatalogEntry, ReadinessResult, unique_catalog_entries
+from ..models import CatalogEntry, ReadinessResult
 from ..paths import ALIASES_PATH, DEFAULT_GAME_ID, TEMPLATES_DIR, GameRuntimePaths, RuntimePaths, get_runtime_paths
-from ..quality import evaluate_card_quality, has_profile_mismatch
+from ..quality import evaluate_card_quality, has_profile_mismatch, is_name_index
 from ..renderer import get_template_hash, prepare_portrait_assets_for_render, render_single_json
+
+
+class CardDeliveryHeld(RuntimeError):
+    """本地公告证据未解除，保留原卡但暂缓发出。"""
 
 
 @dataclass(frozen=True)
@@ -27,6 +33,7 @@ class CachedCardState:
     mismatched: bool = False
     profile_checked_recently: bool = False
     review_recommendations: bool = False
+    index_only: bool = False
 
     @property
     def repair_on_query(self) -> bool:
@@ -117,35 +124,84 @@ class BaseGameAdapter(ABC):
         """仅当命中角色的内置资料发生变化时，允许跳过旧资料的补查冷却。"""
         return True
 
+    def can_skip_sync(
+        self, json_path: Path, png_path: Path, md_path: Path, *,
+        entry_id: str | int | None, update_at: str | None, template_hash: str,
+    ) -> bool:
+        """只在同一目录条目、修订、结构与模板下复用完整产物。换 ID 不依赖修订时间变化。"""
+        current_id = str(entry_id or "").strip()
+        with guard_directory(png_path.parent):
+            try:
+                if not current_id or any(p.is_symlink() or not p.is_file() or not p.stat().st_size
+                                         for p in (json_path, png_path, md_path)):
+                    return False
+                old = json.loads(json_path.read_text(encoding="utf-8"))
+                if not isinstance(old, dict) or has_profile_mismatch(self.game_id, old, file_stem=json_path.stem):
+                    return False
+                meta = old.get("meta") or {}
+                return bool(
+                    (old.get("character") or {}).get("name") and not is_name_index(old)
+                    and str(meta.get("entry_id") or "") == current_id
+                    and meta.get("catalog_update_at") == update_at
+                    and meta.get("template_hash") == template_hash
+                    and meta.get("schema_version") == self.schema_version
+                    and not self.needs_profile_update(old)
+                    and not self.evaluate_quality(old)
+                )
+            except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError):
+                return False
+
     def cached_card_state(self, game_paths: GameRuntimePaths, card_path: Path) -> CachedCardState:
         """只检查命中 PNG 的同名 JSON，绝不模糊匹配第二个角色或扫描全库。"""
-        path = game_paths.chars_dir / f"{card_path.stem}.json"
-        try:
-            if not path.is_file() or path.is_symlink() or path.resolve().parent != game_paths.chars_dir.resolve():
+        with card_guard(game_paths):
+            path = game_paths.chars_dir / f"{card_path.stem}.json"
+            try:
+                if not path.is_file() or path.is_symlink() or path.resolve().parent != game_paths.chars_dir.resolve():
+                    return CachedCardState()
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(data, dict) or not (data.get("character") or {}).get("name"):
+                    return CachedCardState()
+                if has_profile_mismatch(self.game_id, data, file_stem=path.stem):
+                    return CachedCardState(needs_profile=True, mismatched=True)
+                if is_name_index(data):
+                    # 有旧图时只复用。缺图时按需补档，任何情况下都不能从姓名索引出图。
+                    usable = not card_path.is_symlink() and card_path.is_file() and card_path.stat().st_size > 0
+                    return CachedCardState(index_only=True, needs_profile=not usable)
+                meta = data.get("meta") or {}
+                checked = meta.get("profile_checked_at")
+                review = self.needs_recommendation_review(data)
+                return CachedCardState(
+                    needs_render=meta.get("template_hash") != get_template_hash(self.get_template_path()),
+                    needs_profile=review or self.needs_profile_update(data),
+                    review_recommendations=review,
+                    profile_checked_recently=(
+                        isinstance(checked, (int, float)) and 0 <= time.time() - checked < 4 * 3600
+                        and not review and self.profile_check_is_current(data)
+                    ),
+                )
+            except (OSError, ValueError, TypeError, AttributeError):
+                # 只有 PNG、JSON 已损坏或模板暂不可读时，保留旧卡的可用性。
                 return CachedCardState()
-            data = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(data, dict) or not (data.get("character") or {}).get("name"):
-                return CachedCardState()
-            if has_profile_mismatch(self.game_id, data, file_stem=path.stem):
-                return CachedCardState(needs_profile=True, mismatched=True)
-            if data.keys() <= {"character"}:
-                # 部分旧目录只有供别名匹配的姓名索引，无法据此重建攻略。
-                return CachedCardState()
-            meta = data.get("meta") or {}
-            checked = meta.get("profile_checked_at")
-            review = self.needs_recommendation_review(data)
-            return CachedCardState(
-                needs_render=meta.get("template_hash") != get_template_hash(self.get_template_path()),
-                needs_profile=review or self.needs_profile_update(data),
-                review_recommendations=review,
-                profile_checked_recently=(
-                    isinstance(checked, (int, float)) and 0 <= time.time() - checked < 4 * 3600
-                    and not review and self.profile_check_is_current(data)
-                ),
-            )
-        except (OSError, ValueError, TypeError, AttributeError):
-            # 只有 PNG、JSON 已损坏或模板暂不可读时，保留旧卡的可用性。
-            return CachedCardState()
+
+    def load_card_image(
+        self, gp: GameRuntimePaths, png: Path, *, source_version: tuple[str, str] | None = None,
+    ) -> bytes:
+        """在同一快照里复核身份、待发目录版本和图像，宿主可在解锁后异步发送。"""
+        self.check_card_delivery(png.stem, RuntimePaths.from_data_dir(gp.root_data_dir))
+        with card_guard(gp):
+            if (gp.game_id != self.game_id or png.parent != gp.cards_dir or png.suffix != ".png"
+                    or png.is_symlink() or png.resolve().parent != gp.cards_dir):
+                raise ValueError("卡片文件不属于当前游戏")
+            if self.cached_card_state(gp, png).mismatched:
+                raise ValueError("角色资料与卡片不符")
+            if source_version is not None:
+                snapshot, data = SyncSnapshot.read(gp, png.stem)
+                if not data or (snapshot.catalog, snapshot.fetched) != source_version:
+                    raise CardRecoveryError("待发卡片资料已更新，等待下一轮复核")
+            image = png.read_bytes()
+            if not image:
+                raise FileNotFoundError("卡片文件为空")
+            return image
 
     def render_cached_stem(
         self, gp: GameRuntimePaths, stem: str, *, force: bool = False,
@@ -156,35 +212,61 @@ class BaseGameAdapter(ABC):
         jp = gp.chars_dir / f"{stem}.json"
         target = gp.cards_dir / f"{stem}.png"
         with _LOCAL_RENDER_LOCK:
+            state = self.cached_card_state(gp, target)
             if not jp.is_file() or jp.is_symlink() or target.is_symlink():
                 raise FileNotFoundError("本地角色文件不可用")
-            state = self.cached_card_state(gp, target)
             if state.mismatched:
                 raise ValueError(f"「{stem}」的本地资料与角色不符，请单独同步该角色。")
+            if state.index_only:
+                if not force and not state.needs_profile:
+                    return target
+                raise FileNotFoundError(f"「{stem}」仅有姓名索引，无法离线重绘，请先同步该角色。")
             if force or state.needs_render or not target.is_file() or not target.stat().st_size:
                 render_single_json(
                     jp, target, data_dir=gp.root_data_dir, game_id=self.game_id, template_name=self.template_name,
                 )
             return target
 
+    def _match_catalog(
+        self, paths: RuntimePaths, proxy: str | None, cache: CatalogCache | None,
+        match: Callable[[CatalogNames], MatchResult],
+    ) -> MatchResult:
+        def probe() -> CatalogNames:
+            return catalog_names(self.probe_catalog_for_runtime(runtime_paths=paths, proxy=proxy))
+
+        if cache is None:
+            return match(probe())
+        return cache.lookup((paths.data_dir, self.game_id, proxy), probe, match)
+
     def _repair_cached_profile(
-        self, gp: GameRuntimePaths, png: Path, *, proxy: str | None, gate: Callable[[], bool] | None,
+        self, paths: RuntimePaths, png: Path, *, proxy: str | None, gate: Callable[[], bool] | None,
+        catalog_cache: CatalogCache | None,
     ) -> CachedCardState:
         """CLI/API 仅在明确允许联网时进入。用目录全名锁定一个已存在的本地角色。"""
+        gp = paths.for_game(self.game_id)
+
+        def exact(catalog: CatalogNames) -> MatchResult:
+            names = [n for n in catalog[0] if safe_filename(n).casefold() == png.stem.casefold()]
+            return MatchResult(names[0] if len(names) == 1 else None)
+
+        if _PROFILE_BACKOFF.get(png, 0) > time.monotonic():
+            return self.cached_card_state(gp, png)
+        try:
+            target = self._match_catalog(paths, proxy, catalog_cache, exact).canonical
+        except Exception:
+            target = None
         with _PROFILE_REPAIR_LOCK:
             state = self.cached_card_state(gp, png)
             now = time.monotonic()
             if not state.repair_on_query or _PROFILE_BACKOFF.get(png, 0) > now:
                 return state
-            if gate is not None and not gate():
+            if target and gate is not None and not gate():
                 return state
             for key in [k for k, due in _PROFILE_BACKOFF.items() if due <= now]:
                 _PROFILE_BACKOFF.pop(key, None)
             try:
-                names = [e.name for e in unique_catalog_entries(self.probe_catalog(proxy=proxy))
-                         if e.name and safe_filename(e.name).casefold() == png.stem.casefold()]
-                if len(names) == 1:
-                    self.sync_all(chars=names, data_dir=gp.root_data_dir, proxy=proxy)
+                if target:
+                    self.sync_all(chars=[target], data_dir=gp.root_data_dir, proxy=proxy)
             except Exception:
                 # 可用的旧 PNG 不能因探测失败或上游临时不可用变成接口错误。
                 pass
@@ -203,6 +285,8 @@ class BaseGameAdapter(ABC):
         data_dir: Path | str | None = None,
         proxy: str | None = None,
         profile_gate: Callable[[], bool] | None = None,
+        catalog_cache: CatalogCache | None = None,
+        sync_gate: Callable[[str], int] | None = None,
     ) -> tuple[str, Path]:
         """CLI/API 通用查卡。资料缺项才尝试补档，单纯换版仅离线重绘。"""
         paths = get_runtime_paths(data_dir)
@@ -218,15 +302,55 @@ class BaseGameAdapter(ABC):
             raise ValueError(f"匹配到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。")
         if force_sync and not allow_online_sync:
             raise PermissionError("当前未允许在线抓取同步")
+        if hit is not None and not force_sync:
+            self.check_card_delivery(hit.stem, paths)
+
+        if ((force_sync or hit is None) and allow_online_sync and (force_sync or not force_render)
+                and is_profile_query(raw_name, resolver)):
+            def resolve(catalog: CatalogNames) -> MatchResult:
+                return resolver.match_candidates(raw_name, catalog[0], en_names=catalog[1],
+                                                 allow_prefix=True, allow_substring=True)
+
+            match = self._match_catalog(paths, proxy, catalog_cache, resolve)
+            if match.ambiguous:
+                raise ValueError(f"目录中匹配到多个相似角色：{'、'.join(match.ambiguous)}")
+            if match.canonical:
+                name = match.canonical
+                stem = safe_filename(name)
+                if not stem or stem.startswith(".") or (hit and hit.stem.casefold() != stem.casefold()):
+                    raise ValueError("目录无法唯一确认目标角色")
+                self.check_card_delivery(stem, paths)
+                png = gp.cards_dir / f"{stem}.png"
+                with _PROFILE_REPAIR_LOCK:
+                    previous, existing = SyncSnapshot.read(gp, name)
+                    # 目录英文名或并发请求可能命中现有资料。只复核同名文件，继续走补档和换版。
+                    if not force_sync and (existing or (previous.png_revision and previous.png_revision[1])):
+                        hit = png
+                    else:
+                        if sync_gate and (seconds := sync_gate(stem)):
+                            raise SyncCooldown(seconds)
+                        stats = self.sync_all(chars=[name], force=force_sync, data_dir=paths.data_dir, proxy=proxy)
+                        current, data = SyncSnapshot.read(gp, name)
+                        if ((isinstance(stats, dict) and (stats.get("failed") or stats.get("total") == 0))
+                                or not data or is_name_index(data) or not current.refreshed(previous)):
+                            raise RuntimeError(f"「{name}」未能完成同步，已保留原缓存。")
+                        self.check_card_delivery(stem, paths)
+                        return name, png
+
         if not force_sync and hit is not None:
             png = gp.cards_dir / f"{hit.stem}.png"
             state = self.cached_card_state(gp, png)
             attempted = (state.repair_on_query and allow_online_sync and not force_render
                          and is_profile_query(raw_name, resolver) and not png.is_symlink())
             if attempted:
-                state = self._repair_cached_profile(gp, png, proxy=proxy, gate=profile_gate)
+                def can_repair() -> bool:
+                    return (profile_gate is None or profile_gate()) and (sync_gate is None or not sync_gate(png.stem))
+
+                state = self._repair_cached_profile(paths, png, proxy=proxy, gate=can_repair,
+                                                    catalog_cache=catalog_cache)
             if state.mismatched:
                 raise ValueError(f"「{name}」的本地资料与角色不符，请单独同步该角色。")
+            self.check_card_delivery(png.stem, paths)
             has_png = png.is_file() and not png.is_symlink() and png.stat().st_size > 0
             if has_png and not force_render and (not state.needs_render or (
                     attempted and state.needs_profile and not state.review_recommendations)):
@@ -238,32 +362,6 @@ class BaseGameAdapter(ABC):
                         or self.cached_card_state(gp, png).mismatched):
                     raise
                 return name, png
-        if allow_online_sync and (force_sync or not force_render) and is_profile_query(raw_name, resolver):
-            entries = unique_catalog_entries(self.probe_catalog(proxy=proxy))
-            match = resolver.match_candidates(
-                raw_name, [e.name for e in entries if e.name],
-                en_names={e.name: str((e.raw or {}).get("en_name") or "") for e in entries},
-                allow_prefix=True, allow_substring=True,
-            )
-            if match.ambiguous:
-                raise ValueError(f"目录中匹配到多个相似角色：{'、'.join(match.ambiguous)}")
-            if match.canonical:
-                target = match.canonical
-                stem = safe_filename(target)
-                if (not stem or (hit and hit.stem.casefold() != stem.casefold())
-                        or stem.startswith(".")):
-                    raise ValueError("目录无法唯一确认目标角色")
-                with _PROFILE_REPAIR_LOCK:
-                    previous, existing = SyncSnapshot.read(gp, target)
-                    if not force_sync and existing and previous.png_revision and previous.png_revision[1]:
-                        # 另一条同名请求可能已在等待期间完成，复用通过身份复核的新卡。
-                        return target, gp.cards_dir / f"{stem}.png"
-                    stats = self.sync_all(chars=[target], force=force_sync, data_dir=paths.data_dir, proxy=proxy)
-                    current, data = SyncSnapshot.read(gp, target)
-                if ((isinstance(stats, dict) and (stats.get("failed") or stats.get("total") == 0))
-                        or not data or not current.refreshed(previous)):
-                    raise RuntimeError(f"「{target}」未能完成同步，已保留原缓存。")
-                return target, gp.cards_dir / f"{stem}.png"
         raise FileNotFoundError(f"未找到角色「{raw_name}」（归一化：{name}）的可用资料或卡片，请先同步该角色。")
 
     def prepare_render_context(
@@ -276,6 +374,12 @@ class BaseGameAdapter(ABC):
         allowed_roots = (game_paths.data_dir,) if game_paths is not None else ()
         prepare_portrait_assets_for_render(render_ctx, allowed_roots=allowed_roots)
         return render_ctx
+
+    def probe_catalog_for_runtime(
+        self, *, runtime_paths: RuntimePaths, proxy: str | None = None,
+    ) -> list[CatalogEntry]:
+        """按当前实例读取目录。没有持久化目录来源的适配器仍沿用纯 HTTP 探测。"""
+        return self.probe_catalog(proxy=proxy)
 
     @abstractmethod
     def probe_catalog(
@@ -309,6 +413,14 @@ class BaseGameAdapter(ABC):
     def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
         """在宽松模式和重启恢复中同样生效。"""
         return bool((char_json.get("meta") or {}).get("guide_pending"))
+
+    def allows_card_delivery(self, name: str, runtime_paths: RuntimePaths) -> bool:
+        """发送前只读复核本地已知的改期等限制，不发起网络请求。"""
+        return True
+
+    def check_card_delivery(self, name: str, runtime_paths: RuntimePaths) -> None:
+        if not self.allows_card_delivery(name, runtime_paths):
+            raise CardDeliveryHeld(f"「{name}」的开放时间有调整，等待官方公告复核后再提供卡片。")
 
     def evaluate_quality(self, char_json: dict[str, Any]) -> list[str]:
         """统一卡片质量校验钩子：检测英文泄漏、降级标记与关键信息缺失。"""
