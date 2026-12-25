@@ -1,5 +1,19 @@
 # 多游戏角色卡交接
 
+## v2.7.2 项目图标视觉改版与帮助卡预览同步
+
+更新于 2026-12-25（北京时间）。[v2.7.2 正式版](https://github.com/Kaga33/astrbot_plugin_game_card/releases/tag/v2.7.2)基于 v2.7.1（`f43fecf`）。安装包 `astrbot_plugin_game_card-v2.7.2.zip` 从 `main` 的[发布提交](https://github.com/Kaga33/astrbot_plugin_game_card/tree/v2.7.2)导出，顶层目录为 `astrbot_plugin_game_card/`，校验值见发布附件 `SHA256SUMS.txt`。依赖、配置键和默认值未变，更新并重载插件即可，Help 卡片缓存会随图标摘要自动刷新。详见[更新日志](../CHANGELOG.md)和[设计规范](../DESIGN.md)。
+
+### 本轮改动与验证
+
+- **项目图标改版**。替换早期网格/四角角标/霓虹线框旧图标，采用厚切磨砂冰翠青玉倒角边框 + 深哑光黑曜石核心 + 库街区官方《鸣潮》女漂泊者钛银精雕浮雕 + 3D 雕金官方竖向五峰声痕，导出 [logo.png](../logo.png)（`512×512` RGB PNG）与 [assets/logo.png](../assets/logo.png)（`256×256` RGB PNG）。
+- **回退矢量与帮助卡预览**。同步更新 [core/help_card.py](../core/help_card.py) 的 `_FALLBACK_LOGO_SVG` 回退矢量徽标，并在隔离临时目录经真实 Chromium 渲染 `1800 × 2346` Help 卡片后刷新 [preview_help.jpg](preview_help.jpg)（`900 × 1173`）。
+- **设计规范与离线门禁**。更新 [DESIGN.md](../DESIGN.md) 记录已确认的图标品牌资产与用户取舍，通过 `check_design_md.py` 检查；源码工作区与独立解压安装包均通过全部 399 项离线单测（零失败、零跳过）。
+
+### 范围与边界
+
+- 本次仅更新项目图标、回退矢量徽标、帮助卡预览图与设计/发版文档，不涉及抓取逻辑、卡片模板正文、用户运行目录或宿主群推测试。
+
 ## v2.7.1 多角色预告巡检、异环改期复核与卡片中断恢复
 
 更新于 2026-12-25（北京时间）。[v2.7.1 正式版](https://github.com/Kaga33/astrbot_plugin_game_card/releases/tag/v2.7.1)基于 v2.7.0（`a3bd190`）。安装包 `astrbot_plugin_game_card-v2.7.1.zip` 从 `main` 的[发布提交](https://github.com/Kaga33/astrbot_plugin_game_card/tree/v2.7.1)导出，顶层目录为 `astrbot_plugin_game_card/`，校验值见发布附件 `SHA256SUMS.txt`。依赖、配置键和默认值未变。保留运行目录、订阅和手工覆盖，更新后重载即可。详见[更新日志](../CHANGELOG.md)和[升级说明](../README.md#插件升级后旧卡怎样更新)。

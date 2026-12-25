@@ -42,13 +42,15 @@ _SAMPLE_CHARACTER_BY_GAME: dict[str, str] = {
 _FALLBACK_LOGO_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80">'
     '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
-    '<stop offset="0%" stop-color="#131926"/><stop offset="100%" stop-color="#090b10"/>'
+    '<stop offset="0%" stop-color="#1b2636"/><stop offset="100%" stop-color="#0d131d"/>'
+    '</linearGradient><linearGradient id="jade" x1="0" y1="0" x2="1" y2="1">'
+    '<stop offset="0%" stop-color="#7fece1"/><stop offset="50%" stop-color="#28a89d"/>'
+    '<stop offset="100%" stop-color="#1a6e69"/>'
     '</linearGradient></defs>'
-    '<rect x="3" y="3" width="74" height="74" rx="14" fill="url(#bg)" stroke="#f3d26b" stroke-width="2"/>'
-    '<rect x="18" y="20" width="32" height="42" rx="4" fill="#1c2336" stroke="#38bdf8" stroke-width="1.6"/>'
-    '<rect x="28" y="15" width="34" height="44" rx="4" fill="#161d2e" stroke="#f3d26b" stroke-width="1.8"/>'
-    '<circle cx="45" cy="36" r="6" fill="none" stroke="#f3d26b" stroke-width="1.6"/>'
-    '<circle cx="45" cy="36" r="2.2" fill="#f3d26b"/>'
+    '<rect x="0" y="0" width="80" height="80" fill="url(#bg)"/>'
+    '<rect x="9" y="9" width="62" height="62" rx="14" fill="#18202c" stroke="url(#jade)" stroke-width="4.5"/>'
+    '<path d="M40 18 L43 27 L48 29 L43 31 L40 40 L37 31 L32 29 L37 27 Z '
+    'M40 42 L44 50 L50 52 L44 54 L40 62 L36 54 L30 52 L36 50 Z" fill="#f3d26b"/>'
     "</svg>"
 )
 
