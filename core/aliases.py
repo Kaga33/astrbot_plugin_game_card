@@ -514,6 +514,7 @@ class MultiGameAliasResolver:
         candidates = list(enabled_games) if enabled_games is not None else list(self._resolvers.keys())
         exact_hits: list[tuple[str, str, Path]] = []
         fuzzy_hits: list[tuple[str, str, Path]] = []
+        exact_amb: dict[str, list[str]] = {}
         ambiguous_by_game: dict[str, list[str]] = {}
 
         for gid in candidates:
@@ -529,7 +530,7 @@ class MultiGameAliasResolver:
                 exact_hits.append((gid, canonical, exact_path))
                 continue
             if amb1:
-                ambiguous_by_game[gid] = amb1
+                exact_amb[gid] = amb1
                 continue
 
             if allow_prefix or allow_substring:
@@ -546,8 +547,8 @@ class MultiGameAliasResolver:
                 elif f_amb:
                     ambiguous_by_game[gid] = f_amb
 
-        if exact_hits:
-            return exact_hits, {}
+        if exact_hits or exact_amb:
+            return exact_hits, exact_amb
         return fuzzy_hits, ambiguous_by_game
 
     def resolve_any_game(
@@ -560,11 +561,11 @@ class MultiGameAliasResolver:
         allow_substring: bool = False,
     ) -> list[tuple[str, str, Path]]:
         """在多个游戏作用域内搜索匹配卡片，返回 [(game_id, canonical_name, card_path)]。"""
-        hits, _ = self.resolve_any_game_detailed(
+        hits, ambiguous = self.resolve_any_game_detailed(
             raw_name,
             runtime_paths,
             enabled_games=enabled_games,
             allow_prefix=allow_prefix,
             allow_substring=allow_substring,
         )
-        return hits
+        return [] if ambiguous else hits

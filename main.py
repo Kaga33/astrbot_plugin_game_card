@@ -33,6 +33,7 @@ try:
     from .core.games.base import CardDeliveryHeld
     from .core.subscriptions import MAX_PUSH_FAILURES
     from .core.sync_result import SyncSnapshot
+    from .core.aliases import MatchResult
     from .core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from .core import (
         DEFAULT_GAME_ID,
@@ -72,6 +73,7 @@ except ImportError:
     from core.games.base import CardDeliveryHeld
     from core.subscriptions import MAX_PUSH_FAILURES
     from core.sync_result import SyncSnapshot
+    from core.aliases import MatchResult
     from core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from core import (
         DEFAULT_GAME_ID,
@@ -473,6 +475,8 @@ class GameCardPlugin(Star):
         self._help_subproc_timeout: float = 60.0
         self._on_demand_lock_wait: float = 3.0
         self._catalog_name_cache: dict[str, tuple[float, list[str], dict[str, str]]] = {}
+        self._catalog_slots = asyncio.Semaphore(3)
+        self._catalog_query_timeout = 12.0
         self._catalog_probe_inflight: dict[str, asyncio.Task[CatalogNames]] = {}
         self._in_flight_chars: set[tuple[str, str]] = set()
 
@@ -552,13 +556,26 @@ class GameCardPlugin(Star):
         allow_prefix: bool = True,
         allow_substring: bool = False,
     ) -> tuple[str | None, list[str]]:
+        match = await self._catalog_match(
+            game_id, raw_or_canonical, allow_prefix=allow_prefix, allow_substring=allow_substring,
+        )
+        return (match.canonical, match.ambiguous) if match else (None, [])
+
+    async def _catalog_match(
+        self,
+        game_id: str,
+        raw_or_canonical: str,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> MatchResult | None:
         """阶段一纯 HTTP 目录探测多级匹配官方标准角色名（带 600s 内存缓存与 60s 未命中冷却）。"""
         adapter = self._get_adapter(game_id)
         if adapter is None:
-            return None, []
+            return None
         query = (raw_or_canonical or "").strip()
         if not query:
-            return None, []
+            return None
 
         resolver = self.multi_resolver.get_resolver(game_id)
         now = time.monotonic()
@@ -573,18 +590,15 @@ class GameCardPlugin(Star):
                     allow_prefix=allow_prefix,
                     allow_substring=allow_substring,
                 )
-                if res.canonical:
-                    return res.canonical, []
-                if res.ambiguous:
-                    return None, res.ambiguous
-                if (now - fetched_at) < MISS_TTL:
-                    return None, []
+                if res.canonical or res.ambiguous or now - fetched_at < MISS_TTL:
+                    return res
 
         async def fetch_names() -> CatalogNames:
             try:
-                entries = await asyncio.to_thread(
-                    adapter.probe_catalog_for_runtime, runtime_paths=self.paths, proxy=self.http_proxy or None,
-                )
+                async with self._catalog_slots:
+                    entries = await asyncio.to_thread(
+                        adapter.probe_catalog_for_runtime, runtime_paths=self.paths, proxy=self.http_proxy or None,
+                    )
                 names, english = catalog_names(entries)
                 if names:
                     self._catalog_name_cache[game_id] = (time.monotonic(), names, english)
@@ -597,7 +611,7 @@ class GameCardPlugin(Star):
                 return [], {}
             except Exception as exc:
                 logger.warning(f"[game_card] 阶段一目录探测 {game_id} 失败: {exc}")
-                return (cached[1], cached[2]) if cached is not None else ([], {})
+                return [], {}
             finally:
                 if self._catalog_probe_inflight.get(game_id) is asyncio.current_task():
                     self._catalog_probe_inflight.pop(game_id, None)
@@ -615,7 +629,7 @@ class GameCardPlugin(Star):
             allow_prefix=allow_prefix,
             allow_substring=allow_substring,
         )
-        return res.canonical, res.ambiguous
+        return res if fresh_names else None
 
     async def _lookup_catalog_entry_name(self, game_id: str, canonical: str) -> str | None:
         """阶段一纯 HTTP 目录探测查找官方标准角色名（兼容旧签名）。"""
@@ -1344,6 +1358,37 @@ class GameCardPlugin(Star):
         ):
             yield res
 
+    def _choice_text(self, query, hits, ambiguous):
+        names = self._adapter_display_map()
+        options = [(gid, name) for gid, name, *_ in hits]
+        options.extend((gid, name) for gid, group in ambiguous.items() for name in group)
+        title = "多个游戏中均有匹配" if len({g for g, _ in options}) > 1 else "匹配到多个相似角色"
+        lines = [f"「{query}」{title}，请发送完整指令："]
+        lines.extend(f"/card {names.get(g, g)} {name}" for g, name in options[:8])
+        if len(options) > 8:
+            lines.append(f"共 {len(options)} 项，请补充更完整的角色名。")
+        return "\n".join(lines)
+
+    async def _search_catalogs(self, query: str):
+        games = [g for g in self.enabled_games if is_profile_query(query, self.multi_resolver.get_resolver(g))]
+
+        async def lookup(gid):
+            try:
+                return await asyncio.wait_for(
+                    self._catalog_match(gid, query, allow_substring=True), self._catalog_query_timeout,
+                )
+            except asyncio.TimeoutError:
+                return None
+
+        results = await asyncio.gather(*(lookup(g) for g in games))
+        unavailable = [g for g, result in zip(games, results) if result is None]
+        candidates = [(g, r) for g, r in zip(games, results) if r and (r.canonical or r.ambiguous)]
+        exact = [(g, r) for g, r in candidates if r.match_tier in ("L1", "L2")]
+        selected = exact or candidates
+        hits = [(g, r.canonical) for g, r in selected if r.canonical]
+        ambiguous = {g: r.ambiguous for g, r in selected if r.ambiguous}
+        return hits, ambiguous, unavailable
+
     @_handle_card_errors
     async def _handle_card_query(self, event: AstrMessageEvent, raw_query: str) -> Any:
         """统一处理 /card <游戏> <角色>、/card <角色> 与 /一图流 查图请求。"""
@@ -1385,48 +1430,30 @@ class GameCardPlugin(Star):
             allow_prefix=True,
             allow_substring=True,
         )
-        if len(hits) == 1:
+        if len(hits) == 1 and not amb_by_game:
             gid, cname, hit_path = hits[0]
             async for res in self._reply_card_with_on_demand(
                 event, gid, query, not_found_text="", hit=(cname, str(hit_path)),
             ):
                 yield res
             return
-        if len(hits) > 1:
-            choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname, _ in hits)
+        if hits or amb_by_game:
             event.stop_event()
-            yield event.plain_result(
-                f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
-            )
-            return
-        if amb_by_game:
-            amb_parts = [
-                f"{names_map.get(gid, gid)}({'、'.join(cands)})"
-                for gid, cands in amb_by_game.items()
-            ]
-            event.stop_event()
-            yield event.plain_result(
-                f"「{query}」匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
-            )
+            yield event.plain_result(self._choice_text(query, hits, amb_by_game))
             return
 
         if self.enable_on_demand_sync:
-            catalog_hits: list[tuple[str, str]] = []
-            catalog_amb: dict[str, list[str]] = {}
-            for gid in self.enabled_games:
-                if not is_profile_query(query, self.multi_resolver.get_resolver(gid)):
-                    continue
-                matched, amb = await self._lookup_catalog_entry_match(
-                    gid,
-                    query,
-                    allow_prefix=True,
-                    allow_substring=True,
-                )
-                if matched:
-                    catalog_hits.append((gid, matched))
-                elif amb:
-                    catalog_amb[gid] = amb
-            if len(catalog_hits) == 1:
+            catalog_hits, catalog_amb, unavailable = await self._search_catalogs(query)
+            if unavailable:
+                event.stop_event()
+                games = self._format_games_label(unavailable)
+                hint = f"《{games}》目录暂时不可用，无法确认唯一结果，请指定游戏或稍后重试。"
+                if catalog_hits or catalog_amb:
+                    options = self._choice_text(query, catalog_hits, catalog_amb).splitlines()[1:]
+                    hint += "\n" + "\n".join(options)
+                yield event.plain_result(hint)
+                return
+            if len(catalog_hits) == 1 and not catalog_amb:
                 hit_gid, hit_name = catalog_hits[0]
                 gname = names_map.get(hit_gid, hit_gid)
                 async for res in self._reply_card_with_on_demand(
@@ -1438,22 +1465,9 @@ class GameCardPlugin(Star):
                 ):
                     yield res
                 return
-            if len(catalog_hits) > 1:
-                choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname in catalog_hits)
+            if catalog_hits or catalog_amb:
                 event.stop_event()
-                yield event.plain_result(
-                    f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
-                )
-                return
-            if catalog_amb:
-                amb_parts = [
-                    f"{names_map.get(gid, gid)}({'、'.join(cands)})"
-                    for gid, cands in catalog_amb.items()
-                ]
-                event.stop_event()
-                yield event.plain_result(
-                    f"「{query}」在目录中匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
-                )
+                yield event.plain_result(self._choice_text(query, catalog_hits, catalog_amb))
                 return
 
         event.stop_event()
