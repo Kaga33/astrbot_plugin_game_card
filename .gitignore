@@ -23,6 +23,7 @@ Thumbs.db
 cards/
 kb_docs/
 output/
+/rosters/
 data/chars/
 data/plugin_data/
 data/sample_char.json

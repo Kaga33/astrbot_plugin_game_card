@@ -103,7 +103,10 @@ def _seed(plugin, core):
             {"node_num": i, "title": f"节点{i}", "summary": "说明"} for i in range(1, 7)
         ]},
         "weapons": {"items": [{"name": "武器"}]}, "echoes": {"sets": [{"name": "套装"}]},
-        "teams": {"general_note": "配队说明"}, "skills": {"priority": [{"name": "技能", "rank": 1}]},
+        "teams": {"items": [{"tag": "联调队", "members": [
+            {"name": SAMPLE}, {"name": "队员甲"}, {"name": "队员乙"},
+        ]}]},
+        "skills": {"priority": [{"name": "技能", "rank": 1}]},
         "materials": {"ascension_90": [{"name": "材料"}], "skill_upgrade": [{"name": "材料"}]},
     }
     (gp.chars_dir / f"{SAMPLE}.json").write_text(json.dumps(card), encoding="utf-8")
@@ -308,6 +311,13 @@ async def _test():
         replacement = (Path("data/plugins") / NAME / "assets/game_icons" / f"{GAME}.png").read_bytes()
         assert replacement != expected
         await query_cards()
+        reply = await command("a", "/card 登记 1", "on_card_direct_query")
+        assert isinstance(reply, Plain) and SAMPLE in reply.text and "添加 1 位" in reply.text
+        other = await command("b", "/card 我的角色", "on_card_direct_query")
+        assert isinstance(other, Plain) and SAMPLE not in other.text
+        for group in ("a", "b"):
+            mine = await command(group, "/card 图鉴 鸣潮 已登记 文字", "on_card_direct_query")
+            assert isinstance(mine, Plain) and (SAMPLE in mine.text) == (group == "a")
         assert await patrol() == 1
         assert "已发送 1" in await subscriptions("a")
         assert "待发送 1" in await subscriptions("b", "/card   subs")
@@ -319,6 +329,21 @@ async def _test():
         plugin = meta.star_cls
         assert plugin._patrol_task is not None
         await subscribe("c", "/card  sub 鸣潮")
+        saved = await command("a", "/一图流 我的角色 鸣潮", "cmd_yituliu_alias")
+        assert isinstance(saved, Plain) and SAMPLE in saved.text
+        reply = await command("a", "/card 我的配队 鸣潮", "on_card_direct_query")
+        assert isinstance(reply, Plain) and "已登记 1 位" in reply.text and "缺 队员甲、队员乙" in reply.text
+        # 本地宿主禁用浏览器进程。这一步用随包图片单独验证内存发送和指令路由。
+        with patch.object(import_module(f"data.plugins.{NAME}.main"), "render_lineups",
+                          return_value=expected) as rendered:
+            reply = await command("a", f"/card 我的配队 鸣潮 {SAMPLE} 图片", "on_card_direct_query")
+            rendered.assert_called_once()
+            assert isinstance(reply, Image)
+            await assert_original_image(reply)
+        cleared = await command("a", "/card 清空角色 鸣潮", "on_card_direct_query")
+        assert isinstance(cleared, Plain) and "已清除 1 条" in cleared.text
+        removed = await command("a", "/card 我的角色", "on_card_direct_query")
+        assert isinstance(removed, Plain) and SAMPLE not in removed.text
         await query_cards()
         assert await patrol() == 1
         assert await patrol() == 0

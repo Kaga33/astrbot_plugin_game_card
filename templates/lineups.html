@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+body,h1,h2,p{margin:0}
+body{font:500 24px/1.45 "Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:#f0f3f6}
+#card-root{width:900px;background:#111a25;padding:36px 36px 30px;overflow-wrap:anywhere}
+header,.title,.score{display:flex;align-items:center;gap:18px}
+header img{width:90px;height:90px;border-radius:20px;object-fit:contain}
+.eyebrow{font:600 16px monospace;letter-spacing:3px;color:#e3c18c}
+h1{font-size:38px;line-height:1.35;margin-top:6px;max-width:570px;text-wrap:balance}
+.score{margin-left:auto;font-size:19px;color:#b1c5d9;text-align:center;white-space:nowrap}
+.score b{display:block;color:#9be0d5;font:600 38px monospace}
+section{padding:21px;background:#1a2938;border-radius:15px;margin-top:20px}
+h2{font-size:27px;font-weight:650;flex:1}
+.index{color:#91a9c1;font:600 23px monospace}
+.status{color:#98e3ca;font-size:23px;max-width:400px}
+.missing{color:#f3c885}
+.grid{display:grid;grid-template-columns:repeat(var(--slots),minmax(0,1fr));gap:13px;margin-top:18px}
+article{border-radius:11px;text-align:center;overflow:hidden;background:#243648;padding-bottom:12px}
+.backdrop{height:146px;display:grid;place-items:center;position:relative;
+background:radial-gradient(ellipse at 50% 100%,#446476,#273d52)}
+.backdrop img{height:100%;width:100%;position:absolute;inset:0;object-fit:contain}
+.absent .backdrop{background:radial-gradient(ellipse at 50% 100%,#716047,#3c3836)}
+.initial{font-size:56px;color:#b8c5d2}
+.chip{position:absolute;right:9px;bottom:8px;font-size:18px;background:#291e12ed;border-radius:6px;padding:2px 8px;color:#fbd09a}
+.name{font-size:25px;font-weight:700;line-height:1.3;margin:10px 6px 0;text-wrap:balance}
+.role{font-size:19px;color:#b8c9da;margin:5px 6px 0}
+.note{font-size:21px;margin-top:14px;color:#e5c597}
+footer{font-size:20px;margin-top:22px;color:#b1c5d9}
+</style>
+<main id="card-root">
+<header>
+<img src="{{ icon }}">
+<div><div class="eyebrow">TEAM GUIDE</div><h1>{{ result.game }} · {{ result.title }}</h1></div>
+<div class="score"><span><b>{{ result.owned }}</b>已登记角色</span><span><b>{{ result.complete }}</b>已集齐队伍</span></div>
+</header>
+{% for group in groups %}
+<section>
+<div class="title">
+<span class="index">{{ '%02d'|format(result.offset + loop.index) }}</span>
+<h2>{% if not result.owner and group.team.tag %}{{ group.team.source }} · {% endif %}{{ group.team.tag or group.team.source }}</h2>
+<div class="status {{ 'missing' if group.missing }}">{% if not group.team.full %}协同参考 · {% endif %}{{ '缺 ' ~ group.missing|join('、') if group.missing else '已集齐' }}</div>
+</div>
+<div class="grid" style="--slots:{{ group.members|length }}">
+{% for member in group.members %}
+<article class="{{ 'absent' if member.missing }}">
+<div class="backdrop">
+{% if member.avatar %}<img src="{{ member.avatar }}">{% else %}<span class="initial">{{ member.name[:1] }}</span>{% endif %}
+{% if member.missing %}<span class="chip">未登记</span>{% endif %}
+</div>
+<div class="name">{{ member.name }}</div>
+{% if member.role %}<div class="role">{{ member.role }}</div>{% endif %}
+</article>
+{% endfor %}
+</div>
+{% if group.team.bangboo %}<div class="note">推荐邦布　{{ group.team.bangboo }}</div>{% endif %}
+</section>
+{% endfor %}
+{% if result.note %}<p class="note">{{ result.note }}</p>{% endif %}
+{% if result.pages > 1 %}<p class="note">{{ result.navigation(true) }}</p>{% endif %}
+<footer>按登记角色和本地攻略匹配，未检查武器、装备或练度。</footer>
+</main></html>

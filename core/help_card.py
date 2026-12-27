@@ -174,7 +174,7 @@ def _build_command_groups() -> list[dict[str, Any]]:
             "items": [
                 {
                     "usage": "/card 图鉴 鸣潮 热熔",
-                    "desc": "按属性、星级等筛选，加 在线 查公开目录，加 文字 看名单。",
+                    "desc": "可叠加属性、星级、已登记或未登记。加「在线」查公开目录，加「文字」看名单。",
                 },
                 {
                     "usage": "/card 选 1 · /card 下一页",
@@ -187,6 +187,29 @@ def _build_command_groups() -> list[dict[str, Any]]:
                 {
                     "usage": "/一图流 <子指令>",
                     "desc": "与 /card 使用相同的指令和权限，例如「/一图流 图鉴 异环」。",
+                },
+            ],
+        },
+        {
+            "title": "我的角色与配队",
+            "perm_class": "mod",
+            "perm_label": "按会话隔离",
+            "items": [
+                {
+                    "usage": "/card 添加 异环 妮夏 早雾",
+                    "desc": "也可在图鉴页发送 /card 登记 1 3。仅记录本人主动登记的角色。",
+                },
+                {
+                    "usage": "/card 我的角色 · /card 删除 异环 早雾",
+                    "desc": "按游戏清空用 /card 清空角色 异环。群内指令和回复对群成员可见。",
+                },
+                {
+                    "usage": "/card 我的配队 异环 妮夏 图片",
+                    "desc": "按本地攻略查缺员。可省略角色名，去掉「图片」看文字，加「第2页」翻页。",
+                },
+                {
+                    "usage": "/card 双队 异环",
+                    "desc": "找两套成员齐全、互不重复的队伍。只查角色，不评估装备与练度。",
                 },
             ],
         },
@@ -416,8 +439,8 @@ def render_help_html_file_to_png(
     return render_panel(src_html, Path(output_png))
 
 
-def render_panel(source: Path | str, target_png: Path) -> tuple[int, int]:
-    """文件型帮助页保留相对路径，内联速查页不读取外部资源。"""
+def render_panel(source: Path | str, target_png: Path | None = None) -> tuple[int, int] | bytes:
+    """文件型帮助页保留相对路径，内联页面离线渲染。省略目标路径时直接返回 PNG 字节。"""
     from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
@@ -457,6 +480,9 @@ def render_panel(source: Path | str, target_png: Path) -> tuple[int, int]:
             )
             page.set_viewport_size({"width": 900, "height": max(1200, int(measured_height) + 40)})
             page.wait_for_timeout(120)
+            if target_png is None:
+                # 含个人角色库的信息只在内存中生成和传递，不写入公共图片缓存。
+                return page.locator("#card-root").screenshot(type="png")
             target_png.parent.mkdir(parents=True, exist_ok=True)
             with staging_file(target_png) as tmp_png:
                 page.locator("#card-root").screenshot(path=str(tmp_png))

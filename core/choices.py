@@ -22,6 +22,8 @@ class Choice:
     mode: str = ""
     exclude: str = ""
     preview: bool = False
+    picture: bool = False
+    page: int = 1
 
 
 @dataclass(frozen=True)

@@ -90,9 +90,12 @@ def _avatar(row: Entry, online: bool, proxy: str) -> str:
 
 
 async def atlas_html(page: AtlasPage, slots: asyncio.Semaphore, proxy: str = "", *, interactive=True) -> str:
+    # 不能按某个用户的登记结果向外部素材站逐个发请求。
+    online_icons = page.query.online and not page.query.registration
+
     async def resolve(row):
         async with slots:
-            return await asyncio.to_thread(_avatar, row, page.query.online, proxy)
+            return await asyncio.to_thread(_avatar, row, online_icons, proxy)
 
     jobs = [asyncio.create_task(resolve(row)) for row in page.entries]
     try:

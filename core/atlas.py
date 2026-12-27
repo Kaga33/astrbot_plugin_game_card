@@ -10,6 +10,7 @@ from typing import Any, Sequence
 from .aliases import normalize_key, safe_filename
 from .card_transaction import card_guard
 from .models import CatalogEntry, unique_catalog_entries
+from .lineups import Lineup, lineups_from_guide
 from .paths import GameRuntimePaths, RuntimePaths, resolved_runtime_path
 from .quality import is_name_index
 from .renderer import _file_revision
@@ -19,6 +20,7 @@ PAGE_SIZE = 12
 UNKNOWN = "整理中"
 _MISSING = "未收录"
 _PREVIEW = "预告"
+_REGISTRATION = {"已登记", "未登记"}
 _WORDS = {
     "五星": "5星", "四星": "4星", "六星": "6星", "三星": "3星",
     "完整": "就绪", "攻略就绪": "就绪", "待补": "待补齐", "缺卡": _MISSING,
@@ -47,6 +49,10 @@ class AtlasQuery:
     text: bool = False
     online: bool = False
 
+    @property
+    def registration(self) -> str:
+        return next((word for word in self.filters if word in _REGISTRATION), "")
+
     @classmethod
     def parse(cls, game_id: str, tokens: Sequence[str]) -> AtlasQuery:
         filters: list[str] = []
@@ -69,6 +75,8 @@ class AtlasQuery:
                 raise ValueError("请用空格分开筛选条件和页码，例如 /card 图鉴 鸣潮 热熔 5星 第1页。")
             elif token not in filters:
                 filters.append(token)
+        if _REGISTRATION.issubset(filters):
+            raise ValueError("已登记和未登记只能选一个。")
         return cls(game_id, tuple(filters), page or 1, text, online)
 
     def command(self, game: str, page: int | None = None) -> str:
@@ -91,6 +99,7 @@ class Entry:
     avatar: Path | None = None
     remote: str = field(default="", repr=False)
     revision: Revision = None
+    teams: tuple[Lineup, ...] = field(default=(), repr=False)
 
     @property
     def online_only(self) -> bool:
@@ -170,8 +179,9 @@ def _from_local(adapter, gp, name, rev, data) -> Entry | None:
         status = "待复核"
     elif adapter.check_guide_readiness(data).ready:
         status = "就绪"
+    teams = lineups_from_guide(gp.game_id, name, data) if status == "就绪" else ()
     return Entry(name, status, _tag(ch.get("element")), _rank(ch), _traits(ch),
-                 _avatar(gp, name, ch, data.get("meta") or {}), revision=rev)
+                 _avatar(gp, name, ch, data.get("meta") or {}), revision=rev, teams=teams)
 
 
 def _inventory(gp: GameRuntimePaths) -> tuple[dict[str, Revision], set[str]]:
@@ -233,6 +243,8 @@ class AtlasPage:
                 lines.append(f"页码超出范围，请使用 {self.query.command(self.game, self.pages)}")
             elif self.query.filters:
                 lines.append("当前没有符合全部条件的角色。")
+                if self.query.registration == "已登记":
+                    lines.append(f"查看全部登记请用 /card 我的角色 {self.game}")
                 if self.facets:
                     lines.append("可用条件：" + "、".join(self.facets))
             else:
@@ -242,7 +254,9 @@ class AtlasPage:
             details = " · ".join(filter(None, (row.rank, row.details, row.status)))
             lines.append(f"{i:02}  {row.name}｜{details}")
         if interactive:
-            lines.append("2 分钟内发 /card 选 1 查看本页角色")
+            lines.append("2 分钟内发 /card 选 1 查卡" + (
+                "，或 /card 登记 1 加入我的角色" if self.query.registration != "已登记" else ""
+            ))
             actions = []
             if self.query.page > 1:
                 actions.append("/card 上一页")
@@ -291,7 +305,13 @@ class AtlasIndex:
         with self._lock:
             return self._advance(4)
 
-    def page(self, query: AtlasQuery, catalog: tuple[Entry, ...] = (), warning: str = "") -> AtlasPage:
+    def page(self, query: AtlasQuery, catalog: tuple[Entry, ...] = (), warning: str = "",
+             owned: Sequence[str] | None = None) -> AtlasPage:
+        registration = query.registration
+        if registration and owned is None:
+            raise ValueError("请先确认当前用户的登记状态。")
+        registered = {normalize_key(n) for n in owned or ()}
+        filters = tuple(word for word in query.filters if word not in _REGISTRATION)
         start = (query.page - 1) * PAGE_SIZE
         with self._lock:
             profiles, pictures = _inventory(self.gp)
@@ -300,6 +320,8 @@ class AtlasIndex:
         remote = {r.name: r for r in catalog} if query.online else {}
         rows, facets = [], set()
         for name in sorted(profiles.keys() | pictures | remote.keys()):
+            if registration and (normalize_key(name) in registered) != (registration == "已登记"):
+                continue
             if not self.adapter.allows_card_delivery(name, self.paths):
                 continue
             other = remote.get(name)
@@ -320,11 +342,36 @@ class AtlasIndex:
                               traits=row.traits or other.traits, remote=other.remote,
                               status=_PREVIEW if other.preview else row.status)
             facets.update(filter(None, (row.element, row.rank, row.status, *row.traits)))
-            if row.matches(query.filters):
+            if row.matches(filters):
                 rows.append(row)
         return AtlasPage(query, self.adapter.display_name, tuple(rows[start:start + PAGE_SIZE]),
                          len(rows), max(1, (len(rows) + PAGE_SIZE - 1) // PAGE_SIZE),
                          pending, tuple(sorted(facets)[:24]), warning)
+
+    def lineups(self, owner: str = "") -> tuple[list[Lineup], int]:
+        """按指定的攻略或已有索引读取候选，剔除更新中的资料和暂缓开放的队员。"""
+        pending = 0
+        if owner:
+            snap, data = SyncSnapshot.read(self.gp, owner)
+            try:
+                source = _from_local(self.adapter, self.gp, owner, snap.json_revision, data)
+            except (TypeError, AttributeError, KeyError, ValueError, IndexError):
+                source = None
+            sources = [source] if source else []
+        else:
+            with self._lock:
+                profiles, _ = _inventory(self.gp)
+                pending = self._step(profiles, PAGE_SIZE)
+                sources = [row for _, row in self._items.values() if row and row.teams]
+        with card_guard(self.gp):
+            teams = []
+            for row in sorted(sources, key=lambda e: e.name):
+                path = self.gp.chars_dir / (row.name + ".json")
+                if not path.is_symlink() and row.revision == _file_revision(path):
+                    teams.extend(row.teams)
+        allowed = {n for n in {m for t in teams for m in t.members}
+                   if self.adapter.allows_card_delivery(n, self.paths)}
+        return [t for t in teams if allowed.issuperset(t.members)], pending
 
     def current(self, page: AtlasPage) -> bool:
         """输出前复核本页，避免等待头像或渲染期间资料被替换或改期。"""

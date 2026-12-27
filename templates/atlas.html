@@ -69,7 +69,7 @@ footer b{font-weight:600;color:#9de4d9}
 {% if page.note %}<p class="notice">{{ page.note }}</p>{% endif %}
 <footer>
 {% if interactive %}
-  <span>2 分钟内发 <b>/card 选 1</b> 查看本页角色</span>
+  <span>2 分钟内　<b>/card 选 1</b> 查卡{% if page.query.registration != "已登记" %}　<b>/card 登记 1</b> 加入角色库{% endif %}</span>
   <span>{% if page.query.page > 1 %}/card 上一页　{% endif %}{% if page.query.page < page.pages %}/card 下一页{% endif %}</span>
 {% else %}
   <span>查完整卡　<b>/card {{ page.game }} &lt;角色名&gt;</b></span>
