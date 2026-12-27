@@ -83,10 +83,10 @@ footer{margin-top:22px}
 </section>
 <footer>
 {% if rows %}
-<p>2 分钟内按本页编号登记当前库存　<span class="cmd">{{ plan.registration }}</span></p>
+<p>2 分钟内按本页编号操作　<span class="cmd">{{ plan.registration }}　{{ plan.detail_command }}</span></p>
 {% endif %}
 <div class="bottom">
-<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}　{{ plan.navigation }}{% if not plan.saved_name %}　/card 保存计划 主队{% endif %}</span>
+<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}{% if plan.navigation %}　{{ plan.navigation }}{% endif %}{% if not plan.saved_name %}　/card 保存计划 主队{% endif %}</span>
 <span class="page">第 {{ plan.query.page }} / {{ plan.pages }} 页</span>
 </div>
 </footer>

@@ -405,6 +405,9 @@ async def _test():
             (folder / f"{name}.json").write_text(json.dumps(doc), encoding="utf-8")
         team = await command("a", "/一图流 队伍材料 01 突破 2-4 1-2 3-5", "cmd_yituliu_alias")
         assert isinstance(team, Plain) and "需 105,000" in team.text and "队员乙 3→5 阶" in team.text
+        costs = await command("a", "/card 明细 1", "on_card_direct_query")
+        assert isinstance(costs, Plain) and "35,000" in costs.text and "10,000" in costs.text
+        assert "60,000" in costs.text and "合计需 105,000" in costs.text
         stored = await command("a", "/card 保存计划 全队", "on_card_direct_query")
         assert isinstance(stored, Plain) and "已保存" in stored.text
         cleared = await command("a", "/card 清空角色 鸣潮", "on_card_direct_query")

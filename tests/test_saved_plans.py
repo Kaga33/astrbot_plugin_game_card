@@ -169,6 +169,7 @@ class PlanCommands(PersonalCommandCase):
             text = await self.cmd("计划 主队")
             self.assertIn("材料清单 · 主队", text)
             self.assertIn("需 136　有 30　缺 106", text)
+            self.assertIn("长离 · 突破 2→4 阶　112", await self.cmd("明细 贝币"))
             self.assertIn("材料缺口 · 主队", await self.cmd("缺口"))
             self.assertIn("贝币=140", await self.cmd("库存 1=140"))
             self.assertIn("全部备齐", await self.cmd("计划 主队 缺口"))
@@ -246,6 +247,7 @@ class PlanCommands(PersonalCommandCase):
             self.assertIn("需 63", await self.cmd("计划 主队"))
             render.side_effect = lambda *_: self.plugin._materials.plans.delete(("g", "p"), "主队") or b"old"
             self.assertIn("没有", await self.cmd("缺口 图片"))
+            self.assertIn("没有", await self.cmd("明细 1"))
             self.assertIn("没有", await self.cmd("库存 1=9"))
 
     async def test_no_retarget_when_a_member_disappears_or_is_held(self):

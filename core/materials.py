@@ -223,6 +223,18 @@ def select(query: MaterialQuery) -> Selection:
     return Selection((group,), slot, label)
 
 
+def _amount_text(need: int, partial: bool) -> str:
+    return (("≥" if partial else "") + f"{need:,}") if need else "待补"
+
+
+@dataclass(frozen=True)
+class Contribution:
+    owner: str
+    purpose: str
+    need: int
+    partial: bool
+
+
 @dataclass(frozen=True)
 class Material:
     name: str
@@ -230,6 +242,7 @@ class Material:
     held: int
     partial: bool
     icon: str = ""
+    contributions: tuple[Contribution, ...] = ()
 
     @property
     def missing(self) -> int:
@@ -241,9 +254,7 @@ class Material:
 
     @property
     def amount_text(self) -> str:
-        if not self.need:
-            return "待补"
-        return ("≥" if self.partial else "") + f"{self.need:,}"
+        return _amount_text(self.need, self.partial)
 
     @property
     def balance(self) -> str:
@@ -252,6 +263,16 @@ class Material:
         if not self.missing:
             return "待核"
         return ("≥" if self.partial else "") + f"{self.missing:,}"
+
+    def detail_text(self, game: str) -> str:
+        lines = [f"{game} · {self.name}｜用量明细"]
+        for cost in self.contributions:
+            lines.append(f"{cost.owner} · {cost.purpose}　{_amount_text(cost.need, cost.partial)}")
+        balance = f"缺 {self.balance}" if self.missing else self.balance
+        lines.append(f"合计需 {self.amount_text}　有 {self.held:,}　{balance}")
+        if self.partial:
+            lines.append("仅列已知用量。≥ 表示下限，资料不全时不能确认备齐。")
+        return "\n".join(lines)
 
 
 @dataclass(frozen=True)
@@ -290,6 +311,14 @@ class MaterialPlan:
         return "/card 库存 1=10" + (" 2=5" if len(self.rows) > 1 else "")
 
     @property
+    def detail_command(self) -> str:
+        if not self.rows:
+            return ""
+        # 优先举出需要合并多项用量的材料。
+        index = max(range(len(self.rows)), key=lambda i: len(self.rows[i].contributions))
+        return f"/card 明细 {index + 1}"
+
+    @property
     def navigation(self) -> str:
         return "　".join(cmd for cmd, ok in (("/card 上一页", self.query.page > 1),
                                             ("/card 下一页", self.query.page < self.pages)) if ok)
@@ -317,8 +346,10 @@ class MaterialPlan:
             lines.append(f"{i:02} {row.name}　需 {row.amount_text}{stock}")
         if interactive:
             lines.append(f"2 分钟内按本页编号登记 {self.registration}，再发 /card 缺口")
+            more = f"查看分项用量 {self.detail_command}"
             if not self.saved_name:
-                lines.append("保留目标供下次重算 /card 保存计划 主队")
+                more += "　保存目标 /card 保存计划 主队"
+            lines.append(more)
             if self.navigation:
                 lines.append(self.navigation)
         return "\n".join(lines)
@@ -401,6 +432,8 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
         raise MaterialError("角色名单或页码无效，请重新查询。")
     selection = select(query)
     total: Counter[str] = Counter()
+    contributions: dict[str, list[Contribution]] = {}
+    goals = query.goals
     uncertain: set[str] = set()
     icons: dict[str, str] = {}
     warnings: list[str] = []
@@ -419,6 +452,7 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
         for group in selection.groups:
             raw = mats.get(group.key)
             amounts, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
+            incomplete = False
             if interval or selection.slot:
                 if group.key not in steps:
                     raise MaterialError(
@@ -430,12 +464,18 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
             elif not amounts or len(amounts) != len(raw) or group.key in partial:
                 gaps.append(group.title)
                 uncertain.update(amounts)
+                incomplete = True
             elif unknown:
                 gaps.append(group.title)
             uncertain.update(unknown)
             has_rows |= bool(amounts)
             total.update(amounts)
-            for item in amounts:
+            purpose = group.title if len(selection.groups) > 1 else selection.label
+            if goals:
+                purpose += " " + goals[i][1]
+            for item, count in amounts.items():
+                cost = Contribution(owner, purpose, count, incomplete or item in unknown)
+                contributions.setdefault(item, []).append(cost)
                 if paths.get(item):
                     icons.setdefault(item, paths[item])
         if not has_rows:
@@ -451,7 +491,8 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
             uncertain.update(total)
         warnings.append("仅列已知用量。≥ 表示至少需要，待补项不计为备齐。")
     inventory = stock or {}
-    items = tuple(Material(name, amount, inventory.get(name, 0), name in uncertain, icons.get(name, ""))
+    items = tuple(Material(name, amount, inventory.get(name, 0), name in uncertain, icons.get(name, ""),
+                           tuple(contributions[name]))
                   for name, amount in total.items())
     return MaterialPlan(query, game, selection.label, _progress_note(query, selection), tuple(warnings), items)
 
@@ -461,8 +502,12 @@ class MaterialMenu:
     """上次实际展示的编号。库存变化不改动旧页面的编号映射。"""
     query: MaterialQuery
     snapshots: tuple[SyncSnapshot, ...]
-    names: tuple[str, ...]
+    rows: tuple[Material, ...]
     saved_name: str = ""
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(row.name for row in self.rows)
 
     def current(self, adapter, paths: RuntimePaths) -> bool:
         if adapter.game_id != self.query.game_id or len(self.snapshots) != len(self.query.names):
@@ -497,5 +542,5 @@ def read_plan(query: MaterialQuery, adapter, paths: RuntimePaths,
         lookups = "\n".join(f"/card {adapter.display_name} {name}" for name in missing)
         raise MaterialError(f"有 {len(missing)} 份本地档案缺失或无法读取，未合并。请先逐一查完整卡。\n{lookups}")
     result = build_plan(query, adapter.display_name, cards, stock)
-    menu = MaterialMenu(query, tuple(snapshots), tuple(row.name for row in result.rows))
+    menu = MaterialMenu(query, tuple(snapshots), result.rows)
     return result, menu

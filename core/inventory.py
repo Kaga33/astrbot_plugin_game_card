@@ -72,6 +72,14 @@ def _amount(raw: str) -> int:
     return value
 
 
+def page_name(key: str, names: Sequence[str]) -> str:
+    """数字只代表上一张清单的本页编号，材料名必须完全匹配。"""
+    if re.fullmatch(r"[0-9]{1,2}", key):
+        number = int(key)
+        return names[number - 1] if 1 <= number <= len(names) else ""
+    return key if key in names else ""
+
+
 def parse_updates(args: str, names: Sequence[str]) -> Amounts:
     """先核对整批输入，再执行一次原子替换。数字只代表上一张清单的本页编号。"""
     if len(args) > 1024:
@@ -82,11 +90,8 @@ def parse_updates(args: str, names: Sequence[str]) -> Amounts:
         match = re.fullmatch(r"([^=＝]+)[=＝]([^=＝]+)", item)
         if not match:
             raise MaterialError("请填写本页编号和非负整数，例如 /card 库存 1=10 2=5。本次未修改。")
-        key = match[1]
-        if re.fullmatch(r"[0-9]{1,2}", key):
-            number = int(key)
-            key = names[number - 1] if 1 <= number <= len(names) else ""
-        if key not in names:
+        key = page_name(match[1], names)
+        if not key:
             raise MaterialError(f"「{match[1][:40]}」不在当前材料页，本次未修改。")
         if key in changes:
             raise MaterialError(f"「{key}」重复指定，本次未修改。")
