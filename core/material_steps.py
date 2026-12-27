@@ -26,6 +26,51 @@ class Group:
     extras: tuple[str, ...] = ()
 
 
+@dataclass(frozen=True)
+class Portion:
+    """同一角色、同一材料组内的需求。整组包含额外项目，等级区间不包含。"""
+    slot: str = ""
+    interval: tuple[int, int] | None = None
+
+    @property
+    def whole(self) -> bool:
+        return not self.slot and self.interval is None
+
+
+def _runs(levels: set[int]):
+    """只合并相邻的升级步骤，保留区间之间未选择的空档。"""
+    for start in sorted(levels):
+        if start - 1 not in levels:
+            stop = start + 1
+            while stop in levels:
+                stop += 1
+            yield start, stop
+
+
+def distinct_portions(group: Group, requests: list[Portion]) -> list[Portion]:
+    """对已验证的目标取并集。同级的不同技能、专精和升级都独立计费。"""
+    if len(requests) == 1:
+        return requests
+    if any(part.whole for part in requests):
+        return [Portion()]
+    levels = {slot: set() for slot in group.slots}
+    extras = set()
+    for part in requests:
+        if part.slot in group.extras:
+            extras.add(part.slot)
+            continue
+        steps = range(*(part.interval or (group.start, group.end)))
+        for slot in (part.slot,) if part.slot else group.slots:
+            levels[slot].update(steps)
+    # 五项技能同时升级的区间仍显示为一行，单独加点只显示多出的部分。
+    common = set.intersection(*levels.values()) if levels else set()
+    result = [Portion(interval=span) for span in _runs(common)]
+    for slot, selected in levels.items():
+        result.extend(Portion(slot, span) for span in _runs(selected - common))
+    result.extend(Portion(slot) for slot in group.extras if slot in extras)
+    return result
+
+
 GROUPS = {
     "wuthering_waves": (
         Group("ascension_90", "突破", "六阶突破", 0, 6, ("突破",)),

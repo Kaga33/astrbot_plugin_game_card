@@ -11,9 +11,13 @@ from dataclasses import replace
 from pathlib import Path
 
 from core import RuntimePaths, get_adapter
-from core.help_card import export_help_html, render_help_card_png, render_help_html_file_to_png
+from core.help_card import (
+    export_help_html,
+    render_help_card_png,
+    render_help_html_file_to_png,
+)
 from core.material_view import material_html, render_materials
-from core.materials import MaterialQuery, build_plan, read_plan
+from core.materials import CombinedQuery, MaterialQuery, build_plan, read_plan
 from core.renderer import render_single_json
 
 
@@ -58,21 +62,25 @@ def check(paths: RuntimePaths) -> None:
     # 每位的逐级合计都可验证。合并后超过单项输入上限，仍须完整显示数值。
     team_query = MaterialQuery(game, tuple("长名称样本·" * 6 + str(i) for i in range(4)), "突破",
                                picture=True, individual=((0, 6), (1, 5), (2, 4), (3, 6)))
-    team = build_plan(team_query, "鸣潮", [
+    cards = [
         {"character": {"name": member}, "meta": {"game_id": game}, "materials": {
             "ascension_90": [{"name": "贝币", "count": 900_000_000_000}],
             "steps": {"ascension_90": {"突破": [{"贝币": 150_000_000_000}] * 6}},
         }} for member in team_query.names
-    ], {"贝币": 999_999_999_999})
+    ]
+    team = build_plan(team_query, "鸣潮", cards, {"贝币": 999_999_999_999})
     assert team.items[0].missing == 1_250_000_000_001 and len(team.items[0].contributions) == 4
     team = replace(team, saved_name="长计划名" * 5, trial=True)
+    combined = build_plan(CombinedQuery(tuple(("长计划名" * 4 + str(i), team_query.target())
+                                            for i in range(4))), "鸣潮", cards)
+    assert combined.items[0].duplicate == 3 * combined.items[0].need
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 900, "height": 1200}, offline=True)
             requests = []
             page.on("request", lambda req: requests.append(req.url[:80]))
-            for case in (plan, replace(plan, query=replace(query, page=2)), deficit, partial, complete, team):
+            for case in (plan, replace(plan, query=replace(query, page=2)), deficit, partial, complete, team, combined):
                 page.set_content(material_html(gp, case), wait_until="load")
                 page.evaluate("() => document.fonts.ready")
                 checked = page.evaluate("""() => {
@@ -90,7 +98,11 @@ def check(paths: RuntimePaths) -> None:
                               i.offsetHeight <= parseFloat(getComputedStyle(i).lineHeight) + 1 &&
                               parseFloat(getComputedStyle(i).fontSize) >= 11)];
                 }""")
-                assert checked == [900, len(case.rows), True, len(case.query.individual), True, True], checked
+                goals = 0 if case.combined else len(case.query.individual)
+                assert checked == [900, len(case.rows), True, goals, True, True], checked
+                if case.combined:
+                    assert page.locator(".plans b").all_text_contents() == list(case.query.titles)
+                    assert "保存计划" not in page.locator("footer").inner_text()
                 if case.saved_name:
                     assert case.saved_name in page.locator(".game").inner_text()
                 if case.trial:

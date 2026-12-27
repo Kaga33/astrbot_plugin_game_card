@@ -10,6 +10,7 @@ from .aliases import MultiGameAliasResolver, normalize_key
 from .choices import CHOICE_TTL, Choice, Menu, Menus, Scope
 from .inventory import InventoryStore, inventory_text, page_name, parse_updates
 from .materials import (
+    CombinedQuery,
     MaterialAmbiguity,
     MaterialError,
     MaterialMenu,
@@ -26,13 +27,13 @@ from .team_materials import TeamMaterials
 
 _PAGE = {"上一页": -1, "下一页": 1, "刷新": 0}
 _MANAGE = {"保存计划", "我的计划", "删除计划", "清空计划"}
-_OPEN = {"材料", "队伍材料", "计划", "试算"}
+_OPEN = {"材料", "队伍材料", "计划", "试算", "合算"}
 _EXPIRED = "材料清单未打开或已过期，请重新查询，例如 /card 材料 异环 妮夏。"
 _CHANGED = "材料清单已变动，请重新查询。"
 _SCOPE = "无法确认当前会话和发送者，未读取或修改库存。"
 
 
-def _follow_up(menu: Menu, action: str, args: str) -> MaterialQuery:
+def _follow_up(menu: Menu, action: str, args: str) -> MaterialQuery | CombinedQuery:
     query = menu.materials.query
     if action in _PAGE:
         if args:
@@ -65,13 +66,17 @@ class MaterialService:
             return bool(menu and menu.materials)
         return action in _OPEN or action in _MANAGE or action in ("库存", "清空库存", "清单", "缺口", "明细")
 
-    def _check_preview(self, query: MaterialQuery) -> None:
+    def _check_preview(self, query: MaterialQuery | CombinedQuery) -> None:
         previews = self.previews(query.game_id)
         if any(normalize_key(name) in previews for name in query.names):
             raise MaterialError("清单含预告角色，请在开放后重新查询。")
 
     async def _validate(self, scope: Scope, sheet: MaterialMenu) -> None:
-        if sheet.saved_name:
+        if isinstance(sheet.query, CombinedQuery):
+            sources = await asyncio.to_thread(self.plans.get_many, scope, sheet.query.titles)
+            if sources != sheet.query.sources:
+                raise MaterialError("参与合算的计划已更新，请重新合算。")
+        elif sheet.saved_name:
             current = await asyncio.to_thread(self.plans.get, scope, sheet.saved_name)
             if current != (sheet.original or sheet.query.target()):
                 raise MaterialError("计划目标已更新，请重新打开计划。")
@@ -85,6 +90,7 @@ class MaterialService:
             raise MaterialError("无法确认当前会话和发送者，未读取或修改计划。")
         menu = self.menus.get(scope)
         active = menu.materials if menu else None
+        sources = active.query.titles if active and isinstance(active.query, CombinedQuery) else ()
         if action == "保存计划":
             parts = args.split()
             if not parts or len(parts) > 2 or (len(parts) == 2 and parts[1] != "覆盖"):
@@ -93,6 +99,8 @@ class MaterialService:
             check_title(name)
             if not active:
                 raise MaterialError(_EXPIRED)
+            if sources:
+                raise MaterialError("合算只用于查看共同需求。请打开单个计划后保存修改。")
             await self._validate(scope, active)
             if self.menus.get(scope) is not menu:
                 raise MaterialError(_CHANGED)
@@ -109,7 +117,7 @@ class MaterialService:
             if len(args.split()) != 1:
                 raise MaterialError("请指定一个计划名，例如 /card 删除计划 主队。")
             await asyncio.to_thread(self.plans.delete, scope, args)
-            if active and active.saved_name == args and self.menus.get(scope) is menu:
+            if active and (active.saved_name == args or args in sources) and self.menus.get(scope) is menu:
                 self.menus.forget(scope)
             return f"已删除当前会话的计划「{args}」。角色库和库存未变。"
         game = resolve_game_id(args, adapters=list(self.adapters.values())) if len(args.split()) == 1 else None
@@ -117,7 +125,7 @@ class MaterialService:
             if not game and args not in ("全部", "all"):
                 raise MaterialError("请指定游戏，例如 /card 清空计划 鸣潮。清除当前会话全部计划请用 /card 清空计划 全部。")
             removed = await asyncio.to_thread(self.plans.clear, scope, game)
-            if (active and active.saved_name and (not game or game == active.query.game_id)
+            if (active and (active.saved_name or sources) and (not game or game == active.query.game_id)
                     and self.menus.get(scope) is menu):
                 self.menus.forget(scope)
             return f"已清除当前会话的{self.labels.get(game, '全部游戏')}计划，共 {removed} 个。角色库和库存未变。"
@@ -225,6 +233,8 @@ class MaterialService:
             query = selected
         elif action in ("计划", "试算"):
             saved_name, query, original = await self._open_plan(scope, args, trial=action == "试算")
+        elif action == "合算":
+            query = await asyncio.to_thread(self.plans.combine, scope, args)
         elif action == "队伍材料":
             team = self.teams.choose(scope, args)
             await self.teams.validate(scope, team)

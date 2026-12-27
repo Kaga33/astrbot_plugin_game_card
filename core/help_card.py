@@ -240,6 +240,10 @@ def _build_command_groups() -> list[dict[str, Any]]:
                     "usage": "/card 计划 主队 缺口",
                     "desc": "按最新库存重算。改进度用 /card 试算 主队 突破 3-5。移除用 /card 删除计划 主队。",
                 },
+                {
+                    "usage": "/card 合算 主队 副队 缺口",
+                    "desc": "同款游戏可选 2 至 4 个计划，共用角色的同一阶段只算一次。合计后再对照库存。",
+                },
             ],
         },
         {

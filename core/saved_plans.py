@@ -7,7 +7,15 @@ from collections.abc import Mapping
 
 from .aliases import normalize_key, safe_filename
 from .choices import Scope
-from .materials import MAX_CHARACTERS, MaterialError, MaterialQuery, select
+from .materials import (
+    MAX_CHARACTERS,
+    MAX_COMBINED_PLANS,
+    CombinedQuery,
+    MaterialError,
+    MaterialQuery,
+    parse_query,
+    select,
+)
 from .paths import RuntimePaths, checked_game_id
 from .storage import file_lock
 from .user_records import UserRecords
@@ -24,6 +32,24 @@ def _valid_title(name: str) -> bool:
 def check_title(name: str) -> None:
     if not _valid_title(name):
         raise MaterialError("计划名请以汉字、字母或数字开头，最多 20 字，可加短横线或下划线。不能用 全部 或 all。")
+
+
+def _combination_args(args: str) -> tuple[tuple[str, ...], str]:
+    usage = f"请选择 2 至 {MAX_COMBINED_PLANS} 个不同计划，例如 /card 合算 主队 副队 缺口。"
+    if len(args) > 512:
+        raise MaterialError(usage)
+    # 前两个名字是必需参数。第三、四个名字与「图片」等选项同名时可用顿号连写。
+    names = []
+    parts = re.sub(r"\s*[、，,]\s*", "、", args).split()
+    for i, word in enumerate(parts):
+        if len(names) >= 2 and (word in ("图片", "文字", "缺口") or re.fullmatch(r"第?[0-9]+页", word)):
+            break
+        names.extend(word.split("、"))
+    else:
+        i = len(parts)
+    if (not 2 <= len(names) <= MAX_COMBINED_PLANS or len(names) != len(set(names)) or not all(names)):
+        raise MaterialError(usage)
+    return tuple(names), " ".join(parts[i:])
 
 
 def _fields(query: MaterialQuery) -> dict:
@@ -94,15 +120,34 @@ class PlanStore(UserRecords[Plans]):
         return {gid: {name: _fields(q) for name, q in group.items()} for gid, group in current.items()}
 
     def get(self, scope: Scope, name: str) -> MaterialQuery:
-        check_title(name)
-        query = _find(self.read(scope), name)
-        if not query:
-            raise MaterialError(f"当前会话没有「{name}」。发送 /card 我的计划 查看已保存的计划。")
-        return query
+        return self.get_many(scope, (name,))[0][1]
+
+    def get_many(self, scope: Scope, names: tuple[str, ...]) -> tuple[tuple[str, MaterialQuery], ...]:
+        for name in names:
+            check_title(name)
+        plans = self.read(scope)
+        sources = []
+        for name in names:
+            query = _find(plans, name)
+            if not query:
+                raise MaterialError(f"当前会话没有「{name}」。发送 /card 我的计划 查看已保存的计划。")
+            sources.append((name, query))
+        return tuple(sources)
+
+    def combine(self, scope: Scope, args: str) -> CombinedQuery:
+        names, display = _combination_args(args)
+        sources = self.get_many(scope, names)
+        first = sources[0][1]
+        view = parse_query(display, (), game_id=first.game_id, fixed_names=first.names)
+        if view.group or view.slot:
+            raise MaterialError("合算只使用已保存的目标，可加 缺口、图片、文字 或 第2页。")
+        return CombinedQuery(sources, picture=view.picture, deficit=view.deficit, page=view.page)
 
     def save(self, scope: Scope, name: str, query: MaterialQuery, *, overwrite: bool = False,
              expected: MaterialQuery | None = None) -> bool:
         check_title(name)
+        if isinstance(query, CombinedQuery):
+            raise MaterialError("合算只用于查看共同需求。请打开单个计划后保存修改。")
         target = query.target()
         try:
             if _restore(target.game_id, _fields(target)) != target:
@@ -153,6 +198,11 @@ def plans_text(plans: Plans, labels: Mapping[str, str], game: str | None) -> str
     lines = [f"我的养成计划 · 仅当前会话｜共 {len(rows)} 个"]
     for name, target in rows:
         lines.append(f"「{name}」{labels.get(target.game_id, target.game_id)}｜{target.describe()}")
-    lines.extend((f"重算材料 /card 计划 {first}　可加 缺口 或 图片",
-                  f"换个目标试算 /card 试算 {first} 突破 2-4", f"移除目标 /card 删除计划 {first}"))
+    lines.append(f"重算材料 /card 计划 {first}　可加 缺口 或 图片")
+    for gid, group in plans.items():
+        if (not game or gid == game) and len(group) > 1:
+            a, b = tuple(group)[:2]
+            lines.append(f"重叠阶段只算一次 /card 合算 {a} {b} 缺口")
+            break
+    lines.extend((f"换个目标试算 /card 试算 {first} 突破 2-4", f"移除目标 /card 删除计划 {first}"))
     return "\n".join(lines)

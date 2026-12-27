@@ -13,6 +13,8 @@ from .material_steps import (
     GROUPS,
     Amounts,
     Group,
+    Portion,
+    distinct_portions,
     incomplete_groups,
     valid_count,
     valid_label,
@@ -26,6 +28,8 @@ from .sync_result import SyncSnapshot
 
 PAGE_SIZE = 12
 MAX_CHARACTERS = 4
+MAX_COMBINED_PLANS = 4
+MAX_COMBINED_CHARACTERS = 2 * MAX_CHARACTERS
 _GROUP_NAMES = {g.title for groups in GROUPS.values() for g in groups}
 _SLOTS = {s for groups in GROUPS.values() for g in groups for s in g.slots + g.extras} - _GROUP_NAMES
 _HELP = ("发送 /card 材料 异环 妮夏 查看合计，或 /card 材料 鸣潮 长离 突破 2-4 查区间。\n"
@@ -89,6 +93,49 @@ class MaterialQuery:
         return " ".join(filter(None, ("/card 材料", game, *self.names, self.group, self.slot, interval,
                                       "缺口" if self.deficit else "", "图片" if self.picture else "",
                                       f"第{number}页" if number > 1 else "")))
+
+
+@dataclass(frozen=True)
+class CombinedQuery:
+    """临时合算视图保留每个来源的原始目标，不可作为整队满级目标保存。"""
+    sources: tuple[tuple[str, MaterialQuery], ...]
+    picture: bool = False
+    deficit: bool = False
+    page: int = 1
+
+    def __post_init__(self):
+        if not 2 <= len(self.sources) <= MAX_COMBINED_PLANS or len(set(self.titles)) != len(self.sources):
+            raise MaterialError(f"请指定 2 至 {MAX_COMBINED_PLANS} 个不同的计划，例如 /card 合算 主队 副队。")
+        for _, target in self.sources:
+            if target.game_id != self.game_id:
+                raise MaterialError("只能合算同一游戏的计划。发送 /card 我的计划 查看所属游戏。")
+            if (not 1 <= len(target.names) <= MAX_CHARACTERS or len(set(target.names)) != len(target.names)
+                    or target.target() != target):
+                raise MaterialError("计划目标无效，请重新保存。")
+        if len(self.names) > MAX_COMBINED_CHARACTERS:
+            raise MaterialError(f"一次合算最多包含 {MAX_COMBINED_CHARACTERS} 名不同角色，请分批计算。")
+        if len(set(map(normalize_key, self.names))) != len(self.names):
+            raise MaterialError("计划中有无法区分的角色名，请核对各计划中的全名。")
+
+    @property
+    def game_id(self) -> str:
+        return self.sources[0][1].game_id
+
+    @property
+    def titles(self) -> tuple[str, ...]:
+        return tuple(title for title, _ in self.sources)
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        return tuple(dict.fromkeys(n for _, target in self.sources for n in target.names))
+
+    def describe(self, label: str) -> str:
+        return "\n".join([label, *(f"「{title}」{target.describe()}" for title, target in self.sources)])
+
+    def command(self, game: str, *, page: int | None = None) -> str:
+        number = self.page if page is None else page
+        return " ".join(filter(None, ("/card 合算", "、".join(self.titles), "缺口" if self.deficit else "",
+                                      "图片" if self.picture else "", f"第{number}页" if number > 1 else "")))
 
 
 def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
@@ -198,6 +245,8 @@ class Selection:
 
 
 def select(query: MaterialQuery) -> Selection:
+    if not isinstance(query, MaterialQuery):
+        raise MaterialError("请选择单个材料目标。")
     options = GROUPS.get(query.game_id)
     if not options:
         raise MaterialError("此游戏暂未支持材料清单。")
@@ -253,6 +302,7 @@ class Material:
     partial: bool
     icon: str = ""
     contributions: tuple[Contribution, ...] = ()
+    duplicate: int = 0
 
     @property
     def missing(self) -> int:
@@ -279,6 +329,8 @@ class Material:
         for cost in self.contributions:
             estimate = "（估算）" if cost.estimated else ""
             lines.append(f"{cost.owner} · {cost.purpose}{estimate}　{_amount_text(cost.need, cost.partial)}")
+        if self.duplicate:
+            lines.append(f"重叠部分已扣除 {_amount_text(self.duplicate, self.partial)}，上面只列去重后的用量。")
         balance = f"缺 {self.balance}" if self.missing else self.balance
         lines.append(f"合计需 {self.amount_text}　有 {self.held:,}　{balance}")
         if self.partial:
@@ -288,7 +340,7 @@ class Material:
 
 @dataclass(frozen=True)
 class MaterialPlan:
-    query: MaterialQuery
+    query: MaterialQuery | CombinedQuery
     game: str
     label: str
     note: str
@@ -296,6 +348,10 @@ class MaterialPlan:
     items: tuple[Material, ...]
     saved_name: str = ""
     trial: bool = False
+
+    @property
+    def combined(self) -> bool:
+        return isinstance(self.query, CombinedQuery)
 
     @property
     def trial_hint(self) -> str:
@@ -331,7 +387,8 @@ class MaterialPlan:
         if not self.rows:
             return ""
         # 优先举出需要合并多项用量的材料。
-        index = max(range(len(self.rows)), key=lambda i: len(self.rows[i].contributions))
+        rows = self.rows
+        index = max(range(len(rows)), key=lambda i: (bool(rows[i].duplicate), len(rows[i].contributions)))
         return f"/card 明细 {index + 1}"
 
     @property
@@ -367,7 +424,7 @@ class MaterialPlan:
         if interactive:
             lines.append(f"2 分钟内按本页编号登记 {self.registration}，再发 /card 缺口")
             more = f"查看分项用量 {self.detail_command}"
-            if not self.saved_name:
+            if not self.saved_name and not self.combined:
                 more += "　保存目标 /card 保存计划 主队"
             lines.append(more)
             if self.navigation:
@@ -396,12 +453,14 @@ def _progress_note(query: MaterialQuery, selection: Selection) -> str:
     return selection.note + ("。不含角色经验。" if not query.group and not query.slot else "")
 
 
-def _interval_costs(group: Group, steps: dict, slot: str, interval: tuple[int, int] | None) -> Amounts:
+def _portion_costs(group: Group, whole: Amounts, steps: dict, part: Portion) -> Amounts:
+    if part.whole:
+        return whole
     totals: Counter[str] = Counter()
-    for key in (slot,) if slot else group.slots:
-        rows = steps[key]
-        if interval:
-            start, end = interval
+    for key in (part.slot,) if part.slot else group.slots:
+        rows = steps[group.key][key]
+        if part.interval:
+            start, end = part.interval
             rows = rows[start - group.start:end - group.start]
         for row in rows:
             totals.update(row)
@@ -445,20 +504,52 @@ def _group_costs(gid: str, owner: str, group: str, items: object) -> tuple[Amoun
     return totals, unknown, icons
 
 
-def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
+def _requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: str) -> dict[Group, list[Portion]]:
+    groups: dict[Group, list[Portion]] = {}
+    for target, selection in targets:
+        if owner in target.names:
+            interval = target.individual[target.names.index(owner)] if target.individual else target.interval
+            for group in selection.groups:
+                groups.setdefault(group, []).append(Portion(selection.slot, interval))
+    return groups
+
+
+def _purpose(query: MaterialQuery | CombinedQuery, owner: str, group: Group, part: Portion,
+             selection: Selection) -> str:
+    if isinstance(query, CombinedQuery):
+        # 合算后区间可能不同于任意一个原计划，按实际计入的范围重新生成用途。
+        return select(MaterialQuery(query.game_id, (owner,), group.title, part.slot, part.interval)).label
+    purpose = group.title if len(selection.groups) > 1 else selection.label
+    if query.individual:
+        purpose += " " + query.goals[query.names.index(owner)][1]
+    return purpose
+
+
+def _combined_note(overlap: bool, estimated: bool) -> str:
+    note = "同一角色的重叠阶段已去重" if overlap else "各计划没有重复阶段"
+    note += "，库存只抵扣一次。不含角色经验。"
+    if estimated:
+        note += "主动技能按三项满级估算。"
+    return note
+
+
+def build_plan(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[dict],
                stock: Mapping[str, int] | None = None) -> MaterialPlan:
-    if (not 1 <= len(cards) == len(query.names) <= MAX_CHARACTERS
+    combined = isinstance(query, CombinedQuery)
+    limit = MAX_COMBINED_CHARACTERS if combined else MAX_CHARACTERS
+    if (not 1 <= len(cards) == len(query.names) <= limit
             or len(set(map(normalize_key, query.names))) != len(query.names) or query.page < 1):
         raise MaterialError("角色名单或页码无效，请重新查询。")
-    selection = select(query)
+    targets = [(q, select(q)) for _, q in query.sources] if combined else [(query, select(query))]
+    selection = targets[0][1]
     total: Counter[str] = Counter()
+    duplicates: Counter[str] = Counter()
     contributions: dict[str, list[Contribution]] = {}
-    goals = query.goals
     uncertain: set[str] = set()
     icons: dict[str, str] = {}
     warnings: list[str] = []
-    for i, (owner, card) in enumerate(zip(query.names, cards, strict=True)):
-        interval = query.individual[i] if query.individual else query.interval
+    overlap = estimated = False
+    for owner, card in zip(query.names, cards, strict=True):
         if (not card or has_profile_mismatch(query.game_id, card, file_stem=owner)
                 or (card.get("character") or {}).get("name") != owner):
             raise MaterialError(f"「{owner}」的本地档案缺失或身份不符，请先查完整卡 /card {game} {owner}")
@@ -469,38 +560,46 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
         partial = incomplete_groups(query.game_id, card)
         steps = verified_groups(query.game_id, card)
         gaps, has_rows = [], False
-        for group in selection.groups:
+        for group, requests in _requests(targets, owner).items():
             raw = mats.get(group.key)
-            amounts, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
-            incomplete = False
-            if interval or selection.slot:
-                if group.key not in steps:
-                    raise MaterialError(
-                        f"「{owner}」没有可核对的{group.title}明细，不能拆分计算。"
-                        f"查看已有整组用量请发 /card 材料 {game} {owner} {group.title}\n"
-                        f"管理员可单独更新 /card sync {game} 单人 {owner}"
-                    )
-                amounts = _interval_costs(group, steps[group.key], selection.slot, interval)
-            elif not amounts or len(amounts) != len(raw) or group.key in partial:
+            whole, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
+            # 即使完整目标覆盖了另一计划的区间，也必须能独立核对每个原目标。
+            if any(not p.whole for p in requests) and group.key not in steps:
+                raise MaterialError(
+                    f"「{owner}」没有可核对的{group.title}明细，不能拆分计算。"
+                    f"查看已有整组用量请发 /card 材料 {game} {owner} {group.title}\n"
+                    f"管理员可单独更新 /card sync {game} 单人 {owner}"
+                )
+            if not whole and any(owner in q.names and sel.groups == (group,) for q, sel in targets):
+                raise MaterialError(f"「{owner}」没有可用的{group.title}材料，未合并。请先查完整卡 /card {game} {owner}")
+            incomplete = not whole or len(whole) != len(raw) or group.key in partial
+            if incomplete or unknown:
                 gaps.append(group.title)
-                uncertain.update(amounts)
-                incomplete = True
-            elif unknown:
-                gaps.append(group.title)
+            if incomplete:
+                uncertain.update(whole)
             uncertain.update(unknown)
-            has_rows |= bool(amounts)
-            total.update(amounts)
-            purpose = group.title if len(selection.groups) > 1 else selection.label
-            estimated = query.game_id == "zzz" and group.key == "skill_upgrade" and selection.slot != "核心技"
-            if goals:
-                purpose += " " + goals[i][1]
-            for item, count in amounts.items():
-                cost = Contribution(owner, purpose, count, incomplete or item in unknown, estimated)
-                contributions.setdefault(item, []).append(cost)
-                if paths.get(item):
-                    icons.setdefault(item, paths[item])
+            has_rows |= bool(whole)
+
+            if len(requests) > 1:
+                for req in requests:
+                    duplicates.update(_portion_costs(group, whole, steps, req))
+            portions = distinct_portions(group, requests)
+            for part in portions:
+                amounts = _portion_costs(group, whole, steps, part)
+                if len(requests) > 1:
+                    duplicates.subtract(amounts)
+                total.update(amounts)
+                purpose = _purpose(query, owner, group, part, selection)
+                estimate = query.game_id == "zzz" and group.key == "skill_upgrade" and part.slot != "核心技"
+                estimated |= estimate
+                for item, count in amounts.items():
+                    cost = Contribution(owner, purpose, count, incomplete or item in unknown, estimate)
+                    contributions.setdefault(item, []).append(cost)
+                    if paths.get(item):
+                        icons.setdefault(item, paths[item])
+            overlap |= len(requests) > 1 and any(p.whole for p in requests)
         if not has_rows:
-            raise MaterialError(f"「{owner}」没有可用的{selection.label}材料，未合并。请先查完整卡 /card {game} {owner}")
+            raise MaterialError(f"「{owner}」没有可用的养成材料，未合并。请先查完整卡 /card {game} {owner}")
         if gaps:
             if query.game_id == "zzz" and meta.get("schema_version") in (1, 2):
                 warnings.append(f"{owner}为旧版档案，材料完整性待核。")
@@ -508,20 +607,25 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
                 warnings.append(f"{owner}的{'、'.join(gaps)}资料不全。")
     if warnings:
         # 缺一整组时无法证明它不消耗另一组的同名材料，合计只能是下限。
-        if len(selection.groups) > 1 or len(cards) > 1:
+        if combined or len(selection.groups) > 1 or len(cards) > 1:
             uncertain.update(total)
         warnings.append("仅列已知用量。≥ 表示至少需要，待补项不计为备齐。")
     inventory = stock or {}
     items = tuple(Material(name, amount, inventory.get(name, 0), name in uncertain, icons.get(name, ""),
-                           tuple(contributions[name]))
+                           tuple(contributions[name]), duplicates[name])
                   for name, amount in total.items())
-    return MaterialPlan(query, game, selection.label, _progress_note(query, selection), tuple(warnings), items)
+    if combined:
+        label = f"计划合算 · {len(targets)} 个计划 · {len(cards)} 名角色"
+        note = _combined_note(overlap or any(duplicates.values()), estimated)
+    else:
+        label, note = selection.label, _progress_note(query, selection)
+    return MaterialPlan(query, game, label, note, tuple(warnings), items)
 
 
 @dataclass(frozen=True)
 class MaterialMenu:
     """上次实际展示的编号。库存变化不改动旧页面的编号映射。"""
-    query: MaterialQuery
+    query: MaterialQuery | CombinedQuery
     snapshots: tuple[SyncSnapshot, ...]
     rows: tuple[Material, ...]
     saved_name: str = ""
@@ -544,10 +648,11 @@ class MaterialMenu:
         return all(adapter.allows_card_delivery(n, paths) for n in self.query.names)
 
 
-def read_plan(query: MaterialQuery, adapter, paths: RuntimePaths,
+def read_plan(query: MaterialQuery | CombinedQuery, adapter, paths: RuntimePaths,
               stock: Mapping[str, int] | None = None) -> tuple[MaterialPlan, MaterialMenu]:
     """读取明确选择的单卡或小队，整个过程不触发同步，也不遍历资料库。"""
-    if query.game_id != adapter.game_id or not 1 <= len(query.names) <= MAX_CHARACTERS:
+    limit = MAX_COMBINED_CHARACTERS if isinstance(query, CombinedQuery) else MAX_CHARACTERS
+    if query.game_id != adapter.game_id or not 1 <= len(query.names) <= limit:
         raise MaterialError("游戏或角色名单错误，请重新查询。")
     cards, snapshots = [], []
     gp = paths.for_game(query.game_id)

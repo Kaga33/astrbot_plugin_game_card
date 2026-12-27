@@ -422,8 +422,24 @@ async def _test():
         assert isinstance(revised, Plain) and "已保存" in revised.text
         reopened = await command("a", "/card 计划 全队", "on_card_direct_query")
         assert isinstance(reopened, Plain) and "需 75,000" in reopened.text and "试算未保存" not in reopened.text
+        extra = await command("a", f"/card 材料 鸣潮 {SAMPLE} 突破 2-4", "on_card_direct_query")
+        assert isinstance(extra, Plain) and "需 35,000" in extra.text
+        stored = await command("a", "/card 保存计划 备用", "on_card_direct_query")
+        assert isinstance(stored, Plain) and "已保存" in stored.text
+        stock = await command("a", "/card 库存 贝币=30000", "on_card_direct_query")
+        assert isinstance(stock, Plain) and "已更新 1 种" in stock.text
+        combined = await command("a", "/一图流 合算 全队 备用 缺口", "cmd_yituliu_alias")
+        assert isinstance(combined, Plain) and "需 90,000　有 30,000　缺 60,000" in combined.text
+        detail = await command("a", "/card 明细 1", "on_card_direct_query")
+        assert isinstance(detail, Plain) and "重叠部分已扣除 20,000" in detail.text
+        other = await command("b", "/card 合算 全队 备用", "on_card_direct_query")
+        assert isinstance(other, Plain) and "没有" in other.text
+        refused = await command("a", "/card 保存计划 全队 覆盖", "on_card_direct_query")
+        assert isinstance(refused, Plain) and "单个计划" in refused.text
         cleared = await command("a", "/card 清空计划 全部", "on_card_direct_query")
-        assert isinstance(cleared, Plain) and "共 1 个" in cleared.text
+        assert isinstance(cleared, Plain) and "共 2 个" in cleared.text
+        expired = await command("a", "/card 库存 1=0", "on_card_direct_query")
+        assert isinstance(expired, Plain) and "过期" in expired.text
         for name in ("队员甲", "队员乙"):
             (folder / f"{name}.json").unlink()
         removed = await command("a", "/card 我的角色", "on_card_direct_query")

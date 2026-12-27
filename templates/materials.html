@@ -20,6 +20,9 @@ h1{font-size:40px;line-height:1.38;font-weight:700}
 .goal{display:flex;align-items:baseline;gap:10px;min-width:0;font-size:28px;font-weight:700}
 .goal b{font-size:23px;color:#a2deed;white-space:nowrap;font-variant-numeric:tabular-nums}
 .purpose{flex-shrink:0;font-size:25px;color:#9bd9ee}
+.plans{display:grid;grid-template-columns:fit-content(210px) 1fr;gap:10px 20px;align-items:baseline;margin:24px 0 14px}
+.plans b{font-size:23px;color:#9bd9ee}
+.plans span{font-size:24px;font-weight:600;min-width:0}
 .note,footer{font-size:20px;color:#bccddd}
 .warn{margin-top:15px;font-size:20px;color:#f8cb8f;line-height:1.55}
 section{background:#192838;border-radius:16px;margin-top:22px;overflow:hidden}
@@ -49,11 +52,18 @@ footer{margin-top:22px}
 <main id="card-root">
 <header>
 <img src="{{ icon }}">
-<div><div class="game">{{ plan.game }} · {{ '计划「' ~ plan.saved_name ~ '」' if plan.saved_name else '角色养成' }}{% if plan.trial %} · 试算{% endif %}</div>
+<div><div class="game">{{ plan.game }} · {% if plan.combined %}{{ plan.label }}{% elif plan.saved_name %}计划「{{ plan.saved_name }}」{% else %}角色养成{% endif %}{% if plan.trial %} · 试算{% endif %}</div>
 <h1>{{ '材料缺口' if plan.query.deficit else '材料清单' }}</h1></div>
 <div class="progress">已备齐 <b>{{ plan.ready }}/{{ plan.items|length }}</b> 种
 <div class="bar"><span style="width:{{ 100 * plan.ready / (plan.items|length) }}%"></span></div></div>
 </header>
+{% if plan.combined %}
+<div class="plans">
+{% for title, target in plan.query.sources %}
+<b>{{ title }}</b><span>{{ target.describe() }}</span>
+{% endfor %}
+</div>
+{% else %}
 <div class="info">
 {% if plan.query.individual %}
 <div class="goals">
@@ -63,6 +73,7 @@ footer{margin-top:22px}
 <div class="names">{{ plan.query.names|join('、') }}</div>
 {% endif %}
 <div class="purpose">{{ plan.label }}</div></div>
+{% endif %}
 <p class="note">{{ plan.note }}</p>
 {% if plan.warnings %}<p class="warn">{{ plan.warnings|join(' ') }}</p>{% endif %}
 <section>
@@ -87,7 +98,7 @@ footer{margin-top:22px}
 <p>2 分钟内按本页编号操作　<span class="cmd">{{ plan.registration }}　{{ plan.detail_command }}</span></p>
 {% endif %}
 <div class="bottom">
-<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}{% if plan.navigation %}　{{ plan.navigation }}{% endif %}{% if not plan.saved_name %}　/card 保存计划 主队{% endif %}</span>
+<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}{% if plan.navigation %}　{{ plan.navigation }}{% endif %}{% if not plan.saved_name and not plan.combined %}　/card 保存计划 主队{% endif %}</span>
 <span class="page">第 {{ plan.query.page }} / {{ plan.pages }} 页</span>
 </div>
 </footer>
