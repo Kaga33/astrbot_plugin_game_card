@@ -168,40 +168,48 @@ def _build_command_groups() -> list[dict[str, Any]]:
             ],
         },
         {
-            "title": "订阅与状态",
+            "title": "图鉴与状态",
             "perm_class": "mod",
-            "perm_label": "群管 / 私聊",
+            "perm_label": "全员可用",
             "items": [
                 {
+                    "usage": "/card 图鉴 鸣潮 热熔",
+                    "desc": "按属性、星级等筛选，加 在线 查公开目录，加 文字 看名单。",
+                },
+                {
+                    "usage": "/card 选 1 · /card 下一页",
+                    "desc": "图鉴 2 分钟内可选角或翻页，重名列表 30 秒内可选。",
+                },
+                {
                     "usage": "/card games · /card subs",
-                    "desc": "全员可用：查看支持游戏列表、别名统计、当前会话订阅与巡检进度。",
+                    "desc": "查看游戏、别名、缓存卡片数，以及当前会话的订阅与巡检进度。",
                 },
                 {
-                    "usage": "/card sub [游戏列表 / all]",
-                    "desc": "群管/Bot管/私聊：订阅新角色就绪推送，支持批量/连写（如 鸣潮 绝区零）。",
-                },
-                {
-                    "usage": "/card unsub [游戏 / all]",
-                    "desc": "群管/Bot管/私聊：退订指定游戏或清空当前会话的自动推送订阅。",
+                    "usage": "/一图流 <子指令>",
+                    "desc": "与 /card 使用相同的指令和权限，例如「/一图流 图鉴 异环」。",
                 },
             ],
         },
         {
-            "title": "管理与同步",
+            "title": "订阅与同步",
             "perm_class": "admin",
-            "perm_label": "Bot 管理员",
+            "perm_label": "按权限",
             "items": [
                 {
-                    "usage": "/card sync [游戏] [fix|force]",
-                    "desc": "默认增量同步，省略游戏则同步全部已启用游戏。fix 修复资料缺项，force 强制重抓。",
+                    "usage": "/card sub [游戏列表 / all]",
+                    "desc": "群管/Bot管/私聊可订阅攻略推送，支持多款游戏连写，例如 鸣潮绝区零。",
                 },
                 {
-                    "usage": "/一图流 <子指令>",
-                    "desc": "全部 /card 子指令的中文等价别名，例如「/一图流 sub zzz」。",
+                    "usage": "/card unsub [游戏 / all]",
+                    "desc": "群管/Bot管/私聊可退订指定游戏或清空当前会话订阅。",
+                },
+                {
+                    "usage": "/card sync [游戏] [fix|force]",
+                    "desc": "仅 Bot 管理员。默认增量同步，fix 修复资料缺项，force 强制重抓。",
                 },
                 {
                     "usage": "/更新鸣潮一图流 [force]",
-                    "desc": "向后兼容保留指令，等价于 /card sync wuthering_waves [force]。",
+                    "desc": "仅 Bot 管理员。兼容旧指令，等价于 /card sync wuthering_waves [force]。",
                 },
             ],
         },

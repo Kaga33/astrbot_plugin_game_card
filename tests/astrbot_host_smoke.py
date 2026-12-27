@@ -190,7 +190,7 @@ async def _test():
         await config.initialize()
     queue = asyncio.Queue()
     astrbot_config["provider_settings"]["enable"] = False
-    astrbot_config["platform_settings"]["rate_limit"]["count"] = 30
+    astrbot_config["platform_settings"]["rate_limit"]["count"] = 55
     providers = SimpleNamespace(llm_tools=FunctionToolManager(), get_using_provider=lambda **kw: None,
                                 get_using_provider_async=AsyncMock(return_value=None))
     ctx = Context(queue, astrbot_config, db_helper, providers,
@@ -270,6 +270,18 @@ async def _test():
             await assert_original_image(reply)
         # 群聊不带唤醒前缀时，保留命令既不执行也不应误入角色查询。
         await command("a", "card  subs", None)
+        await command("a", "1", None)
+        no_list = await command("a", "/card 选 1", "on_card_direct_query")
+        assert isinstance(no_list, Plain) and "过期" in no_list.text
+        atlas = await command("a", "/card 图鉴 鸣潮 文字", "on_card_direct_query")
+        assert isinstance(atlas, Plain) and SAMPLE in atlas.text and "/card 选 1" in atlas.text
+        other = await command("b", "/card 选 1", "on_card_direct_query")
+        assert isinstance(other, Plain) and "过期" in other.text
+        state = await command("a", "/一图流 选 1 状态", "cmd_yituliu_alias")
+        assert isinstance(state, Plain) and SAMPLE in state.text
+        reply = await command("a", "/card 选 1", "on_card_direct_query")
+        assert isinstance(reply, Image)
+        await assert_original_image(reply)
 
     async def patrol():
         # 重载后从插件包重新取类，避免跨版本混用目录和调度器。

@@ -1,0 +1,104 @@
+"""图鉴只渲染当前页。头像先校验来源和大小，再作为内联缩略图交给离线页面。"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import time
+from functools import lru_cache
+from pathlib import Path
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+from .atlas import AtlasPage, Entry
+from .help_card import load_game_icon_data_uri
+from .paths import resolved_runtime_path
+from .renderer import create_jinja_env
+
+_CDN = {
+    "prod-alicdn-community.kurobbs.com": "https://wiki.kurobbs.com/",
+    "patchwiki.biligame.com": "https://wiki.biligame.com/",
+    "cdn.prydwen.gg": "https://www.prydwen.gg/",
+    "upload-bbs.miyoushe.com": "https://baike.mihoyo.com/",
+    "upload-bbs.mihoyo.com": "https://baike.mihoyo.com/",
+    "upload-static.mihoyo.com": "https://baike.mihoyo.com/",
+}
+_MAX_BYTES = 3 * 1024 * 1024
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def _thumbnail(raw: bytes) -> str:
+    from PIL import Image
+
+    if not raw or len(raw) > _MAX_BYTES:
+        return ""
+    with Image.open(io.BytesIO(raw), formats=("PNG", "JPEG", "WEBP")) as img:
+        if img.width * img.height > 4_000_000 or min(img.size) < 16:
+            return ""
+        img.thumbnail((300, 300))
+        out = io.BytesIO()
+        img.convert("RGBA").save(out, format="PNG")
+    return "data:image/png;base64," + base64.b64encode(out.getvalue()).decode("ascii")
+
+
+@lru_cache(maxsize=192)
+def _online_avatar(url: str, proxy: str, period: int) -> str:
+    """只允许项目已知的 HTTPS 素材站，禁止重定向。period 用于淘汰旧缓存。"""
+    parts = urlsplit(url)
+    referer = _CDN.get(parts.netloc.lower())
+    if not referer or parts.scheme != "https" or not parts.path.startswith("/") or len(url) > 2048:
+        return ""
+    handlers = [_NoRedirect()]
+    if proxy:
+        handlers.append(ProxyHandler({"https": proxy}))
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0", "Referer": referer})
+    with build_opener(*handlers).open(req, timeout=4) as resp:
+        return _thumbnail(resp.read(_MAX_BYTES + 1))
+
+
+def _local_avatar(path: Path) -> str:
+    if path.is_file() and resolved_runtime_path(path) == path and path.stat().st_size <= _MAX_BYTES:
+        with path.open("rb") as stream:
+            return _thumbnail(stream.read(_MAX_BYTES + 1))
+    return ""
+
+
+def _avatar(row: Entry, online: bool, proxy: str) -> str:
+    if row.avatar:
+        try:
+            local = _local_avatar(row.avatar)
+            if local:
+                return local
+        except Exception:
+            pass
+    if online and row.remote:
+        try:
+            return _online_avatar(row.remote, proxy, int(time.monotonic() // 600))
+        except Exception:
+            pass
+    return ""
+
+
+async def atlas_html(page: AtlasPage, slots: asyncio.Semaphore, proxy: str = "", *, interactive=True) -> str:
+    async def resolve(row):
+        async with slots:
+            return await asyncio.to_thread(_avatar, row, page.query.online, proxy)
+
+    jobs = [asyncio.create_task(resolve(row)) for row in page.entries]
+    try:
+        if jobs:
+            await asyncio.wait(jobs, timeout=7)
+        icons = [job.result() if job.done() else "" for job in jobs]
+    finally:
+        for job in jobs:
+            if not job.done():
+                job.cancel()
+        await asyncio.gather(*jobs, return_exceptions=True)
+    icon = load_game_icon_data_uri(page.query.game_id, page.game)
+    return create_jinja_env().get_template("atlas.html").render(
+        page=page, icon=icon, tiles=list(zip(page.entries, icons)), interactive=interactive,
+    )
