@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import io
+import re
 import time
 from functools import lru_cache
 from pathlib import Path
@@ -19,6 +20,7 @@ _CDN = {
     "prod-alicdn-community.kurobbs.com": "https://wiki.kurobbs.com/",
     "patchwiki.biligame.com": "https://wiki.biligame.com/",
     "cdn.prydwen.gg": "https://www.prydwen.gg/",
+    "act-upload.mihoyo.com": "https://baike.mihoyo.com/",
     "upload-bbs.miyoushe.com": "https://baike.mihoyo.com/",
     "upload-bbs.mihoyo.com": "https://baike.mihoyo.com/",
     "upload-static.mihoyo.com": "https://baike.mihoyo.com/",
@@ -51,6 +53,10 @@ def _online_avatar(url: str, proxy: str, period: int) -> str:
     parts = urlsplit(url)
     referer = _CDN.get(parts.netloc.lower())
     if not referer or parts.scheme != "https" or not parts.path.startswith("/") or len(url) > 2048:
+        return ""
+    if parts.hostname == "act-upload.mihoyo.com" and not re.fullmatch(
+        r"/nap-obc-indep/[a-zA-Z0-9_/-]+\.(?:png|webp|jpg|jpeg)", parts.path,
+    ):
         return ""
     handlers = [_NoRedirect()]
     if proxy:

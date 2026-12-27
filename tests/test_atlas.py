@@ -112,6 +112,22 @@ class AtlasData(unittest.TestCase):
             network.assert_not_called()
         self.assertFalse(_thumbnail(b"x" * (3 * 1024 * 1024 + 1)))
 
+    def test_zzz_catalog_avatars_use_the_official_https_path_only(self):
+        domain = "act-upload.mihoyo.com"
+        with patch("core.atlas_view.build_opener") as network:
+            for url in (f"https://{domain}/other/1.png", f"http://{domain}/nap-obc-indep/1.png",
+                        f"https://{domain}/nap-obc-indep/../other/1.png",
+                        f"https://{domain}.example.org/nap-obc-indep/1.png"):
+                self.assertFalse(_online_avatar(url, "", 0))
+            network.assert_not_called()
+            opened = network.return_value.open
+            opened.return_value.__enter__.return_value.read.return_value = (GAME_ICONS_DIR / "zzz.png").read_bytes()
+            url = f"https://{domain}/nap-obc-indep/2026/12/01/example.png"
+            self.assertTrue(_online_avatar(url, "", 0).startswith("data:image/png;base64,"))
+            request = opened.call_args.args[0]
+            self.assertEqual(request.full_url, url)
+            self.assertEqual(request.get_header("Referer"), "https://baike.mihoyo.com/")
+
     def test_menus_bound_and_expire_independently(self):
         choices = (Choice("nte", "测试"),)
         menus = Menus(limit=2)
