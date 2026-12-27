@@ -1557,7 +1557,7 @@ class GameCardPlugin(Star):
                 self._menu_scope(event), action, args, self.enabled_games, render, selected,
             )
         except (OSError, ValueError, RecursionError):
-            return event.plain_result("材料或库存读写失败，请联系管理员检查本地数据目录。")
+            return event.plain_result("材料、计划或库存读写失败，请联系管理员检查本地数据目录。")
         return event.plain_result(result) if isinstance(result, str) else result
 
     async def _select_result(self, event, args: str):

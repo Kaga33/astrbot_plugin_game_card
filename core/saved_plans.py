@@ -1,0 +1,154 @@
+"""按会话保存个人养成目标。只保留全名、用途与区间，重开时再读档案和库存。"""
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Mapping
+
+from .aliases import normalize_key, safe_filename
+from .choices import Scope
+from .materials import MAX_CHARACTERS, MaterialError, MaterialQuery, select
+from .paths import RuntimePaths, checked_game_id
+from .storage import file_lock
+from .user_records import UserRecords
+
+MAX_PLANS = 10
+Plans = dict[str, dict[str, MaterialQuery]]
+
+
+def _valid_title(name: str) -> bool:
+    return bool(isinstance(name, str) and re.fullmatch(r"[一-鿿A-Za-z0-9][一-鿿A-Za-z0-9_-]{0,19}", name)
+                and name.lower() not in {"全部", "all"})
+
+
+def check_title(name: str) -> None:
+    if not _valid_title(name):
+        raise MaterialError("计划名请以汉字、字母或数字开头，最多 20 字，可加短横线或下划线。不能用 全部 或 all。")
+
+
+def _fields(query: MaterialQuery) -> dict:
+    return {"names": list(query.names), "group": query.group, "slot": query.slot,
+            "ranges": [list(pair) for pair in query.ranges]}
+
+
+def _restore(gid: str, raw: dict) -> MaterialQuery:
+    if not isinstance(raw, dict) or set(raw) != {"names", "group", "slot", "ranges"}:
+        raise ValueError("养成目标结构不完整")
+    names = raw["names"]
+    ranges = raw["ranges"]
+    if (not isinstance(names, list) or not 1 <= len(names) <= MAX_CHARACTERS
+            or not all(isinstance(n, str) and len(n) <= 64 and n.isprintable()
+                       and safe_filename(n) == n and normalize_key(n) for n in names)
+            or len(set(map(normalize_key, names))) != len(names)
+            or not isinstance(raw["group"], str) or not isinstance(raw["slot"], str)
+            or not isinstance(ranges, list) or len(ranges) not in (0, 1, len(names))
+            or not all(isinstance(pair, list) and len(pair) == 2 and all(type(i) is int for i in pair)
+                       for pair in ranges)):
+        raise ValueError("养成目标内容无效")
+    pairs = tuple((start, end) for start, end in ranges)
+    query = MaterialQuery(gid, tuple(names), raw["group"], raw["slot"],
+                          interval=pairs[0] if len(pairs) == 1 else None,
+                          individual=pairs if len(pairs) > 1 else ())
+    try:
+        select(query)
+    except MaterialError as exc:
+        raise ValueError("养成目标的用途或区间无效") from exc
+    return query
+
+
+def _unique(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("计划文件包含重复字段")
+    return data
+
+
+def _decode(raw: str) -> Plans:
+    data = json.loads(raw, object_pairs_hook=_unique)
+    if (not isinstance(data, dict) or type(data.get("format")) is not int
+            or data["format"] != 1 or not isinstance(data.get("games"), dict)):
+        raise ValueError("养成计划结构不完整")
+    result: Plans = {}
+    seen = set()
+    for gid, group in data["games"].items():
+        checked_game_id(gid)
+        if not isinstance(group, dict) or not group:
+            raise ValueError("计划分组无效")
+        for name, details in group.items():
+            if not _valid_title(name) or name in seen or len(seen) >= MAX_PLANS:
+                raise ValueError("计划名重复、无效或过多")
+            seen.add(name)
+            result.setdefault(gid, {})[name] = _restore(gid, details)
+    return result
+
+
+def _find(plans: Plans, name: str) -> MaterialQuery | None:
+    return next((group[name] for group in plans.values() if name in group), None)
+
+
+class PlanStore(UserRecords[Plans]):
+    def __init__(self, paths: RuntimePaths):
+        super().__init__(paths.data_dir / "material_plans", "养成计划", _decode, MaterialError)
+
+    def _encode(self, current: Plans) -> dict:
+        return {gid: {name: _fields(q) for name, q in group.items()} for gid, group in current.items()}
+
+    def get(self, scope: Scope, name: str) -> MaterialQuery:
+        check_title(name)
+        query = _find(self.read(scope), name)
+        if not query:
+            raise MaterialError(f"当前会话没有「{name}」。发送 /card 我的计划 查看已保存的计划。")
+        return query
+
+    def save(self, scope: Scope, name: str, query: MaterialQuery, *, overwrite: bool = False) -> bool:
+        check_title(name)
+        target = query.target()
+        try:
+            if _restore(target.game_id, _fields(target)) != target:
+                raise ValueError("无法还原养成目标")
+        except (ValueError, TypeError) as exc:
+            raise MaterialError("养成目标无效，未保存。") from exc
+        path = self._path(scope)
+        with file_lock(self.folder / ".lock"):
+            plans = self._read(path)
+            previous = _find(plans, name)
+            if previous == target:
+                return False
+            if previous:
+                if not overwrite:
+                    raise MaterialError(f"「{name}」已有其他目标。请换名，或发 /card 保存计划 {name} 覆盖。")
+                if previous.game_id != target.game_id:
+                    raise MaterialError("不能跨游戏覆盖同名计划。请换名或先删除旧计划。")
+            elif sum(map(len, plans.values())) >= MAX_PLANS:
+                raise MaterialError(f"当前会话最多保存 {MAX_PLANS} 个计划。请先用 /card 删除计划 <名称> 腾出位置。")
+            plans.setdefault(target.game_id, {})[name] = target
+            self._save(path, plans)
+            return True
+
+    def delete(self, scope: Scope, name: str) -> None:
+        check_title(name)
+        path = self._path(scope)
+        if path.exists():
+            with file_lock(self.folder / ".lock"):
+                plans = self._read(path)
+                target = _find(plans, name)
+                if target:
+                    group = plans[target.game_id]
+                    del group[name]
+                    if not group:
+                        del plans[target.game_id]
+                    self._save(path, plans)
+                    return
+        raise MaterialError(f"当前会话没有「{name}」，未删除。")
+
+
+def plans_text(plans: Plans, labels: Mapping[str, str], game: str | None) -> str:
+    rows = [(name, q) for gid, group in plans.items() if not game or gid == game for name, q in group.items()]
+    if not rows:
+        return "当前会话暂无对应计划。查材料后，2 分钟内可发 /card 保存计划 主队。"
+    first = rows[0][0]
+    lines = [f"我的养成计划 · 仅当前会话｜共 {len(rows)} 个"]
+    for name, target in rows:
+        lines.append(f"「{name}」{labels.get(target.game_id, target.game_id)}｜{target.describe()}")
+    lines.extend((f"重算材料 /card 计划 {first}　可加 缺口 或 图片", f"移除目标 /card 删除计划 {first}"))
+    return "\n".join(lines)

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Generic, TypeVar
 
 from .choices import Scope
-from .paths import resolved_runtime_path
+from .paths import checked_game_id, resolved_runtime_path
 from .storage import durable_write_text, file_lock, sync_directory
 
 T = TypeVar("T", bound=dict)
@@ -49,11 +49,30 @@ class UserRecords(Generic[T]):
         with file_lock(self.folder / ".lock"):
             return self._read(path)
 
-    @staticmethod
-    def _save(path: Path, current: T) -> None:
+    def _encode(self, current: T) -> dict:
+        return current
+
+    def _save(self, path: Path, current: T) -> None:
         """调用方在同一文件锁内完成读取、修改与保存。"""
         if current:
-            durable_write_text(path, json.dumps({"format": 1, "games": current}, ensure_ascii=False))
+            durable_write_text(path, json.dumps({"format": 1, "games": self._encode(current)}, ensure_ascii=False))
         else:
             path.unlink(missing_ok=True)
             sync_directory(path.parent)
+
+    def clear(self, scope: Scope, game: str | None) -> int:
+        path = self._path(scope)
+        if game is not None:
+            checked_game_id(game)
+        if not path.exists():
+            return 0
+        with file_lock(self.folder / ".lock"):
+            data = self._read(path)
+            if game is None:
+                count = sum(map(len, data.values()))
+                data.clear()
+            else:
+                count = len(data.pop(game, {}))
+            if count:
+                self._save(path, data)
+            return count

@@ -1,4 +1,4 @@
-"""材料查询、短时翻页和个人库存。仅与入口交换文本或内存中的图片结果。"""
+"""材料查询、短时翻页、个人库存与养成计划。仅与入口交换文本或内存中的图片结果。"""
 from __future__ import annotations
 
 import asyncio
@@ -10,14 +10,23 @@ from .aliases import MultiGameAliasResolver, normalize_key
 from .choices import CHOICE_TTL, Choice, Menu, Menus, Scope
 from .inventory import InventoryStore, inventory_text, parse_updates
 from .materials import (
-    MaterialAmbiguity, MaterialError, MaterialMenu, MaterialPlan, MaterialQuery, parse_query,
-    read_plan, resolve_query,
+    MaterialAmbiguity,
+    MaterialError,
+    MaterialMenu,
+    MaterialPlan,
+    MaterialQuery,
+    parse_query,
+    read_plan,
+    resolve_query,
 )
 from .paths import GameRuntimePaths, RuntimePaths
 from .registry import resolve_game_id
+from .saved_plans import PlanStore, check_title, plans_text
 from .team_materials import TeamMaterials
 
 _PAGE = {"上一页": -1, "下一页": 1, "刷新": 0}
+_MANAGE = {"保存计划", "我的计划", "删除计划", "清空计划"}
+_OPEN = {"材料", "队伍材料", "计划"}
 _EXPIRED = "材料清单未打开或已过期，请重新查询，例如 /card 材料 异环 妮夏。"
 _CHANGED = "材料清单已变动，请重新查询。"
 _SCOPE = "无法确认当前会话和发送者，未读取或修改库存。"
@@ -47,24 +56,86 @@ class MaterialService:
         self.menus = menus
         self.previews = previews
         self.inventory = InventoryStore(paths)
+        self.plans = PlanStore(paths)
         self.teams = teams
 
     def handles(self, scope: Scope, action: str) -> bool:
         if action in _PAGE:
             menu = self.menus.get(scope)
             return bool(menu and menu.materials)
-        return action in ("材料", "队伍材料", "库存", "清空库存", "清单", "缺口")
+        return action in _OPEN or action in _MANAGE or action in ("库存", "清空库存", "清单", "缺口")
 
     def _check_preview(self, query: MaterialQuery) -> None:
         previews = self.previews(query.game_id)
         if any(normalize_key(name) in previews for name in query.names):
             raise MaterialError("清单含预告角色，请在开放后重新查询。")
 
-    async def _validate(self, sheet: MaterialMenu) -> None:
+    async def _validate(self, scope: Scope, sheet: MaterialMenu) -> None:
+        if sheet.saved_name:
+            current = await asyncio.to_thread(self.plans.get, scope, sheet.saved_name)
+            if current != sheet.query.target():
+                raise MaterialError("计划目标已更新，请重新打开计划。")
         adapter = self.adapters[sheet.query.game_id]
         if not await asyncio.to_thread(sheet.current, adapter, self.paths):
             raise MaterialError(_CHANGED)
         self._check_preview(sheet.query)
+
+    async def _manage_plans(self, scope: Scope, action: str, args: str) -> str:
+        if not all(scope):
+            raise MaterialError("无法确认当前会话和发送者，未读取或修改计划。")
+        menu = self.menus.get(scope)
+        active = menu.materials if menu else None
+        if action == "保存计划":
+            parts = args.split()
+            if not parts or len(parts) > 2 or (len(parts) == 2 and parts[1] != "覆盖"):
+                raise MaterialError("查材料后发 /card 保存计划 主队。更新同名目标请在最后加 覆盖。")
+            name = parts[0]
+            check_title(name)
+            if not active:
+                raise MaterialError(_EXPIRED)
+            await self._validate(scope, active)
+            if self.menus.get(scope) is not menu:
+                raise MaterialError(_CHANGED)
+            changed = await asyncio.to_thread(self.plans.save, scope, name, active.query, overwrite=len(parts) == 2)
+            status = "已保存" if changed else "已存在，目标未变"
+            return (f"「{name}」{status}。{self.labels[active.query.game_id]} · {active.query.describe()}\n"
+                    f"发送 /card 计划 {name} 缺口 按最新档案和库存重算。")
+        if action == "删除计划":
+            if len(args.split()) != 1:
+                raise MaterialError("请指定一个计划名，例如 /card 删除计划 主队。")
+            await asyncio.to_thread(self.plans.delete, scope, args)
+            if active and active.saved_name == args and self.menus.get(scope) is menu:
+                self.menus.forget(scope)
+            return f"已删除当前会话的计划「{args}」。角色库和库存未变。"
+        game = resolve_game_id(args, adapters=list(self.adapters.values())) if len(args.split()) == 1 else None
+        if action == "清空计划":
+            if not game and args not in ("全部", "all"):
+                raise MaterialError("请指定游戏，例如 /card 清空计划 鸣潮。清除当前会话全部计划请用 /card 清空计划 全部。")
+            removed = await asyncio.to_thread(self.plans.clear, scope, game)
+            if (active and active.saved_name and (not game or game == active.query.game_id)
+                    and self.menus.get(scope) is menu):
+                self.menus.forget(scope)
+            return f"已清除当前会话的{self.labels.get(game, '全部游戏')}计划，共 {removed} 个。角色库和库存未变。"
+        if args and not game:
+            raise MaterialError("请使用 /card 我的计划 或 /card 我的计划 鸣潮。")
+        return plans_text(await asyncio.to_thread(self.plans.read, scope), self.labels, game)
+
+    async def _open_plan(self, scope: Scope, args: str) -> tuple[str, MaterialQuery]:
+        parts = args.split(maxsplit=1)
+        usage = "请使用 /card 计划 主队，可加 缺口、图片 或 第2页。另存目标请先重新查材料。"
+        if not parts:
+            raise MaterialError(usage)
+        name = parts[0]
+        target = await asyncio.to_thread(self.plans.get, scope, name)
+        if len(parts) == 1:
+            return name, target
+        try:
+            view = parse_query(parts[1], (), game_id=target.game_id, fixed_names=target.names)
+        except MaterialError as exc:
+            raise MaterialError(usage) from exc
+        if view.group or view.slot:
+            raise MaterialError(usage)
+        return name, replace(target, deficit=view.deficit, picture=view.picture, page=view.page)
 
     async def _inventory(self, scope: Scope, action: str, args: str) -> str:
         if not all(scope):
@@ -75,7 +146,7 @@ class MaterialService:
                 raise MaterialError(_EXPIRED)
             sheet = menu.materials
             updates = parse_updates(args, sheet.names)
-            await self._validate(sheet)
+            await self._validate(scope, sheet)
             if self.menus.get(scope) is not menu:
                 raise MaterialError(_CHANGED)
             gid = sheet.query.game_id
@@ -118,14 +189,19 @@ class MaterialService:
                     selected: MaterialQuery | None = None) -> object:
         if action in ("库存", "清空库存"):
             return await self._inventory(scope, action, args)
+        if action in _MANAGE:
+            return await self._manage_plans(scope, action, args)
         previous = self.menus.get(scope)
         team = None
-        if action in ("材料", "队伍材料") and previous and previous.materials:
-            # 新查询失败也不能把用户下一次登记写进上一张清单。
-            self.menus.forget(scope)
-            previous = None
+        saved_name = ""
+        if action in _OPEN and all(scope):
+            # 保留本次请求的身份，旧图不能在新查询失败后恢复上一张清单的编号。
+            previous = Menu(())
+            self.menus.put(scope, previous)
         if selected:
             query = selected
+        elif action == "计划":
+            saved_name, query = await self._open_plan(scope, args)
         elif action == "队伍材料":
             team = self.teams.choose(scope, args)
             await self.teams.validate(scope, team)
@@ -137,11 +213,14 @@ class MaterialService:
                     resolve_query, query, self.resolver, self.paths, enabled_games, self.labels,
                 )
             except MaterialAmbiguity as exc:
+                if self.menus.get(scope) is not previous:
+                    raise MaterialError(_CHANGED)
                 return self._choices(scope, query, exc)
         else:
             if not previous or not previous.materials:
                 raise MaterialError(_EXPIRED)
             query = _follow_up(previous, action, args)
+            saved_name = previous.materials.saved_name
         self._check_preview(query)
         gid = query.game_id
         if not all(scope) and query.deficit:
@@ -155,13 +234,16 @@ class MaterialService:
             sheet = replace(sheet, query=query, names=tuple(r.name for r in plan.rows))
         if query.page > plan.pages:
             raise MaterialError(f"清单共 {plan.pages} 页，请使用 " + query.command(plan.game, page=plan.pages))
+        if saved_name:
+            plan = replace(plan, saved_name=saved_name)
+            sheet = replace(sheet, saved_name=saved_name)
         if not all(scope):
-            await self._validate(sheet)
+            await self._validate(scope, sheet)
             return plan.text(interactive=False)
         image = await render(self.paths.for_game(gid), plan) if query.picture else None
         if (await asyncio.to_thread(self.inventory.read, scope)).get(gid, {}) != stock:
             raise MaterialError("库存已更新，请重新查询。")
-        await self._validate(sheet)
+        await self._validate(scope, sheet)
         if team:
             await self.teams.validate(scope, team)
         if self.menus.get(scope) is not previous:

@@ -52,6 +52,22 @@ class TeamMaterialsCommands(PersonalCommandCase):
             self.assertIn("队员由配队编号确定", await self.cmd("队伍材料 1 其他人"))
             self.assertIn("过期", await self.cmd("库存 1=5"))
 
+    async def test_team_plan_saves_exact_members_and_outlives_the_team_page(self):
+        path = await self.open_team()
+        self.seed("佩丽卡", "小刻", factor=10)
+        self.assertIn("折金票　需 126", await self.cmd("队伍材料 1 精英化 1-3 2-4"))
+        self.assertIn("已保存", await self.cmd("保存计划 升阶"))
+        await self.cmd("库存 1=120")
+        await self.cmd("清空角色 全部")
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data.pop("teams")
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertIn("过期", await self.cmd("队伍材料 1"))
+        with patch.object(AtlasIndex, "lineups", side_effect=AssertionError):
+            text = await self.cmd("计划 升阶 缺口")
+            self.assertIn("小刻 1→3 阶、佩丽卡 2→4 阶", text)
+            self.assertIn("有 120　缺 6", text)
+
     async def test_scoped_old_page_and_invalid_command_cannot_be_reused(self):
         await self.open_team()
         for sender, group in (("other", "g"), ("p", "other"), ("", "g"), ("p", "")):

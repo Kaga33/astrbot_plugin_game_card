@@ -201,7 +201,7 @@ async def _test():
     queue = asyncio.Queue()
     astrbot_config["provider_settings"]["enable"] = False
     astrbot_config["admins_id"] = ["bot-admin"]
-    astrbot_config["platform_settings"]["rate_limit"]["count"] = 70
+    astrbot_config["platform_settings"]["rate_limit"]["count"] = 90
     providers = SimpleNamespace(llm_tools=FunctionToolManager(), get_using_provider=lambda **kw: None,
                                 get_using_provider_async=AsyncMock(return_value=None))
     ctx = Context(queue, astrbot_config, db_helper, providers,
@@ -334,6 +334,10 @@ async def _test():
         assert isinstance(deficit, Plain) and "2,170,000" in deficit.text and "测试材料" not in deficit.text
         other = await command("b", "/card 库存 鸣潮", "on_card_direct_query")
         assert isinstance(other, Plain) and "暂无" in other.text
+        target = await command("a", "/card 保存计划 主队", "on_card_direct_query")
+        assert isinstance(target, Plain) and "已保存" in target.text
+        other = await command("b", "/card 我的计划", "on_card_direct_query")
+        assert isinstance(other, Plain) and "暂无" in other.text
         assert await patrol() == 1
         assert "已发送 1" in await subscriptions("a")
         assert "待发送 1" in await subscriptions("b", "/card   subs")
@@ -351,6 +355,12 @@ async def _test():
         assert isinstance(expired, Plain) and "过期" in expired.text
         stored = await command("a", "/一图流 库存 鸣潮", "cmd_yituliu_alias")
         assert isinstance(stored, Plain) and "30,000" in stored.text
+        targets = await command("a", "/一图流 我的计划 鸣潮", "cmd_yituliu_alias")
+        assert isinstance(targets, Plain) and "主队" in targets.text and SAMPLE in targets.text
+        reopened = await command("a", "/card 计划 主队 缺口", "on_card_direct_query")
+        assert isinstance(reopened, Plain) and "2,170,000" in reopened.text and "测试材料" not in reopened.text
+        deleted = await command("a", "/card 删除计划 主队", "on_card_direct_query")
+        assert isinstance(deleted, Plain) and "已删除" in deleted.text
         material = await command("a", f"/card 材料 鸣潮 {SAMPLE} 突破 2-4", "on_card_direct_query")
         assert isinstance(material, Plain) and "35,000" in material.text and "缺 5,000" in material.text
         with patch.object(import_module(f"data.plugins.{NAME}.main"), "render_materials",
@@ -374,6 +384,13 @@ async def _test():
             bulk.assert_not_called()
         reply = await command("a", "/card 我的配队 鸣潮", "on_card_direct_query")
         assert isinstance(reply, Plain) and "已登记 1 位" in reply.text and "缺 队员甲、队员乙" in reply.text
+        assert "/card 队伍材料 1" in reply.text
+        full = await command("a", "/card 队伍材料 1", "on_card_direct_query")
+        assert isinstance(full, Plain) and "队员甲" in full.text and "队员乙" in full.text and "未合并" in full.text
+        only = await command("a", "/card 队伍材料 1 已登记 突破 2-4", "on_card_direct_query")
+        assert isinstance(only, Plain) and "需 35,000" in only.text
+        other = await command("b", "/card 队伍材料 1", "on_card_direct_query")
+        assert isinstance(other, Plain) and "过期" in other.text
         # 本地宿主禁用浏览器进程。这一步用随包图片单独验证内存发送和指令路由。
         with patch.object(import_module(f"data.plugins.{NAME}.main"), "render_lineups",
                           return_value=expected) as rendered:
@@ -381,8 +398,23 @@ async def _test():
             rendered.assert_called_once()
             assert isinstance(reply, Image)
             await assert_original_image(reply)
+        folder = plugin.paths.for_game(GAME).chars_dir
+        costs = json.loads((folder / f"{SAMPLE}.json").read_text(encoding="utf-8"))["materials"]
+        for name in ("队员甲", "队员乙"):
+            doc = {"meta": {"game_id": GAME}, "character": {"name": name}, "materials": costs}
+            (folder / f"{name}.json").write_text(json.dumps(doc), encoding="utf-8")
+        team = await command("a", "/一图流 队伍材料 01 突破 2-4 1-2 3-5", "cmd_yituliu_alias")
+        assert isinstance(team, Plain) and "需 105,000" in team.text and "队员乙 3→5 阶" in team.text
+        stored = await command("a", "/card 保存计划 全队", "on_card_direct_query")
+        assert isinstance(stored, Plain) and "已保存" in stored.text
         cleared = await command("a", "/card 清空角色 鸣潮", "on_card_direct_query")
         assert isinstance(cleared, Plain) and "已清除 1 条" in cleared.text
+        reopened = await command("a", "/card 计划 全队", "on_card_direct_query")
+        assert isinstance(reopened, Plain) and "需 105,000" in reopened.text
+        cleared = await command("a", "/card 清空计划 全部", "on_card_direct_query")
+        assert isinstance(cleared, Plain) and "共 1 个" in cleared.text
+        for name in ("队员甲", "队员乙"):
+            (folder / f"{name}.json").unlink()
         removed = await command("a", "/card 我的角色", "on_card_direct_query")
         assert isinstance(removed, Plain) and SAMPLE not in removed.text
         await query_cards()

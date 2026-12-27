@@ -9,7 +9,15 @@ from dataclasses import dataclass, replace
 
 from .aliases import MultiGameAliasResolver, normalize_key, safe_filename
 from .card_transaction import card_guard
-from .material_steps import GROUPS, Amounts, Group, incomplete_groups, valid_count, valid_label, verified_groups
+from .material_steps import (
+    GROUPS,
+    Amounts,
+    Group,
+    incomplete_groups,
+    valid_count,
+    valid_label,
+    verified_groups,
+)
 from .paths import RuntimePaths, resolved_runtime_path
 from .quality import has_profile_mismatch
 from .registry import resolve_game_id
@@ -60,6 +68,16 @@ class MaterialQuery:
         unit = "级" if select(self).groups[0].start == 1 else "阶"
         return tuple((name, f"{lo}→{hi} {unit}")
                      for name, (lo, hi) in zip(self.names, self.individual, strict=True))
+
+    def target(self) -> MaterialQuery:
+        """保存养成目标时去掉临时显示选项。"""
+        return replace(self, picture=False, deficit=False, page=1)
+
+    def describe(self, label: str = "") -> str:
+        label = label or select(self).label
+        if self.individual:
+            return label + " · " + "、".join(f"{n} {goal}" for n, goal in self.goals)
+        return "、".join(self.names) + " · " + label
 
     def command(self, game: str, *, page: int | None = None) -> str:
         interval = " ".join(f"{lo}-{hi}" for lo, hi in self.ranges)
@@ -244,6 +262,7 @@ class MaterialPlan:
     note: str
     warnings: tuple[str, ...]
     items: tuple[Material, ...]
+    saved_name: str = ""
 
     @property
     def visible(self) -> tuple[Material, ...]:
@@ -264,9 +283,7 @@ class MaterialPlan:
 
     @property
     def title(self) -> str:
-        if self.query.individual:
-            return self.label + " · " + "、".join(f"{n} {goal}" for n, goal in self.query.goals)
-        return "、".join(self.query.names) + " · " + self.label
+        return self.query.describe(self.label)
 
     @property
     def registration(self) -> str:
@@ -279,6 +296,8 @@ class MaterialPlan:
 
     def text(self, *, interactive: bool = True) -> str:
         heading = "材料缺口" if self.query.deficit else "材料清单"
+        if self.saved_name:
+            heading += f" · {self.saved_name}"
         lines = [f"{self.game} · {heading}｜{self.query.page}/{self.pages}", self.title, self.note]
         lines.extend(self.warnings)
         if self.query.page > self.pages:
@@ -298,6 +317,8 @@ class MaterialPlan:
             lines.append(f"{i:02} {row.name}　需 {row.amount_text}{stock}")
         if interactive:
             lines.append(f"2 分钟内按本页编号登记 {self.registration}，再发 /card 缺口")
+            if not self.saved_name:
+                lines.append("保留目标供下次重算 /card 保存计划 主队")
             if self.navigation:
                 lines.append(self.navigation)
         return "\n".join(lines)
@@ -441,6 +462,7 @@ class MaterialMenu:
     query: MaterialQuery
     snapshots: tuple[SyncSnapshot, ...]
     names: tuple[str, ...]
+    saved_name: str = ""
 
     def current(self, adapter, paths: RuntimePaths) -> bool:
         if adapter.game_id != self.query.game_id or len(self.snapshots) != len(self.query.names):

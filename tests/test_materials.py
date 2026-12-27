@@ -18,7 +18,12 @@ from core.inventory import InventoryStore, inventory_text, parse_updates
 from core.material_steps import GROUPS
 from core.material_view import material_html, render_materials
 from core.materials import (
-    MaterialError, MaterialQuery, build_plan, parse_query, read_plan, select,
+    MaterialError,
+    MaterialQuery,
+    build_plan,
+    parse_query,
+    read_plan,
+    select,
 )
 
 WW = "wuthering_waves"

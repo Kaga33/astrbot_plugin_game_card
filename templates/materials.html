@@ -49,7 +49,7 @@ footer{margin-top:22px}
 <main id="card-root">
 <header>
 <img src="{{ icon }}">
-<div><div class="game">{{ plan.game }} · 角色养成</div>
+<div><div class="game">{{ plan.game }} · {{ '计划「' ~ plan.saved_name ~ '」' if plan.saved_name else '角色养成' }}</div>
 <h1>{{ '材料缺口' if plan.query.deficit else '材料清单' }}</h1></div>
 <div class="progress">已备齐 <b>{{ plan.ready }}/{{ plan.items|length }}</b> 种
 <div class="bar"><span style="width:{{ 100 * plan.ready / (plan.items|length) }}%"></span></div></div>
@@ -86,7 +86,7 @@ footer{margin-top:22px}
 <p>2 分钟内按本页编号登记当前库存　<span class="cmd">{{ plan.registration }}</span></p>
 {% endif %}
 <div class="bottom">
-<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}　{{ plan.navigation }}</span>
+<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}　{{ plan.navigation }}{% if not plan.saved_name %}　/card 保存计划 主队{% endif %}</span>
 <span class="page">第 {{ plan.query.page }} / {{ plan.pages }} 页</span>
 </div>
 </footer>

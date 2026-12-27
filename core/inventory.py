@@ -57,23 +57,6 @@ class InventoryStore(UserRecords[Inventory]):
                 self._save(path, data)
             return changed
 
-    def clear(self, scope: Scope, game: str | None) -> int:
-        path = self._path(scope)
-        if game is not None:
-            checked_game_id(game)
-        if not path.exists():
-            return 0
-        with file_lock(self.folder / ".lock"):
-            data = self._read(path)
-            if game is None:
-                removed = sum(len(group) for group in data.values())
-                data.clear()
-            else:
-                removed = len(data.pop(game, {}))
-            if removed:
-                self._save(path, data)
-            return removed
-
 
 def _amount(raw: str) -> int:
     """接受分组数字和精确到个位的万单位写法。全程按十进制整数换算。"""

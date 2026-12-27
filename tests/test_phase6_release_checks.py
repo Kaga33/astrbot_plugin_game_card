@@ -16,7 +16,8 @@ from core import discover_adapters, get_project_version
 from core.paths import ROOT_DIR
 
 
-_RUNTIME_AT_ROOT = ("chars", "cards", "kb_docs", "output", "help_cache", "games", "rosters", "inventories")
+_RUNTIME_AT_ROOT = ("chars", "cards", "kb_docs", "output", "help_cache", "games", "rosters", "inventories",
+                    "material_plans")
 
 
 def _local_only(path: Path) -> bool:
@@ -124,7 +125,7 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             root = Path(tmp)
             kept = {"core/new.py", "data/guides/test/资料.json", "tests/new_test.py"}
             excluded = {"rosters/member.json", "inventories/member.json", "data/plugin_data/plugin/chars/角色.json",
-                        "data/chars/旧档案.json", "chars/旧档案.json",
+                        "material_plans/member.json", "data/chars/旧档案.json", "chars/旧档案.json",
                         "assets/shared/test.py", ".venv/Lib/dependency.py", "data/cmd_config.json"}
             for name in kept | excluded:
                 path = root / name
