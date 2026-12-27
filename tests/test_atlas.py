@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from core import CatalogEntry, RuntimePaths, get_adapter
-from core.atlas import AtlasIndex, AtlasQuery, Entry, PAGE_SIZE, catalog_rows
+from core.atlas import PAGE_SIZE, AtlasIndex, AtlasQuery, catalog_rows
 from core.atlas_view import _avatar, _online_avatar, _thumbnail, atlas_html
 from core.choices import Choice, Menu, Menus
 from core.paths import GAME_ICONS_DIR

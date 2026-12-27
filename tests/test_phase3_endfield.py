@@ -22,7 +22,6 @@ from core.games.endfield.sources import (
     _resolve_weapon_zh,
     assemble_endfield_character,
     build_endfield_dictionaries,
-    build_endfield_kb_markdown,
     clean_wikitext_markup,
     fetch_bwiki_dictionaries,
     load_i18n_terms,
