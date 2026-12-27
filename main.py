@@ -34,6 +34,7 @@ try:
     from .core.subscriptions import MAX_PUSH_FAILURES
     from .core.sync_result import SyncSnapshot
     from .core.aliases import MatchResult
+    from .core.quick_card import parse_mode, quick_html, render_quick, summarize
     from .core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from .core import (
         DEFAULT_GAME_ID,
@@ -74,6 +75,7 @@ except ImportError:
     from core.subscriptions import MAX_PUSH_FAILURES
     from core.sync_result import SyncSnapshot
     from core.aliases import MatchResult
+    from core.quick_card import parse_mode, quick_html, render_quick, summarize
     from core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from core import (
         DEFAULT_GAME_ID,
@@ -1358,13 +1360,17 @@ class GameCardPlugin(Star):
         ):
             yield res
 
-    def _choice_text(self, query, hits, ambiguous):
+    def _choice_text(self, query, hits, ambiguous, *, mode="", exclude="", heading="") -> str:
         names = self._adapter_display_map()
         options = [(gid, name) for gid, name, *_ in hits]
         options.extend((gid, name) for gid, group in ambiguous.items() for name in group)
         title = "多个游戏中均有匹配" if len({g for g, _ in options}) > 1 else "匹配到多个相似角色"
-        lines = [f"「{query}」{title}，请发送完整指令："]
-        lines.extend(f"/card {names.get(g, g)} {name}" for g, name in options[:8])
+        lines = [heading or f"「{query}」{title}，请发送完整指令："]
+        suffix = f" {mode}" if mode else ""
+        prefix = ""
+        if exclude:
+            prefix, suffix = "配队 ", f" 缺{exclude}"
+        lines.extend(f"/card {prefix}{names.get(g, g)} {name}{suffix}" for g, name in options[:8])
         if len(options) > 8:
             lines.append(f"共 {len(options)} 项，请补充更完整的角色名。")
         return "\n".join(lines)
@@ -1389,10 +1395,66 @@ class GameCardPlugin(Star):
         ambiguous = {g: r.ambiguous for g, r in selected if r.ambiguous}
         return hits, ambiguous, unavailable
 
+    async def _quick_reply(self, event, mode: str, query: str):
+        """速查仅查本地，沿用完整卡的身份校验、延期门控和歧义规则。"""
+        event.stop_event()
+        exclude = ""
+        if mode == "配队" and " 缺" in query:
+            query, exclude = (v.strip() for v in query.rsplit(" 缺", 1))
+            if not exclude:
+                return event.plain_result("请写明缺少的队员，例如 /card 配队 妮夏 缺早雾")
+        parts = query.split(None, 1)
+        if not parts:
+            return event.plain_result("请提供角色名，例如 /card status 异环 妮夏 或 /card 妮夏 简")
+        gid = resolve_game_id(parts[0], adapters=self.adapters)
+        if gid and len(parts) == 1:
+            return event.plain_result("请在游戏名后填写角色名。")
+        name = parts[1] if gid else query
+        hits, amb = self.multi_resolver.resolve_any_game_detailed(
+            name, self.paths, enabled_games=[gid] if gid else self.enabled_games,
+            include_json=True, allow_substring=True,
+        )
+        if amb or len(hits) > 1:
+            return event.plain_result(self._choice_text(name, hits, amb, mode=mode, exclude=exclude))
+        if not hits:
+            if gid and gid not in self.enabled_games:
+                return event.plain_result("该游戏未启用，且没有本地资料。")
+            return event.plain_result(f"本地暂无资料，请先查完整卡：/card {query}")
+        gid, canonical, _ = hits[0]
+        adapter = self._get_adapter(gid)
+        adapter.check_card_delivery(canonical, self.paths)
+        gp = self.paths.for_game(gid)
+        snapshot, data = await asyncio.to_thread(SyncSnapshot.read, gp, canonical)
+        retry = f"请先查完整卡：/card {adapter.display_name} {canonical}"
+        if not data:
+            return event.plain_result("本地档案缺失或身份不符，" + retry)
+        if exclude:
+            exclude = self.multi_resolver.resolve_name(gid, exclude)
+        try:
+            summary = summarize(adapter, data, mode, exclude)
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+            return event.plain_result("本地资料格式异常，" + retry)
+        png = None
+        if mode == "简" and summary.state not in ("仅有姓名索引", "待复核"):
+            try:
+                async with self._render_lock:
+                    html = quick_html(summary, gid)
+                    png = await asyncio.to_thread(render_quick, html, self.paths.help_cache_dir / "quick")
+            except Exception as exc:
+                logger.warning(f"[game_card] 速查图渲染失败，返回文字：{type(exc).__name__}")
+        if png and (await asyncio.to_thread(SyncSnapshot.read, gp, canonical))[0] != snapshot:
+            return event.plain_result("资料已更新，请重新查询速查卡。")
+        adapter.check_card_delivery(canonical, self.paths)
+        return event.image_result(str(png)) if png else event.plain_result(summary.text())
+
     @_handle_card_errors
     async def _handle_card_query(self, event: AstrMessageEvent, raw_query: str) -> Any:
         """统一处理 /card <游戏> <角色>、/card <角色> 与 /一图流 查图请求。"""
         query = str(raw_query or "").strip()
+        mode, short_query = parse_mode(query)
+        if mode:
+            yield await self._quick_reply(event, mode, short_query)
+            return
         if not query:
             async for res in self._reply_help(event, ""):
                 yield res
@@ -1448,10 +1510,7 @@ class GameCardPlugin(Star):
                 event.stop_event()
                 games = self._format_games_label(unavailable)
                 hint = f"《{games}》目录暂时不可用，无法确认唯一结果，请指定游戏或稍后重试。"
-                if catalog_hits or catalog_amb:
-                    options = self._choice_text(query, catalog_hits, catalog_amb).splitlines()[1:]
-                    hint += "\n" + "\n".join(options)
-                yield event.plain_result(hint)
+                yield event.plain_result(self._choice_text(query, catalog_hits, catalog_amb, heading=hint))
                 return
             if len(catalog_hits) == 1 and not catalog_amb:
                 hit_gid, hit_name = catalog_hits[0]

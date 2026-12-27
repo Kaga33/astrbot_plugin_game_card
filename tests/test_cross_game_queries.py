@@ -41,14 +41,20 @@ class CrossGameQueries(unittest.IsolatedAsyncioTestCase):
         for name in ("绝区零 星河甲", "异环 星河乙", "异环 星河丙"):
             self.assertIn("/card " + name, text)
         self.assertFalse(self.plugin.multi_resolver.resolve_any_game("星河", self.plugin.paths))
+        _, prompt = await self.query("星河 简")
+        self.assertIn("/card 异环 星河乙 简", prompt)
+        _, prompt = await self.query("配队 星河 缺早雾")
+        self.assertIn("/card 配队 绝区零 星河甲 缺早雾", prompt)
         self.add("zzz", "星河")
         self.assertEqual((await self.query())[0], "image")
 
     async def test_catalog_mixed_ambiguity_and_exact_priority(self):
         def probe(gid, *names):
             adapter = self.plugin._get_adapter(gid)
-            self.enterContext(patch.object(adapter, "probe_catalog_for_runtime",
-                               return_value=[CatalogEntry(str(i), n) for i, n in enumerate(names)]))
+            mocked = patch.object(adapter, "probe_catalog_for_runtime",
+                                  return_value=[CatalogEntry(str(i), n) for i, n in enumerate(names)])
+            mocked.start()
+            self.addCleanup(mocked.stop)
         probe("zzz", "星河甲")
         probe("nte", "星河乙", "星河丙")
         kind, text = await self.query()

@@ -158,6 +158,10 @@ def _build_command_groups() -> list[dict[str, Any]]:
                     "desc": "精确按游戏查图（等价 /一图流）；省略游戏前缀时按全局唯一匹配直出。",
                 },
                 {
+                    "usage": "/card <角色> 简",
+                    "desc": "本地速查，末尾可换为文字、状态、配装、配队或手法。筛选示例：/card 配队 妮夏 缺早雾",
+                },
+                {
                     "usage": "/card help [text]",
                     "desc": "渲染暗色工业风 Help 图文卡片；追加 text 参数输出纯文本帮助。",
                 },
@@ -398,12 +402,15 @@ def render_help_html_file_to_png(
     output_png: Path | str,
 ) -> tuple[int, int]:
     """使用 Playwright Chromium 将已生成的 Help HTML 文件渲染为 2x 高清 PNG 并动态扩展视口防截断。"""
-    from playwright.sync_api import sync_playwright
-
     src_html = Path(html_path).resolve()
-    target_png = Path(output_png)
     if not src_html.is_file():
         raise FileNotFoundError(f"Help HTML 文件不存在: {src_html}")
+    return render_panel(src_html, Path(output_png))
+
+
+def render_panel(source: Path | str, target_png: Path) -> tuple[int, int]:
+    """文件型帮助页保留相对路径，内联速查页不读取外部资源。"""
+    from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -413,7 +420,10 @@ def render_help_html_file_to_png(
                 device_scale_factor=2,
                 offline=True,
             )
-            page.goto(src_html.as_uri(), wait_until="networkidle")
+            if isinstance(source, Path):
+                page.goto(source.as_uri(), wait_until="networkidle")
+            else:
+                page.set_content(source, wait_until="load")
             page.evaluate("() => document.fonts.ready")
             page.evaluate(
                 """() => Promise.all(
