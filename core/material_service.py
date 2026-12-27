@@ -266,11 +266,11 @@ class MaterialService:
             query = replace(query, page=plan.pages)
             plan = replace(plan, query=query)
             sheet = replace(sheet, query=query, rows=plan.rows)
-        if query.page > plan.pages:
-            raise MaterialError(f"清单共 {plan.pages} 页，请使用 " + query.command(plan.game, page=plan.pages))
         if saved_name:
             plan = replace(plan, saved_name=saved_name, trial=original is not None)
             sheet = replace(sheet, saved_name=saved_name, original=original)
+        if query.page > plan.pages:
+            raise MaterialError(f"清单共 {plan.pages} 页，请使用 " + plan.last_page_command)
         if not all(scope):
             await self._validate(scope, sheet)
             return plan.text(interactive=False)

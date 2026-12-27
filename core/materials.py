@@ -52,6 +52,10 @@ class MaterialAmbiguity(MaterialError):
         self.candidates = candidates
 
 
+def _view_flags(picture: bool, deficit: bool, page: int) -> tuple[str, ...]:
+    return ("缺口" if deficit else "", "图片" if picture else "", f"第{page}页" if page > 1 else "")
+
+
 @dataclass(frozen=True)
 class MaterialQuery:
     game_id: str
@@ -87,12 +91,13 @@ class MaterialQuery:
             return label + " · " + "、".join(f"{n} {goal}" for n, goal in self.goals)
         return "、".join(self.names) + " · " + label
 
-    def command(self, game: str, *, page: int | None = None) -> str:
+    def command(self, game: str, *, page: int | None = None, saved_name: str = "", trial: bool = False) -> str:
         interval = " ".join(f"{lo}-{hi}" for lo, hi in self.ranges)
-        number = self.page if page is None else page
-        return " ".join(filter(None, ("/card 材料", game, *self.names, self.group, self.slot, interval,
-                                      "缺口" if self.deficit else "", "图片" if self.picture else "",
-                                      f"第{number}页" if number > 1 else "")))
+        flags = _view_flags(self.picture, self.deficit, self.page if page is None else page)
+        if saved_name and not trial:
+            return " ".join(filter(None, ("/card 计划", saved_name, *flags)))
+        prefix = ("/card 试算", saved_name) if saved_name else ("/card 材料", game, *self.names)
+        return " ".join(filter(None, (*prefix, self.group, self.slot, interval, *flags)))
 
 
 @dataclass(frozen=True)
@@ -133,9 +138,8 @@ class CombinedQuery:
         return "\n".join([label, *(f"「{title}」{target.describe()}" for title, target in self.sources)])
 
     def command(self, game: str, *, page: int | None = None) -> str:
-        number = self.page if page is None else page
-        return " ".join(filter(None, ("/card 合算", "、".join(self.titles), "缺口" if self.deficit else "",
-                                      "图片" if self.picture else "", f"第{number}页" if number > 1 else "")))
+        flags = _view_flags(self.picture, self.deficit, self.page if page is None else page)
+        return " ".join(filter(None, ("/card 合算", "、".join(self.titles), *flags)))
 
 
 def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
@@ -396,6 +400,12 @@ class MaterialPlan:
         return "　".join(cmd for cmd, ok in (("/card 上一页", self.query.page > 1),
                                             ("/card 下一页", self.query.page < self.pages)) if ok)
 
+    @property
+    def last_page_command(self) -> str:
+        if isinstance(self.query, CombinedQuery):
+            return self.query.command(self.game, page=self.pages)
+        return self.query.command(self.game, page=self.pages, saved_name=self.saved_name, trial=self.trial)
+
     def text(self, *, interactive: bool = True) -> str:
         heading = "材料缺口" if self.query.deficit else "材料清单"
         if self.saved_name:
@@ -405,7 +415,7 @@ class MaterialPlan:
         lines = [f"{self.game} · {heading}｜{self.query.page}/{self.pages}", self.title, self.note]
         lines.extend(self.warnings)
         if self.query.page > self.pages:
-            lines.append("页码超出范围，请使用 " + self.query.command(self.game, page=self.pages))
+            lines.append("页码超出范围，请使用 " + self.last_page_command)
             return "\n".join(lines)
         if interactive:
             lines.append(f"已备齐 {self.ready}/{len(self.items)} 种 · 仅对照登记库存")

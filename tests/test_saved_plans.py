@@ -329,6 +329,18 @@ class PlanCommands(PersonalCommandCase):
             self.assertIn("没有", await self.cmd("明细 1"))
             self.assertIn("没有", await self.cmd("库存 1=9"))
 
+    async def test_invalid_page_suggests_the_same_saved_or_trial_view(self):
+        self.seed()
+        await self.cmd("材料 ww 长离 安娜 突破 1-2")
+        await self.cmd("保存计划 队伍")
+        result = await self.cmd("计划 队伍 图片 第3页 缺口")
+        self.assertTrue(result.endswith("/card 计划 队伍 缺口 图片"), result)
+        result = await self.cmd("试算 队伍 1-3 2-5 缺口 第9页")
+        self.assertTrue(result.endswith("/card 试算 队伍 突破 1-3 2-5 缺口"), result)
+        retry = result.split("/card ")[1]
+        self.assertIn("试算未保存", await self.cmd(retry))
+        self.assertIn("1 → 2 阶", await self.cmd("计划 队伍"))
+
     async def test_no_retarget_when_a_member_disappears_or_is_held(self):
         path = self.seed()
         await self.cmd("材料 ww 长离 安娜")
