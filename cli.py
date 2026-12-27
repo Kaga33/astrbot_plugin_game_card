@@ -9,6 +9,7 @@
   python cli.py --game endfield --probe    # 阶段一：纯 HTTP 轻量探测角色目录
   python cli.py --game zzz --sync --limit 2
   python cli.py --game ww --materials 安娜 长离 突破 2-4
+  python cli.py --game ww --materials 安娜 长离 突破 2-4 3-5
   python cli.py --list --game zzz          # 列出指定游戏本地已生成的角色与卡片
   python cli.py --export-help-html help.html
   python cli.py --render-help-png          # 生成 1800px 宽暗色工业风 Help 卡片
@@ -55,7 +56,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--materials",
         nargs="+",
         metavar="条件",
-        help="按本地档案合计材料，最多四人。例：--game ww --materials 安娜 长离 突破 2-4",
+        help="按本地档案合计材料，最多四人。区间可共用或每人一个。例：--game ww --materials 安娜 长离 突破 2-4 3-5",
     )
     parser.add_argument(
         "--probe",

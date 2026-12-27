@@ -5,6 +5,7 @@ import io
 import json
 import tempfile
 import unittest
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
@@ -14,6 +15,7 @@ from unittest.mock import patch
 from cli import main
 from core import RuntimePaths, discover_adapters, get_adapter
 from core.inventory import InventoryStore, inventory_text, parse_updates
+from core.material_steps import GROUPS
 from core.material_view import material_html, render_materials
 from core.materials import (
     MaterialError, MaterialQuery, build_plan, parse_query, read_plan, select,
@@ -79,6 +81,66 @@ class PlanTests(unittest.TestCase):
         self.assertNotIn("2=5", deficit.text())
         self.assertNotIn("素材", deficit.text())
         self.assertEqual(stock["贝币"], 300)
+
+    def test_per_member_ranges_match_independent_plans_and_deduct_stock_once(self):
+        q = query("ww 长离、安娜 突破 0到2 2→5 缺口 图片")
+        self.assertEqual(q.individual, ((0, 2), (2, 5)))
+        self.assertEqual(query(q.command("鸣潮").removeprefix("/card 材料 ")), q)
+        cards = [profile(), profile("安娜")]
+        result = build_plan(q, "鸣潮", cards, {"贝币": 4, "素材": 5})
+        self.assertEqual([(r.name, r.need, r.missing) for r in result.rows], [("贝币", 31, 27)])
+        self.assertIn("长离 0→2 阶、安娜 2→5 阶", result.text())
+        self.assertEqual(result.ready, 1)
+        for i, card in enumerate(cards):
+            with self.subTest(i=i):
+                legacy = deepcopy(cards)
+                legacy[i]["materials"].pop("steps")
+                with self.assertRaisesRegex(MaterialError, q.names[i]):
+                    build_plan(q, "鸣潮", legacy)
+        self.assertIn("级", query("鸣潮 甲 乙 技能 1-3 8-10").goals[0][1])
+        self.assertIn("阶", query("终末地 甲 乙 战技 专精 0-1 2-3").goals[1][1])
+
+    def test_per_member_rejects_wrong_quantity_or_one_invalid_range(self):
+        for args in ("鸣潮 甲 乙 丙 突破 1-3 1-4", "鸣潮 甲 乙 突破 0-1 1-2 2-3",
+                     "鸣潮 甲 乙 技能 1-3 0-5", "终末地 甲 乙 专精 0-1 2-4",
+                     "绝区零 甲 乙 主动技能 1-3 1-2", "鸣潮 甲 乙 0-3 2-6"):
+            with self.subTest(args=args), self.assertRaises(MaterialError):
+                select(query(args))
+        with self.assertRaisesRegex(MaterialError, "安娜"):
+            select(query("鸣潮 长离 安娜 突破 2-4 3-7"))
+        with self.assertRaises(MaterialError):
+            select(replace(query("鸣潮 长离 安娜 突破 2-4 3-6"), interval=(0, 4)))
+        with self.assertRaises(MaterialError):
+            parse_query("长离 突破 2-4", [], game_id=WW, fixed_names=("安娜",))
+
+    def test_all_four_games_match_sums_from_separate_intervals_and_slots(self):
+        names = ("甲", "乙", "丙", "丁")
+        for gid, groups in GROUPS.items():
+            for group in groups:
+                if not group.end:
+                    continue
+                goals = ((group.start, group.end), (group.start, group.start + 1),
+                         (group.end - 1, group.end), (group.start + 1, group.end))
+                cards = []
+                for i, name in enumerate(names):
+                    rows = {key: [{"通用": j + 1, name: i + 2} for j in range(group.start, group.end)]
+                            for key in group.slots}
+                    rows.update({key: [{"额外": 23}] for key in group.extras})
+                    sums = sum((Counter(row) for levels in rows.values() for row in levels), Counter())
+                    cards.append({"character": {"name": name}, "meta": {"game_id": gid},
+                                  "materials": {"steps": {group.key: rows}, group.key: [
+                                      {"name": k, "count": v} for k, v in sums.items()]}})
+                for slot in ("", *group.slots) if len(group.slots) > 1 else ("",):
+                    with self.subTest(game=gid, group=group.title, slot=slot):
+                        combined = MaterialQuery(gid, names, group.title, slot, individual=goals)
+                        result = build_plan(combined, gid, cards, {"通用": 1})
+                        expected = Counter()
+                        for name, goal, card in zip(names, goals, cards, strict=True):
+                            single = MaterialQuery(gid, (name,), group.title, slot, goal)
+                            expected.update({r.name: r.need for r in build_plan(single, gid, [card]).items})
+                        self.assertNotIn("额外", expected)
+                        self.assertEqual({r.name: r.need for r in result.items}, dict(expected))
+                        self.assertEqual(sum(r.missing for r in result.items), sum(expected.values()) - 1)
 
     def test_duplicate_or_missing_roles_and_wrong_identity_stop_whole_batch(self):
         q = query("鸣潮 长离 安娜")
@@ -264,6 +326,7 @@ class LocalRecords(unittest.TestCase):
 
     def test_cli_reports_all_pages_without_reading_inventory_or_fetching(self):
         store_card(self.paths, profile(extra=13))
+        store_card(self.paths, profile("安娜"))
         self.store.set_amounts(self.scope, WW, {"贝币": 100000})
         args = ["--game", "ww", "--data-dir", str(self.paths.data_dir), "--materials", "长离"]
         with patch("core.inventory.InventoryStore.read", side_effect=AssertionError), \
@@ -275,5 +338,8 @@ class LocalRecords(unittest.TestCase):
             self.assertNotIn("100,000", out.getvalue())
             self.assertEqual(main(args + ["突破", "2-4"]), 0)
             self.assertIn("需 12", out.getvalue())
+            self.assertEqual(main(args + ["安娜", "突破", "2-4", "3-5"]), 0)
+            self.assertIn("需 36", out.getvalue())
+            self.assertIn("长离 2→4 阶、安娜 3→5 阶", out.getvalue())
             for invalid in ["--force", "图片", "缺口", "--sync", "--probe"]:
                 self.assertEqual(main(args + [invalid]), 1)

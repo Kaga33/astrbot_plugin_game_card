@@ -16,6 +16,9 @@ h1{font-size:40px;line-height:1.38;font-weight:700}
 .bar span{display:block;height:100%;background:#89ddc2;border-radius:6px}
 .info{margin:26px 0 15px;display:flex;align-items:baseline;justify-content:space-between;gap:14px}
 .names{font-size:31px;font-weight:700;text-wrap:balance}
+.goals{display:flex;flex-wrap:wrap;gap:10px 20px;min-width:0}
+.goal{display:flex;align-items:baseline;gap:10px;min-width:0;font-size:28px;font-weight:700}
+.goal b{font-size:23px;color:#a2deed;white-space:nowrap;font-variant-numeric:tabular-nums}
 .purpose{flex-shrink:0;font-size:25px;color:#9bd9ee}
 .note,footer{font-size:20px;color:#bccddd}
 .warn{margin-top:15px;font-size:20px;color:#f8cb8f;line-height:1.55}
@@ -51,7 +54,15 @@ footer{margin-top:22px}
 <div class="progress">已备齐 <b>{{ plan.ready }}/{{ plan.items|length }}</b> 种
 <div class="bar"><span style="width:{{ 100 * plan.ready / (plan.items|length) }}%"></span></div></div>
 </header>
-<div class="info"><div class="names">{{ plan.query.names|join('、') }}</div><div class="purpose">{{ plan.label }}</div></div>
+<div class="info">
+{% if plan.query.individual %}
+<div class="goals">
+{% for name, goal in plan.query.goals %}<div class="goal"><span>{{ name }}</span><b>{{ goal }}</b></div>{% endfor %}
+</div>
+{% else %}
+<div class="names">{{ plan.query.names|join('、') }}</div>
+{% endif %}
+<div class="purpose">{{ plan.label }}</div></div>
 <p class="note">{{ plan.note }}</p>
 {% if plan.warnings %}<p class="warn">{{ plan.warnings|join(' ') }}</p>{% endif %}
 <section>

@@ -21,7 +21,8 @@ MAX_CHARACTERS = 4
 _GROUP_NAMES = {g.title for groups in GROUPS.values() for g in groups}
 _SLOTS = {s for groups in GROUPS.values() for g in groups for s in g.slots + g.extras} - _GROUP_NAMES
 _HELP = ("发送 /card 材料 异环 妮夏 查看合计，或 /card 材料 鸣潮 长离 突破 2-4 查区间。\n"
-         "可加 图片、缺口 或 第2页。同款游戏最多合并 4 名角色。")
+         "同款游戏最多合并 4 名角色。进度不同时按顺序写区间，例如 /card 材料 鸣潮 安娜 长离 突破 2-4 3-5。\n"
+         "可加 图片、缺口 或 第2页。")
 
 
 class MaterialError(Exception):
@@ -45,16 +46,31 @@ class MaterialQuery:
     picture: bool = False
     deficit: bool = False
     page: int = 1
+    individual: tuple[tuple[int, int], ...] = ()
+
+    @property
+    def ranges(self) -> tuple[tuple[int, int], ...]:
+        """空表示整组，一个表示全员共用，多个与角色一一对应。"""
+        return self.individual or ((self.interval,) if self.interval else ())
+
+    @property
+    def goals(self) -> tuple[tuple[str, str], ...]:
+        if not self.individual:
+            return ()
+        unit = "级" if select(self).groups[0].start == 1 else "阶"
+        return tuple((name, f"{lo}→{hi} {unit}")
+                     for name, (lo, hi) in zip(self.names, self.individual, strict=True))
 
     def command(self, game: str, *, page: int | None = None) -> str:
-        interval = f"{self.interval[0]}-{self.interval[1]}" if self.interval else ""
+        interval = " ".join(f"{lo}-{hi}" for lo, hi in self.ranges)
         number = self.page if page is None else page
         return " ".join(filter(None, ("/card 材料", game, *self.names, self.group, self.slot, interval,
                                       "缺口" if self.deficit else "", "图片" if self.picture else "",
                                       f"第{number}页" if number > 1 else "")))
 
 
-def parse_query(args: str, adapters: Sequence, *, game_id: str = "") -> MaterialQuery:
+def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
+                fixed_names: tuple[str, ...] = ()) -> MaterialQuery:
     if len(args) > 512:
         raise MaterialError("输入过长，请一次查询 1 至 4 名角色。")
     tokens = [t for t in re.split(r"[\s,，、]+", args) if t]
@@ -62,9 +78,10 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "") -> Material
         game_id = resolve_game_id(tokens[0], adapters=adapters) or ""
         if game_id:
             tokens.pop(0)
-    names = []
+    names = list(fixed_names)
     group = slot = ""
-    interval = picture = page = None
+    ranges = []
+    picture = page = None
     deficit = False
     for word in tokens:
         word = {"普攻": "普通攻击", "三项主动技能": "主动技能", "分支强化": "分支"}.get(word, word)
@@ -88,20 +105,25 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "") -> Material
                 raise MaterialError("请指定一个正整数页码，例如 第2页。")
             page = int(match[1])
         elif m := re.fullmatch(r"([0-9]{1,2})(?:-|→|到|至|~|～)([0-9]{1,2})", word):
-            if interval is not None or int(m[1]) >= int(m[2]):
+            if int(m[1]) >= int(m[2]):
                 raise MaterialError("请给出一个递增区间，例如 突破 2-4。")
-            interval = int(m[1]), int(m[2])
+            ranges.append((int(m[1]), int(m[2])))
         elif word.isdecimal() or word.startswith("第") and word.endswith("阶"):
             raise MaterialError("按阶段计算请写明起点和终点，例如 突破 0-4。")
+        elif fixed_names:
+            raise MaterialError(f"队员由配队编号确定，无法识别「{word[:40]}」。请直接指定用途和区间。")
         else:
             names.append(word)
     if not names:
         raise MaterialError(_HELP)
     if len(names) > MAX_CHARACTERS:
         raise MaterialError("同款游戏一次最多合并 4 名角色，请分批查询。")
-    if interval and not (group or slot):
+    if ranges and not (group or slot):
         raise MaterialError("区间需要指定用途，例如 突破 2-4 或 技能 6-8。")
-    return MaterialQuery(game_id, tuple(names), group, slot, interval, bool(picture), deficit, page or 1)
+    if len(ranges) > 1 and len(ranges) != len(names):
+        raise MaterialError(f"共 {len(names)} 名角色，请写一个共用区间，或按角色顺序每人写一个区间。")
+    return MaterialQuery(game_id, tuple(names), group, slot, ranges[0] if len(ranges) == 1 else None,
+                         bool(picture), deficit, page or 1, tuple(ranges) if len(ranges) > 1 else ())
 
 
 def resolve_query(query: MaterialQuery, resolver: MultiGameAliasResolver, paths: RuntimePaths,
@@ -152,9 +174,11 @@ def select(query: MaterialQuery) -> Selection:
     options = GROUPS.get(query.game_id)
     if not options:
         raise MaterialError("此游戏暂未支持材料清单。")
+    if query.individual and (query.interval or len(query.individual) != len(query.names) or len(query.names) < 2):
+        raise MaterialError("请写一个共用区间，或按角色顺序每人写一个区间。")
     title = query.group or ("技能" if query.slot else "")
     if not title:
-        if query.interval:
+        if query.ranges:
             raise MaterialError("请指定区间对应的材料组。")
         return Selection(options, "", "养成合计")
     if title == "突破":
@@ -169,13 +193,15 @@ def select(query: MaterialQuery) -> Selection:
         allowed = "、".join(group.slots + group.extras)
         raise MaterialError(f"「{group.title}」不含「{slot}」。可选项为 {allowed}。")
     label = (f"{slot}专精" if slot and title == "专精" else slot) or title
-    if query.interval:
+    if query.ranges:
         if not group.end or slot in group.extras:
             raise MaterialError(f"「{label}」只有整组用量，不支持等级区间。")
-        lo, hi = query.interval
-        if not group.start <= lo < hi <= group.end:
-            raise MaterialError(f"{label}可用范围为 {group.start} 到 {group.end}。")
-        label += f" {lo} → {hi} " + ("级" if group.start == 1 else "阶")
+        for i, (lo, hi) in enumerate(query.ranges):
+            if not group.start <= lo < hi <= group.end:
+                who = f"「{query.names[i]}」的" if query.individual else ""
+                raise MaterialError(f"{who}{label}可用范围为 {group.start} 到 {group.end}。")
+        if query.interval:
+            label += f" {query.interval[0]} → {query.interval[1]} " + ("级" if group.start == 1 else "阶")
     return Selection((group,), slot, label)
 
 
@@ -238,6 +264,8 @@ class MaterialPlan:
 
     @property
     def title(self) -> str:
+        if self.query.individual:
+            return self.label + " · " + "、".join(f"{n} {goal}" for n, goal in self.query.goals)
         return "、".join(self.query.names) + " · " + self.label
 
     @property
@@ -277,16 +305,18 @@ class MaterialPlan:
 
 def _progress_note(query: MaterialQuery, selection: Selection) -> str:
     group = selection.groups[0]
-    if group.start == 1 and (query.interval or selection.slot in group.slots):
+    if group.start == 1 and (query.ranges or selection.slot in group.slots):
         target = "仅该技能" if selection.slot else f"{len(group.slots)} 项技能同步升级"
         excluded = "，不含分支" if query.game_id == "wuthering_waves" else ""
-        if query.interval:
+        if query.ranges:
             return target + excluded + "。"
         return f"{target} {group.start} 到 {group.end} 级{excluded}。"
-    if query.interval and group.title == "专精":
+    if query.ranges and group.title == "专精":
         return ("仅该技能" if selection.slot else "四项技能") + "专精，不含升级材料。"
     if group.title == "专精" and selection.slot:
         return "仅该技能从未专精至专精三。"
+    if query.individual:
+        return "从各自已完成的阶段算到目标阶段，不含角色经验。"
     if query.interval:
         return f"已完成 {query.interval[0]} 阶，计算至 {query.interval[1]} 阶。不含角色经验。"
     if query.group and group.start == 0 and group.end and group.title != "专精":
@@ -353,7 +383,8 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
     uncertain: set[str] = set()
     icons: dict[str, str] = {}
     warnings: list[str] = []
-    for owner, card in zip(query.names, cards, strict=True):
+    for i, (owner, card) in enumerate(zip(query.names, cards, strict=True)):
+        interval = query.individual[i] if query.individual else query.interval
         if (not card or has_profile_mismatch(query.game_id, card, file_stem=owner)
                 or (card.get("character") or {}).get("name") != owner):
             raise MaterialError(f"「{owner}」的本地档案缺失或身份不符，请先查完整卡 /card {game} {owner}")
@@ -367,14 +398,14 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
         for group in selection.groups:
             raw = mats.get(group.key)
             amounts, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
-            if query.interval or selection.slot:
+            if interval or selection.slot:
                 if group.key not in steps:
                     raise MaterialError(
                         f"「{owner}」没有可核对的{group.title}明细，不能拆分计算。"
                         f"查看已有整组用量请发 /card 材料 {game} {owner} {group.title}\n"
                         f"管理员可单独更新 /card sync {game} 单人 {owner}"
                     )
-                amounts = _interval_costs(group, steps[group.key], selection.slot, query.interval)
+                amounts = _interval_costs(group, steps[group.key], selection.slot, interval)
             elif not amounts or len(amounts) != len(raw) or group.key in partial:
                 gaps.append(group.title)
                 uncertain.update(amounts)
