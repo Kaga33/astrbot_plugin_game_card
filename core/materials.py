@@ -470,6 +470,10 @@ def read_plan(query: MaterialQuery, adapter, paths: RuntimePaths,
         snap, data = SyncSnapshot.read(gp, name)
         cards.append(data)
         snapshots.append(snap)
+    missing = [name for name, data in zip(query.names, cards, strict=True) if not data]
+    if len(missing) > 1:
+        lookups = "\n".join(f"/card {adapter.display_name} {name}" for name in missing)
+        raise MaterialError(f"有 {len(missing)} 份本地档案缺失或无法读取，未合并。请先逐一查完整卡。\n{lookups}")
     result = build_plan(query, adapter.display_name, cards, stock)
     menu = MaterialMenu(query, tuple(snapshots), tuple(row.name for row in result.rows))
     return result, menu

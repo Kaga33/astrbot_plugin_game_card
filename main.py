@@ -45,6 +45,7 @@ try:
     from .core.material_service import MaterialService
     from .core.material_steps import GROUPS, verified_groups
     from .core.material_view import render_materials
+    from .core.team_materials import TeamMaterials
     from .core.roster import RosterError, RosterStore, from_menu, resolve_changes, roster_text, save_changes
     from .core.quick_card import parse_mode, quick_html, render_quick, summarize
     from .core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
@@ -97,6 +98,7 @@ except ImportError:
     from core.material_service import MaterialService
     from core.material_steps import GROUPS, verified_groups
     from core.material_view import render_materials
+    from core.team_materials import TeamMaterials
     from core.roster import RosterError, RosterStore, from_menu, resolve_changes, roster_text, save_changes
     from core.quick_card import parse_mode, quick_html, render_quick, summarize
     from core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
@@ -506,8 +508,9 @@ class GameCardPlugin(Star):
         self._avatar_slots = asyncio.Semaphore(4)
         self._menus = Menus()
         self._rosters = RosterStore(self.paths)
+        self._team_materials = TeamMaterials(self._rosters, self._atlas_indices, self._catalog_previews)
         self._materials = MaterialService(
-            self.paths, self.multi_resolver, self.adapters, self._menus, self._catalog_previews,
+            self.paths, self.multi_resolver, self.adapters, self._menus, self._catalog_previews, self._team_materials,
         )
         self._catalog_slots = asyncio.Semaphore(3)
         self._catalog_query_timeout = 12.0
@@ -1459,6 +1462,7 @@ class GameCardPlugin(Star):
                         raise RosterError("不能登记预告角色，本次未修改。")
                     self._get_adapter(game).check_card_delivery(name, self.paths)
         result = await asyncio.to_thread(save_changes, self._rosters, scope, action, changes, labels)
+        self._team_materials.pages.forget(scope)
         if action == "清空角色":
             self._menus.forget(scope)
         return result
@@ -1468,7 +1472,8 @@ class GameCardPlugin(Star):
         if not all(scope):
             return event.plain_result("无法确认当前会话和发送者，未读取或修改角色库。")
         picture, page = False, 1
-        if action in {"我的配队", "双队"}:
+        marker = self._team_materials.begin(scope) if action in {"我的配队", "双队"} else None
+        if marker is not None:
             try:
                 args, picture, page = parse_view(args)
             except ValueError as exc:
@@ -1505,11 +1510,12 @@ class GameCardPlugin(Star):
             if not hits:
                 return event.plain_result(f"本地没有对应攻略，请先查完整卡：/card {args}")
             gid, owner, _ = hits[0]
-        if not gid or gid not in labels:
+        if not gid or gid not in labels or marker is None:
             return event.plain_result(f"请指定游戏，例如 /card {action} 异环。")
-        return await self._team_result(event, data, gid, owner, double=action == "双队", picture=picture, page=page)
+        return await self._team_result(event, data, gid, owner, marker, double=action == "双队",
+                                       picture=picture, page=page)
 
-    async def _team_result(self, event, data, gid, owner, *, double=False, picture=False, page=1):
+    async def _team_result(self, event, data, gid, owner, marker, *, double=False, picture=False, page=1):
         adapter = self._get_adapter(gid)
         if not data.get(gid):
             return event.plain_result(f"当前会话还没有登记《{adapter.display_name}》角色。请用 /card 添加 {adapter.display_name} <角色名>")
@@ -1535,9 +1541,11 @@ class GameCardPlugin(Star):
             if any(row not in current or not row.keys.isdisjoint(previews) for row, _ in result.choices):
                 return event.plain_result("攻略已更新，请重新查询。")
         # 等待索引或图片时用户可能已删除角色，旧结果不能再发到群里。
-        latest = await asyncio.to_thread(self._rosters.read, self._menu_scope(event))
+        scope = self._menu_scope(event)
+        latest = await asyncio.to_thread(self._rosters.read, scope)
         if latest.get(gid) != data[gid]:
             return event.plain_result("角色库已更新，请重新查询。")
+        self._team_materials.publish(scope, marker, gid, data[gid], result)
         return image if image is not None else event.plain_result(result.text())
 
     async def _material_reply(self, event, action: str, args: str, selected: MaterialQuery | None = None):
@@ -1582,8 +1590,10 @@ class GameCardPlugin(Star):
             return
         if mode == "我的配队":
             try:
-                data = await asyncio.to_thread(self._rosters.read, self._menu_scope(event))
-                yield await self._team_result(event, data, gid, name, picture=pick.picture, page=pick.page)
+                scope = self._menu_scope(event)
+                marker = self._team_materials.begin(scope)
+                data = await asyncio.to_thread(self._rosters.read, scope)
+                yield await self._team_result(event, data, gid, name, marker, picture=pick.picture, page=pick.page)
             except (OSError, ValueError):
                 yield event.plain_result("暂时无法读取本地资料，请联系管理员检查。")
             return
@@ -2495,6 +2505,7 @@ class GameCardPlugin(Star):
 
     async def terminate(self) -> None:
         self._menus.clear()
+        self._team_materials.pages.clear()
         repairs = [*self._profile_tasks.values(), *self._catalog_probe_inflight.values(),
                    *self._atlas_workers.values()]
         for task in repairs:

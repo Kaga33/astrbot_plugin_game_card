@@ -15,6 +15,7 @@ from .materials import (
 )
 from .paths import GameRuntimePaths, RuntimePaths
 from .registry import resolve_game_id
+from .team_materials import TeamMaterials
 
 _PAGE = {"上一页": -1, "下一页": 1, "刷新": 0}
 _EXPIRED = "材料清单未打开或已过期，请重新查询，例如 /card 材料 异环 妮夏。"
@@ -38,7 +39,7 @@ def _follow_up(menu: Menu, action: str, args: str) -> MaterialQuery:
 
 class MaterialService:
     def __init__(self, paths: RuntimePaths, resolver: MultiGameAliasResolver, adapters: Sequence,
-                 menus: Menus, previews: Callable[[str], set[str]]):
+                 menus: Menus, previews: Callable[[str], set[str]], teams: TeamMaterials):
         self.paths = paths
         self.resolver = resolver
         self.adapters = {a.game_id: a for a in adapters}
@@ -46,12 +47,13 @@ class MaterialService:
         self.menus = menus
         self.previews = previews
         self.inventory = InventoryStore(paths)
+        self.teams = teams
 
     def handles(self, scope: Scope, action: str) -> bool:
         if action in _PAGE:
             menu = self.menus.get(scope)
             return bool(menu and menu.materials)
-        return action in ("材料", "库存", "清空库存", "清单", "缺口")
+        return action in ("材料", "队伍材料", "库存", "清空库存", "清单", "缺口")
 
     def _check_preview(self, query: MaterialQuery) -> None:
         previews = self.previews(query.game_id)
@@ -117,13 +119,18 @@ class MaterialService:
         if action in ("库存", "清空库存"):
             return await self._inventory(scope, action, args)
         previous = self.menus.get(scope)
+        team = None
+        if action in ("材料", "队伍材料") and previous and previous.materials:
+            # 新查询失败也不能把用户下一次登记写进上一张清单。
+            self.menus.forget(scope)
+            previous = None
         if selected:
             query = selected
+        elif action == "队伍材料":
+            team = self.teams.choose(scope, args)
+            await self.teams.validate(scope, team)
+            query = team.query
         elif action == "材料":
-            # 新查询失败也不能把用户下一次登记写进上一张清单。
-            if previous and previous.materials:
-                self.menus.forget(scope)
-                previous = None
             query = parse_query(args, list(self.adapters.values()))
             try:
                 query = await asyncio.to_thread(
@@ -155,6 +162,8 @@ class MaterialService:
         if (await asyncio.to_thread(self.inventory.read, scope)).get(gid, {}) != stock:
             raise MaterialError("库存已更新，请重新查询。")
         await self._validate(sheet)
+        if team:
+            await self.teams.validate(scope, team)
         if self.menus.get(scope) is not previous:
             raise MaterialError(_CHANGED)
         self.menus.put(scope, Menu((), pages=plan.pages, materials=sheet))

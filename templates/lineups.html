@@ -60,5 +60,6 @@ footer{font-size:20px;margin-top:22px;color:#b1c5d9}
 {% endfor %}
 {% if result.note %}<p class="note">{{ result.note }}</p>{% endif %}
 {% if result.pages > 1 %}<p class="note">{{ result.navigation(true) }}</p>{% endif %}
+{% if result.material_hint %}<p class="note">{{ result.material_hint }}</p>{% endif %}
 <footer>按登记角色和本地攻略匹配，未检查武器、装备或练度。</footer>
 </main></html>

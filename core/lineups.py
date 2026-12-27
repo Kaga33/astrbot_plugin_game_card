@@ -123,6 +123,12 @@ class Plan:
     def note(self) -> str:
         return f"还有 {self.pending} 份资料正在整理，稍后可重新查询。" if self.pending else ""
 
+    @property
+    def material_hint(self) -> str:
+        if not self.choices:
+            return ""
+        return f"2 分钟内按队号查全队材料　/card 队伍材料 {self.offset + 1}　可加 已登记"
+
     def text(self) -> str:
         lines = [f"{self.game} · {self.title}", f"已登记 {self.owned} 位角色，有 {self.complete} 套队伍已集齐。"]
         if self.note:
@@ -147,6 +153,8 @@ class Plan:
             lines.append(f"{self.offset + i + 1}. {label}｜{state}\n{row.describe()}")
         if self.pages > 1:
             lines.append(self.navigation())
+        if self.material_hint:
+            lines.append(self.material_hint)
         lines.append("按登记角色和本地攻略匹配，未检查武器、装备或练度。")
         return "\n".join(lines)
 
