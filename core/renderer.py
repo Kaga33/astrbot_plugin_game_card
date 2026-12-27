@@ -6,8 +6,8 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shutil
-import threading
 import time
 import urllib.parse
 import urllib.request
@@ -105,59 +105,70 @@ def rewrite_paths_for_render(
     *,
     fallback_base_dirs: Sequence[Path] | None = None,
     require_assets: bool = False,
+    local_files: dict[str, Path] | None = None,
 ) -> Any:
-    """将 JSON 中的本地相对资源路径转换为 file:// URI，供无头浏览器离线加载（限制在允许目录内）。"""
-    resolved_base = get_runtime_paths().assets_dir.parent if base_dir is None else Path(base_dir)
-    fallbacks = [Path(d) for d in (fallback_base_dirs or ())]
-    allowed_roots = [resolved_base.resolve(), *(d.resolve() for d in fallbacks)]
+    """将允许目录内的素材转为统一 URI。可同时记录本次核验过的文件，供浏览器离线内嵌。"""
+    base = get_runtime_paths().assets_dir.parent if base_dir is None else Path(base_dir)
+    roots = [base.resolve(), *(Path(d).resolve() for d in (fallback_base_dirs or ()))]
+    resolved: dict[str, str] = {}
 
-    if isinstance(obj, dict):
-        out: dict[str, Any] = {}
-        for k, v in obj.items():
-            if k.endswith("_local") and isinstance(v, str) and v:
-                p = Path(v)
-                if p.is_absolute():
-                    try:
-                        rp = p.resolve()
-                        if rp.is_file() and any(rp.is_relative_to(root) for root in allowed_roots):
-                            out[k] = rp.as_uri()
-                        else:
-                            out[k] = ""
-                    except OSError:
-                        out[k] = ""
-                else:
-                    matched = ""
-                    for candidate_base in (resolved_base, *fallbacks):
-                        try:
-                            root_resolved = candidate_base.resolve()
-                            cand = (candidate_base / p).resolve()
-                            if cand.is_relative_to(root_resolved) and cand.is_file():
-                                matched = cand.as_uri()
-                                break
-                        except OSError:
-                            continue
-                    out[k] = matched
-                if require_assets and not out[k]:
-                    raise FileNotFoundError(f"卡片引用的本地素材不可用：{p.name}")
-            else:
-                out[k] = rewrite_paths_for_render(
-                    v,
-                    base_dir=resolved_base,
-                    fallback_base_dirs=fallbacks,
-                    require_assets=require_assets,
-                )
-        return out
-    if isinstance(obj, list):
-        return [
-            rewrite_paths_for_render(
-                x,
-                base_dir=resolved_base,
-                fallback_base_dirs=fallbacks,
-                require_assets=require_assets,
-            )
-            for x in obj
-        ]
-    return obj
+    def asset(value: str) -> str:
+        if value in resolved:
+            return resolved[value]
+        path = Path(value)
+        for root in roots:
+            try:
+                candidate = (root / path).resolve()
+                if not candidate.is_relative_to(root) or not candidate.is_file():
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            uri = candidate.as_uri()
+            if local_files is not None:
+                local_files[uri] = candidate
+            resolved[value] = uri
+            return uri
+        if require_assets:
+            raise FileNotFoundError(f"卡片引用的本地素材不可用：{path.name}")
+        return ""
+
+    def rewrite(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {
+                k: asset(v) if k.endswith("_local") and isinstance(v, str) and v else rewrite(v)
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [rewrite(v) for v in value]
+        return value
+
+    return rewrite(obj)
+
+
+_IMAGE_FILE = re.compile(r"""(<img\b[^>]*?\bsrc\s*=\s*["'])(file://[^"']+)(["'])""", re.I)
+
+
+def _inline_card_images(html: str, files: dict[str, Path]) -> str:
+    """只内嵌实际展示且已校验的本地位图，保留原始画质。HTML 文本本身不能指定读取路径。"""
+    from PIL import Image
+
+    cache: dict[str, str] = {}
+
+    def inline(match: re.Match[str]) -> str:
+        prefix, uri, suffix = match.groups()
+        if uri not in cache:
+            path = files.get(uri)
+            if not path or path.resolve() != path:
+                raise ValueError("未核实的卡片素材路径")
+            with path.open("rb") as stream:
+                with Image.open(stream, formats=("PNG", "JPEG", "WEBP", "GIF", "AVIF")) as img:
+                    mime = Image.MIME[img.format]
+                    stream.seek(0)
+                    encoded = base64.b64encode(stream.read()).decode("ascii")
+            cache[uri] = f"data:{mime};base64,{encoded}"
+        return prefix + cache[uri] + suffix
+
+    return _IMAGE_FILE.sub(inline, html)
 
 
 def load_weapon_type_icon_uri(
@@ -277,11 +288,13 @@ def render_card_png(
     )
     template = jinja_env.get_template(resolved_tpl)
 
+    local_files: dict[str, Path] = {}
     render_ctx = rewrite_paths_for_render(
         char_json,
         base_dir=game_paths.data_dir,
         fallback_base_dirs=(root_paths.data_dir,),
         require_assets=require_assets,
+        local_files=local_files,
     )
     if adapter is not None and hasattr(adapter, "prepare_render_context"):
         render_ctx = adapter.prepare_render_context(render_ctx, game_paths=game_paths)
@@ -302,28 +315,19 @@ def render_card_png(
                    if issue.startswith(("english_leak:", "dirty_wiki_markup:"))]
         if invalid:
             raise ValueError(f"旧资料含未处理的展示字段：{', '.join(invalid)}")
-    rendered_html = template.render(**render_ctx)
+    rendered_html = _inline_card_images(template.render(**render_ctx), local_files)
+    render_page.set_content(rendered_html, wait_until="load")
+    render_page.evaluate("() => document.fonts.ready")
+    broken = render_page.evaluate(
+        "() => Array.from(document.images).filter(i => !i.complete || !i.naturalWidth)"
+        ".map(i => i.alt || i.className || 'image')"
+    )
+    if broken:
+        char_name = (char_json.get("character") or {}).get("name", "unknown")
+        raise RuntimeError(f"Broken images in {char_name}: {broken}")
 
-    game_paths.output_dir.mkdir(parents=True, exist_ok=True)
-    tmp_html = game_paths.output_dir / f"_render_tmp_{os.getpid()}_{threading.get_ident()}.html"
-    tmp_html.write_text(rendered_html, encoding="utf-8")
-
-    try:
-        render_page.goto(tmp_html.resolve().as_uri(), wait_until="networkidle")
-        render_page.evaluate("() => document.fonts.ready")
-        render_page.wait_for_timeout(300)
-
-        broken = render_page.evaluate(
-            "() => Array.from(document.querySelectorAll('img')).filter(i => !i.complete || i.naturalWidth === 0).map(i => i.getAttribute('src'))"
-        )
-        if broken:
-            char_name = (char_json.get("character") or {}).get("name", "unknown")
-            raise RuntimeError(f"Broken images in {char_name}: {broken}")
-
-        png_out.parent.mkdir(parents=True, exist_ok=True)
-        render_page.locator("#card-root").screenshot(path=str(png_out))
-    finally:
-        tmp_html.unlink(missing_ok=True)
+    png_out.parent.mkdir(parents=True, exist_ok=True)
+    render_page.locator("#card-root").screenshot(path=str(png_out))
 
     from PIL import Image
 

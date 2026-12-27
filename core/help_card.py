@@ -6,9 +6,7 @@ import base64
 import hashlib
 import html
 import json
-import os
 import re
-import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -436,7 +434,11 @@ def render_help_html_file_to_png(
     src_html = Path(html_path).resolve()
     if not src_html.is_file():
         raise FileNotFoundError(f"Help HTML 文件不存在: {src_html}")
-    return render_panel(src_html, Path(output_png))
+    # 插件导出的帮助卡是自包含 HTML，外部渲染进程也无需访问本地页面。
+    source = src_html.read_text(encoding="utf-8")
+    if re.search(r"""(?:src\s*=\s*["']|url\(\s*["']?)(?!data:)""", source, re.I):
+        return render_panel(src_html, Path(output_png))
+    return render_panel(source, Path(output_png))
 
 
 def render_panel(source: Path | str, target_png: Path | None = None) -> tuple[int, int] | bytes:
@@ -508,7 +510,6 @@ def render_help_card_png(
     """使用 Playwright Chromium 渲染 2x 高清 Help 帮助卡片 PNG，返回 (文件路径, 是否命中缓存)。"""
     paths = runtime_paths or get_runtime_paths()
     paths.help_cache_dir.mkdir(parents=True, exist_ok=True)
-    paths.output_dir.mkdir(parents=True, exist_ok=True)
 
     html_str, cache_key = build_help_html(
         runtime_paths=paths,
@@ -529,14 +530,7 @@ def render_help_card_png(
         else:
             return target_png, True
 
-    tmp_html = paths.output_dir / f"_help_tmp_{os.getpid()}_{threading.get_ident()}.html"
-    tmp_html.write_text(html_str, encoding="utf-8")
-
-    try:
-        render_help_html_file_to_png(tmp_html, target_png)
-    finally:
-        tmp_html.unlink(missing_ok=True)
-
+    render_panel(html_str, target_png)
     _prune_help_cache(paths.help_cache_dir)
     return target_png, False
 

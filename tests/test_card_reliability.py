@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import io
 import json
 import sys
@@ -25,7 +26,10 @@ from core.help_card import compute_help_cache_key, render_help_card_png
 from core.models import CatalogEntry
 from core.paths import LEGACY_PLUGIN_NAME, PLUGIN_NAME, RuntimePaths, get_runtime_paths
 from core.quality import detect_english_leak, evaluate_card_quality
-from core.renderer import _offline_render, create_jinja_env, load_weapon_type_icon_uri, render_local_cards, render_single_json
+from core.renderer import (
+    _inline_card_images, _offline_render, create_jinja_env, load_weapon_type_icon_uri, render_local_cards,
+    render_single_json, rewrite_paths_for_render,
+)
 from core.scheduler import UpdateScheduler
 from core.storage import staging_file
 from core.subscriptions import PushStateStore, SubscriptionStore, parse_subscription_targets
@@ -299,6 +303,26 @@ class ReliabilityTests(unittest.TestCase):
                 self.assertIn(self.name, result)
                 self.assertNotIn("built-in method", result)
 
+    def test_embedded_assets_are_scoped_to_current_card_and_keep_original_bytes(self):
+        from PIL import Image
+        f = self.gp.shared_assets_dir / "双重 #素材.png"
+        Image.new("RGBA", (64, 55), (100, 10, 230, 32)).save(f, format="PNG")
+        files = {}
+        raw = {"items": [{"icon_local": f.relative_to(self.gp.data_dir).as_posix()}]}
+        ctx = rewrite_paths_for_render(raw, self.gp.data_dir, local_files=files)
+        uri = ctx["items"][0]["icon_local"]
+        self.assertEqual(files, {uri: f})
+        self.assertFalse(raw["items"][0]["icon_local"].startswith("file:"))
+        html = _inline_card_images(f"""<img src="{uri}"><img src='{uri}'>""", files)
+        self.assertEqual(html.count("data:image/png;base64," + base64.b64encode(f.read_bytes()).decode()), 2)
+        self.assertNotIn("file:", html)
+        with self.assertRaisesRegex(ValueError, "未核实"):
+            _inline_card_images(f'<img src="{uri}">', {})
+        f.write_bytes(b"not an image")
+        with self.assertRaises(OSError):
+            _inline_card_images(f'<img src="{uri}">', files)
+        self.assertEqual(_inline_card_images("<p>没有显示的图片</p>", files), "<p>没有显示的图片</p>")
+
     def test_card_and_help_renderers_use_offline_pages_and_validate_cache(self):
         from PIL import Image
         self.write_card("r1", "t1")
@@ -328,7 +352,10 @@ class ReliabilityTests(unittest.TestCase):
                 render_help_card_png(runtime_paths=self.paths, force=True)
             self.assertEqual(cache.read_bytes(), original)
         self.assertTrue(all(c.kwargs["offline"] for c in browser.new_page.call_args_list))
-        self.assertTrue(all(c.args[0].startswith("file:") for c in page.goto.call_args_list))
+        page.goto.assert_not_called()
+        self.assertEqual(page.set_content.call_count, 5)
+        self.assertTrue(all("file:" not in c.args[0] and 'id="card-root"' in c.args[0]
+                            for c in page.set_content.call_args_list))
         self.assertFalse(list(self.gp.output_dir.glob("_render_tmp*")))
         self.assertFalse(list(self.paths.output_dir.glob("_help_tmp*")))
 
