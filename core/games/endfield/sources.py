@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ...aliases import safe_filename
+from ...material_steps import attach_steps
 from ...bwiki import is_bwiki_retryable_error, iter_bwiki_pages, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
@@ -1922,6 +1923,8 @@ def assemble_endfield_character(
         "精英化按 4 次突破合计，升级和专精各按 4 项技能合计，不含角色经验、天赋和能力节点。"
         if all(counts.get(k) for k in materials) else "无数量的材料仅列用途，不计入合计。"
     )
+
+    attach_steps("endfield", materials, bwiki_detail.get("material_steps") or {})
 
     localizer.flush(save_manifest=(url_manifest is None))
     # 立绘和头像可能共用同一 URL。按本轮实际失败的目标回退，避免缩略图覆盖已成功的原图。

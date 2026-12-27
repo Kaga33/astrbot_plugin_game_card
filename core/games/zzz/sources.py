@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from ...aliases import AliasResolver, safe_filename
+from ...material_steps import attach_steps, counts
 from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import (
     AssetLocalizer,
@@ -999,7 +1000,7 @@ def _accumulate_material(
 ) -> bool:
     ep_id = str(entry.get("ep_id") or "").strip()
     raw_amount = str(entry.get("amount") or "").strip()
-    if not re.fullmatch(r"[0-9]+", raw_amount) or int(raw_amount) <= 0:
+    if not re.fullmatch(r"[0-9]{1,12}", raw_amount) or int(raw_amount) <= 0:
         return False
     amount = int(raw_amount) * multiplier
 
@@ -1073,6 +1074,13 @@ def _merge_bilingual_materials(zh: dict[str, Any], en: dict[str, Any]) -> None:
         elif before <= other.keys() and len(other) - len(before) >= partial.get(key, 0):
             # 只有对端给出覆盖原清单的完整组且新增项足够，才可消除组内缺失。
             partial.pop(key, None)
+    # 不同语言页的晋升表不能逐阶拼接。同一阶段的数量冲突时只保留总量。
+    zh_stages, en_stages = zh.get("ascension_steps"), en.get("ascension_steps")
+    if zh_stages and en_stages and zh_stages != en_stages:
+        zh["ascension_steps"] = []
+    else:
+        zh["ascension_steps"] = zh_stages or en_stages or []
+    zh["has_ascension_levels"] = bool(zh.get("has_ascension_levels") or en.get("has_ascension_levels"))
     zh["incomplete_material_groups"] = partial
     zh["ascension_materials"] = _sort_material_list(ascension)
     zh["skill_materials"] = _combine_skill_materials(zh["skill_material_groups"])
@@ -1117,6 +1125,8 @@ def parse_hoyowiki_agent_detail(
     incomplete: dict[str, int] = {}
     base_stats_60: dict[str, str] = {}
     ascension_bucket: dict[str, dict[str, Any]] = {}
+    stages: dict[str, dict[str, int]] = {}
+    required_stages = ("10", "20", "30", "40", "50")
     skill_groups: dict[str, dict[str, dict[str, Any]]] = {"active": {}, "core": {}}
 
     for mod in page.get("modules") or []:
@@ -1206,14 +1216,30 @@ def parse_hoyowiki_agent_detail(
                             cvals = c_item.get("values") or []
                             if ck and len(cvals) >= 2 and str(cvals[-1]) not in ("", "-"):
                                 base_stats_60[ck] = str(cvals[-1])
-                    for entry in _parse_dollar_material_list(row.get("materials")):
+                    entries = _parse_dollar_material_list(row.get("materials"))
+                    stage = str(row.get("key") or "")
+                    if stage in required_stages and stage in stages:
+                        # 已有该阶时不能重复累加消耗，也不凭顺序猜测哪个版本可信。
+                        incomplete["ascension"] = incomplete.get("ascension", 0) + 1
+                        continue
+                    stage_bucket: dict[str, dict[str, Any]] = {}
+                    for entry in entries:
                         material_data_present = True
                         if not _accumulate_material(
-                            ascension_bucket, entry,
+                            stage_bucket, entry,
                             materials_by_ep_id=materials_by_ep_id,
                             obc_mats_by_norm=obc_mats_by_norm,
                         ):
                             incomplete["ascension"] = incomplete.get("ascension", 0) + 1
+                    for name, material in stage_bucket.items():
+                        if name in ascension_bucket:
+                            ascension_bucket[name]["count"] += material["count"]
+                            if not ascension_bucket[name].get("icon_url"):
+                                ascension_bucket[name]["icon_url"] = material["icon_url"]
+                        else:
+                            ascension_bucket[name] = material
+                    if entries or stage in required_stages:
+                        stages[stage] = {} if stage in stages else counts(list(stage_bucket.values()))
 
             elif cid == "agent_talent":
                 for sk in cdata.get("list") or []:
@@ -1295,6 +1321,10 @@ def parse_hoyowiki_agent_detail(
         "material_data_present": material_data_present,
         "incomplete_material_groups": incomplete,
         "ascension_materials": _sort_material_list(ascension_bucket),
+        "has_ascension_levels": bool(stages.keys() & set(required_stages)),
+        "ascension_steps": [stages[key] for key in required_stages]
+        if (stages.keys() == set(required_stages) and "ascension" not in incomplete
+            and all("丁尼" in row and len(row) >= 2 for row in stages.values())) else [],
         "skill_material_groups": skill_groups,
         "skill_materials": _combine_skill_materials(skill_groups),
     }
@@ -2787,6 +2817,22 @@ def assemble_zzz_character(
             labels = {"ascension_60": "晋升", "skill_upgrade": "技能与核心技"}
             missing = "、".join(labels[key] for key in partial)
             card_json["materials"]["summary_note"] = f"{missing}材料尚未收齐，所列数量仅含已核实部分。"
+
+    steps = {}
+    partial_keys = card_json["meta"].get("hoyowiki_materials_partial") or []
+    if "ascension_60" not in partial_keys:
+        steps["ascension_60"] = {"晋升": hoyo_detail.get("ascension_steps") or []}
+    if "skill_upgrade" not in partial_keys:
+        groups = hoyo_detail.get("skill_material_groups") or {}
+        steps["skill_upgrade"] = {
+            "核心技": [counts(list((groups.get("core") or {}).values()))],
+            "主动技能": [counts(list((groups.get("active") or {}).values()))],
+        }
+    attach_steps("zzz", card_json["materials"], steps)
+    # 有的页面只列一个等级和汇总量。保留原有补抓条件，但库存不能据此宣称已备齐。
+    if (asc_mats and hoyo_detail.get("has_ascension_levels")
+            and "ascension_60" not in card_json["materials"].get("steps", {})):
+        card_json["meta"]["hoyowiki_ascension_unverified"] = True
 
     if hoyo_detail.get("unnumbered_mindscapes") or (hoyo_detail.get("mindscapes") and not raw_ms):
         card_json["meta"]["mindscapes_partial"] = True
