@@ -6,6 +6,7 @@ import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from .aliases import MultiGameAliasResolver, normalize_key, safe_filename
 from .card_transaction import card_guard
@@ -14,8 +15,10 @@ from .material_steps import (
     Amounts,
     Group,
     Portion,
+    Steps,
     distinct_portions,
     incomplete_groups,
+    portion_costs,
     valid_count,
     valid_label,
     verified_groups,
@@ -25,6 +28,9 @@ from .quality import has_profile_mismatch
 from .registry import resolve_game_id
 from .renderer import _file_revision
 from .sync_result import SyncSnapshot
+
+if TYPE_CHECKING:
+    from .upgrade_progress import Progress
 
 PAGE_SIZE = 12
 MAX_CHARACTERS = 4
@@ -356,10 +362,19 @@ class MaterialPlan:
     items: tuple[Material, ...]
     saved_name: str = ""
     trial: bool = False
+    progress: Progress | None = None
 
     @property
     def combined(self) -> bool:
         return isinstance(self.query, CombinedQuery)
+
+    @property
+    def progress_hint(self) -> str:
+        if self.progress:
+            return "/card 刷新"
+        if isinstance(self.query, MaterialQuery) and self.query.ranges:
+            return "/card 进度"
+        return ""
 
     @property
     def trial_hint(self) -> str:
@@ -419,21 +434,33 @@ class MaterialPlan:
 
     def text(self, *, interactive: bool = True) -> str:
         heading = "材料缺口" if self.query.deficit else "材料清单"
+        if self.progress:
+            heading = "升级进度"
         if self.saved_name:
             heading += f" · {self.saved_name}"
         if self.trial:
             heading += "（试算）"
-        lines = [f"{self.game} · {heading}｜{self.query.page}/{self.pages}", self.title, self.note]
+        lines = [f"{self.game} · {heading}｜{self.query.page}/{self.pages}"]
+        if self.progress:
+            if self.combined:
+                lines.append("合算 · " + "、".join(self.query.titles))
+            lines.extend(self.progress.lines())
+        else:
+            lines.extend((self.title, self.note))
         lines.extend(self.warnings)
         if self.query.page > self.pages:
             lines.append("页码超出范围，请使用 " + self.last_page_command)
             return "\n".join(lines)
         if interactive:
-            lines.append(f"已备齐 {self.ready}/{len(self.items)} 种 · 仅对照登记库存")
+            if not self.progress:
+                lines.append(f"已备齐 {self.ready}/{len(self.items)} 种 · 仅对照登记库存")
             if self.trial:
                 lines.append(self.trial_hint)
         if interactive and not self.rows:
-            lines.append("已知用量已满足，仍有资料待补。" if self.warnings else "清单中的材料已全部备齐。")
+            if self.progress:
+                lines.append("按登记库存，目标范围所需的材料已全部备齐。")
+            else:
+                lines.append("已知用量已满足，仍有资料待补。" if self.warnings else "清单中的材料已全部备齐。")
             lines.append("发送 /card 清单 查看全部材料。")
             return "\n".join(lines)
         for i, row in enumerate(self.rows, 1):
@@ -441,14 +468,20 @@ class MaterialPlan:
             if interactive:
                 balance = f"缺 {row.balance}" if row.missing else row.balance
                 stock = f"　有 {row.held:,}　{balance}"
-            lines.append(f"{i:02} {row.name}　需 {row.amount_text}{stock}")
+            need = "累计需" if self.progress else "需"
+            lines.append(f"{i:02} {row.name}　{need} {row.amount_text}{stock}")
         if interactive:
-            lines.append(f"2 分钟内按本页编号登记 {self.registration}，再发 /card 缺口")
+            follow = "/card 刷新" if self.progress else "/card 缺口"
+            lines.append(f"2 分钟内按本页编号登记 {self.registration}，再发 {follow}")
             more = f"查看分项用量 {self.detail_command}"
             if self.ready_command:
                 more += f"　确认已备齐 {self.ready_command}"
-            if not self.saved_name and not self.combined:
+            if self.progress:
+                more += "　完整目标 /card 清单"
+            elif not self.saved_name and not self.combined:
                 more += "　保存目标 /card 保存计划 主队"
+            if not self.progress and self.progress_hint:
+                more += "　" + self.progress_hint
             lines.append(more)
             if self.navigation:
                 lines.append(self.navigation)
@@ -474,20 +507,6 @@ def _progress_note(query: MaterialQuery, selection: Selection) -> str:
     if query.group and group.start == 0 and group.end and group.title != "专精":
         return group.description + "，不含角色经验。"
     return selection.note + ("。不含角色经验。" if not query.group and not query.slot else "")
-
-
-def _portion_costs(group: Group, whole: Amounts, steps: dict, part: Portion) -> Amounts:
-    if part.whole:
-        return whole
-    totals: Counter[str] = Counter()
-    for key in (part.slot,) if part.slot else group.slots:
-        rows = steps[group.key][key]
-        if part.interval:
-            start, end = part.interval
-            rows = rows[start - group.start:end - group.start]
-        for row in rows:
-            totals.update(row)
-    return dict(totals)
 
 
 def _icon_path(gid: str, owner: str, group: str, position: int, name: str, value: object) -> str:
@@ -527,7 +546,7 @@ def _group_costs(gid: str, owner: str, group: str, items: object) -> tuple[Amoun
     return totals, unknown, icons
 
 
-def _requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: str) -> dict[Group, list[Portion]]:
+def group_requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: str) -> dict[Group, list[Portion]]:
     groups: dict[Group, list[Portion]] = {}
     for target, selection in targets:
         if owner in target.names:
@@ -558,6 +577,13 @@ def _combined_note(overlap: bool, estimated: bool) -> str:
 
 def build_plan(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[dict],
                stock: Mapping[str, int] | None = None) -> MaterialPlan:
+    return plan_with_steps(query, game, cards, stock)[0]
+
+
+def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[dict],
+                    stock: Mapping[str, int] | None = None) -> tuple[MaterialPlan, dict[str, dict[str, Steps]]]:
+    """汇总和进度使用同一批校验通过的明细。明细仅在本次计算中使用，不进入个人菜单。"""
+    by_owner = {}
     combined = isinstance(query, CombinedQuery)
     limit = MAX_COMBINED_CHARACTERS if combined else MAX_CHARACTERS
     if (not 1 <= len(cards) == len(query.names) <= limit
@@ -582,8 +608,9 @@ def build_plan(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[
             raise MaterialError(f"「{owner}」暂无可确认的材料，未生成清单。请先查完整卡 /card {game} {owner}")
         partial = incomplete_groups(query.game_id, card)
         steps = verified_groups(query.game_id, card)
+        by_owner[owner] = steps
         gaps, has_rows = [], False
-        for group, requests in _requests(targets, owner).items():
+        for group, requests in group_requests(targets, owner).items():
             raw = mats.get(group.key)
             whole, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
             # 即使完整目标覆盖了另一计划的区间，也必须能独立核对每个原目标。
@@ -605,10 +632,10 @@ def build_plan(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[
 
             if len(requests) > 1:
                 for req in requests:
-                    duplicates.update(_portion_costs(group, whole, steps, req))
+                    duplicates.update(whole if req.whole else portion_costs(group, steps, req))
             portions = distinct_portions(group, requests)
             for part in portions:
-                amounts = _portion_costs(group, whole, steps, part)
+                amounts = whole if part.whole else portion_costs(group, steps, part)
                 if len(requests) > 1:
                     duplicates.subtract(amounts)
                 total.update(amounts)
@@ -642,7 +669,7 @@ def build_plan(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[
         note = _combined_note(overlap or any(duplicates.values()), estimated)
     else:
         label, note = selection.label, _progress_note(query, selection)
-    return MaterialPlan(query, game, label, note, tuple(warnings), items)
+    return MaterialPlan(query, game, label, note, tuple(warnings), items), by_owner
 
 
 @dataclass(frozen=True)
@@ -654,6 +681,7 @@ class MaterialMenu:
     saved_name: str = ""
     # 试算页的区间可能不同于原计划。发送和覆盖前都要复核起初打开的目标。
     original: MaterialQuery | None = None
+    progress: bool = False
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -671,8 +699,8 @@ class MaterialMenu:
         return all(adapter.allows_card_delivery(n, paths) for n in self.query.names)
 
 
-def read_plan(query: MaterialQuery | CombinedQuery, adapter, paths: RuntimePaths,
-              stock: Mapping[str, int] | None = None) -> tuple[MaterialPlan, MaterialMenu]:
+def read_cards(query: MaterialQuery | CombinedQuery, adapter,
+               paths: RuntimePaths) -> tuple[list[dict], tuple[SyncSnapshot, ...]]:
     """读取明确选择的单卡或小队，整个过程不触发同步，也不遍历资料库。"""
     limit = MAX_COMBINED_CHARACTERS if isinstance(query, CombinedQuery) else MAX_CHARACTERS
     if query.game_id != adapter.game_id or not 1 <= len(query.names) <= limit:
@@ -694,6 +722,11 @@ def read_plan(query: MaterialQuery | CombinedQuery, adapter, paths: RuntimePaths
         raise MaterialNotFound(f"有 {len(missing)} 份本地档案缺失或无法读取，未合并。请先逐一查完整卡。\n{lookups}")
     if missing:
         raise MaterialNotFound(f"「{missing[0]}」的本地档案缺失或无法读取，请先查完整卡 /card {adapter.display_name} {missing[0]}")
+    return cards, tuple(snapshots)
+
+
+def read_plan(query: MaterialQuery | CombinedQuery, adapter, paths: RuntimePaths,
+              stock: Mapping[str, int] | None = None) -> tuple[MaterialPlan, MaterialMenu]:
+    cards, snapshots = read_cards(query, adapter, paths)
     result = build_plan(query, adapter.display_name, cards, stock)
-    menu = MaterialMenu(query, tuple(snapshots), result.rows)
-    return result, menu
+    return result, MaterialMenu(query, snapshots, result.rows)

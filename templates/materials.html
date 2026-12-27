@@ -23,6 +23,20 @@ h1{font-size:40px;line-height:1.38;font-weight:700}
 .plans{display:grid;grid-template-columns:fit-content(210px) 1fr;gap:10px 20px;align-items:baseline;margin:24px 0 14px}
 .plans b{font-size:23px;color:#9bd9ee}
 .plans span{font-size:24px;font-weight:600;min-width:0}
+.tracks{display:grid;gap:10px;margin:24px 0 14px}
+.track{padding:16px 21px 18px;border-radius:16px;background:#192838}
+.member,.levels{display:flex;gap:12px;align-items:baseline}
+.member{justify-content:space-between;line-height:1.4}
+.member strong{font-size:28px}
+.member small{font-size:21px;color:#a2deed;margin-left:12px}
+.member .cap{font-size:21px;text-align:right;white-space:nowrap;color:#b6c9d9}
+.cap b{font-size:28px;color:#91e4c9}
+.levels{margin-top:12px;gap:7px;align-items:center}
+.levels span{flex:1;font-size:20px;text-align:center;color:#b6c9d9;background:#2a3d51;border-radius:7px;padding:5px 0}
+.levels .from{flex:0 0 auto;background:transparent;padding-right:10px}
+.levels .paid{color:#a0f2d6;background:#224c48}
+.levels .next{color:#ffda9d;background:#514338}
+.step-note{margin:24px 0 -9px;color:#ffda9d;font-size:22px;font-weight:600}
 .note,footer{font-size:20px;color:#bccddd}
 .warn{margin-top:15px;font-size:20px;color:#f8cb8f;line-height:1.55}
 section{background:#192838;border-radius:16px;margin-top:22px;overflow:hidden}
@@ -52,12 +66,36 @@ footer{margin-top:22px}
 <main id="card-root">
 <header>
 <img src="{{ icon }}">
-<div><div class="game">{{ plan.game }} · {% if plan.combined %}{{ plan.label }}{% elif plan.saved_name %}计划「{{ plan.saved_name }}」{% else %}角色养成{% endif %}{% if plan.trial %} · 试算{% endif %}</div>
+<div><div class="game">{{ plan.game }} · {% if plan.progress and plan.combined %}合算 {{ plan.query.titles|join('、') }}{% elif plan.combined %}{{ plan.label }}{% elif plan.saved_name %}计划「{{ plan.saved_name }}」{% else %}角色养成{% endif %}{% if plan.trial %} · 试算{% endif %}</div>
+{% if plan.progress %}
+<h1>升级进度</h1></div>
+<div class="progress">可升 <b>{{ plan.progress.completed }}/{{ plan.progress.total }}</b> 步
+<div class="bar"><span style="width:{{ 100 * plan.progress.completed / plan.progress.total }}%"></span></div></div>
+{% else %}
 <h1>{{ '材料缺口' if plan.query.deficit else '材料清单' }}</h1></div>
 <div class="progress">已备齐 <b>{{ plan.ready }}/{{ plan.items|length }}</b> 种
 <div class="bar"><span style="width:{{ 100 * plan.ready / (plan.items|length) }}%"></span></div></div>
+{% endif %}
 </header>
-{% if plan.combined %}
+{% if plan.progress %}
+{% set team = plan.progress.members|length > 1 %}
+<div class="tracks">
+{% for m in plan.progress.members %}
+<div class="track">
+<div class="member">
+<div><strong>{{ m.name }}</strong><small>{{ m.purpose }}</small></div>
+<div class="cap">{{ '同步可到' if team else '可到' }} <b>{{ m.reached }} {{ m.unit }}</b>{% if team %}　单独可到 {{ m.solo }} {{ m.unit }}{% endif %}</div>
+</div>
+<div class="levels">
+<span class="from">起点 {{ m.start }} {{ m.unit }}</span>
+{% for stage in m.stages %}<span class="{{ 'paid' if stage <= m.reached else 'next' if stage == m.next_level else '' }}">{{ stage }} {{ m.unit }}</span>{% endfor %}
+</div>
+</div>
+{% endfor %}
+</div>
+<p class="note">{{ plan.progress.note }}</p>
+{% if rows %}<p class="step-note">{{ plan.progress.caption }}</p>{% endif %}
+{% elif plan.combined %}
 <div class="plans">
 {% for title, target in plan.query.sources %}
 <b>{{ title }}</b><span>{{ target.describe() }}</span>
@@ -74,11 +112,11 @@ footer{margin-top:22px}
 {% endif %}
 <div class="purpose">{{ plan.label }}</div></div>
 {% endif %}
-<p class="note">{{ plan.note }}</p>
+{% if not plan.progress %}<p class="note">{{ plan.note }}</p>{% endif %}
 {% if plan.warnings %}<p class="warn">{{ plan.warnings|join(' ') }}</p>{% endif %}
 <section>
 {% if rows %}
-<div class="line head"><span>编号</span><span>材料</span><span class="value">需求</span><span class="value">已有</span><span class="value">还缺</span></div>
+<div class="line head"><span>编号</span><span>材料</span><span class="value">{{ '累计需求' if plan.progress else '需求' }}</span><span class="value">已有</span><span class="value">还缺</span></div>
 {% for row, avatar in rows %}
 <article class="line">
 <span class="index">{{ '%02d'|format(loop.index) }}</span>
@@ -89,7 +127,7 @@ footer{margin-top:22px}
 </article>
 {% endfor %}
 {% else %}
-<p class="complete">{{ '已知用量已满足，仍有资料待补。' if plan.warnings else '清单中的材料已全部备齐。' }}</p>
+<p class="complete">{{ '按登记库存，目标范围所需的材料已全部备齐。' if plan.progress else '已知用量已满足，仍有资料待补。' if plan.warnings else '清单中的材料已全部备齐。' }}</p>
 {% endif %}
 </section>
 <footer>
@@ -98,7 +136,7 @@ footer{margin-top:22px}
 <p>2 分钟内按本页编号操作　<span class="cmd">{{ plan.registration }}　{{ plan.detail_command }}</span>{% if plan.ready_command %}　已持有可发 <span class="cmd">{{ plan.ready_command }}</span>{% endif %}</p>
 {% endif %}
 <div class="bottom">
-<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}{% if plan.navigation %}　{{ plan.navigation }}{% endif %}{% if not plan.saved_name and not plan.combined %}　/card 保存计划 主队{% endif %}</span>
+<span class="cmd">/card {{ '清单' if plan.query.deficit or plan.progress else '缺口' }}{% if plan.navigation %}　{{ plan.navigation }}{% endif %}{% if plan.progress_hint %}　{{ plan.progress_hint }}{% endif %}{% if not plan.saved_name and not plan.combined and not plan.progress %}　/card 保存计划 主队{% endif %}</span>
 <span class="page">第 {{ plan.query.page }} / {{ plan.pages }} 页</span>
 </div>
 </footer>
