@@ -154,7 +154,8 @@ class InventoryStore(UserRecords[Inventory]):
 
     def clear(self, scope: Scope, game: str | None, *, message_id: str = "") -> int:
         path = self._path(scope)
-        if not self.folder.exists():
+        # 即使首次清空没有库存，也要记住消息，重投时不能删掉随后登记的库存。
+        if not message_id and not self.folder.exists():
             return super().clear(scope, game)
         with file_lock(self.folder / ".lock"):
             event = self._check_event(path, message_id)
@@ -255,5 +256,5 @@ def inventory_text(data: Inventory, labels: Mapping[str, str], game: str | None,
     if page < pages:
         prefix = f" {labels[game]}" if game else ""
         lines.append(f"下一页 /card 库存{prefix} 第{page+1}页")
-    lines.append("重查材料后按本页编号设置库存，填 0 移除。查询不会消耗库存。")
+    lines.append("重查材料后按材料页编号登记。1=10 设置，1+=5 增加，1-=3 扣除，1=0 移除。查询不会消耗库存。")
     return "\n".join(lines)

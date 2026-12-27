@@ -71,6 +71,15 @@ class ChangeTests(unittest.TestCase):
         self.assertNotIn("delivery-", raw)
         self.assertNotIn(self.scope[0], raw)
 
+    def test_repeated_initial_clear_does_not_delete_later_inventory(self):
+        self.assertFalse(self.store.folder.exists())
+        self.assertEqual(self.store.clear(self.scope, None, message_id="clear"), 0)
+        self.store.edit(self.scope, WW, {"贝币": 2000}, message_id="add")
+        with self.assertRaisesRegex(MaterialError, "重复投递"):
+            self.store.clear(self.scope, None, message_id="clear")
+        self.assertEqual(self.store.read(self.scope)[WW], {"贝币": 2000})
+        self.assertEqual(self.store.undo(self.scope), (WW, {"贝币": (2000, 0)}))
+
     def test_clear_and_expiry_remove_undo_even_if_previous_action_removed_last_item(self):
         self.store.edit(self.scope, WW, {"贝币": 4})
         self.store.edit(self.scope, WW, {"贝币": Delta(-4)})

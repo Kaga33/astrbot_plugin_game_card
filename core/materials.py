@@ -363,6 +363,7 @@ class MaterialPlan:
     saved_name: str = ""
     trial: bool = False
     progress: Progress | None = None
+    can_progress: bool = False
 
     @property
     def combined(self) -> bool:
@@ -372,13 +373,17 @@ class MaterialPlan:
     def progress_hint(self) -> str:
         if self.progress:
             return "/card 刷新"
-        if isinstance(self.query, MaterialQuery) and self.query.ranges:
+        if self.can_progress:
             return "/card 进度"
         return ""
 
     @property
     def trial_hint(self) -> str:
-        return f"试算未保存。更新原计划请发 /card 保存计划 {self.saved_name} 覆盖" if self.trial else ""
+        if not self.trial:
+            return ""
+        if self.progress:
+            return "试算未保存。先发 /card 清单 核对完整目标，再决定是否覆盖。"
+        return f"试算未保存。更新原计划请发 /card 保存计划 {self.saved_name} 覆盖"
 
     @property
     def visible(self) -> tuple[Material, ...]:
@@ -546,7 +551,7 @@ def _group_costs(gid: str, owner: str, group: str, items: object) -> tuple[Amoun
     return totals, unknown, icons
 
 
-def group_requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: str) -> dict[Group, list[Portion]]:
+def _group_requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: str) -> dict[Group, list[Portion]]:
     groups: dict[Group, list[Portion]] = {}
     for target, selection in targets:
         if owner in target.names:
@@ -580,9 +585,18 @@ def build_plan(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[
     return plan_with_steps(query, game, cards, stock)[0]
 
 
+@dataclass(frozen=True)
+class UpgradeSteps:
+    """角色只有一种用途且区间连续时，保留去重后的目标和已核对的明细。"""
+    group: Group
+    slot: str
+    interval: tuple[int, int]
+    steps: dict[str, Steps]
+
+
 def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[dict],
-                    stock: Mapping[str, int] | None = None) -> tuple[MaterialPlan, dict[str, dict[str, Steps]]]:
-    """汇总和进度使用同一批校验通过的明细。明细仅在本次计算中使用，不进入个人菜单。"""
+                    stock: Mapping[str, int] | None = None) -> tuple[MaterialPlan, dict[str, UpgradeSteps]]:
+    """汇总和进度共用一轮区间去重、明细校验。明细不放入个人菜单。"""
     by_owner = {}
     combined = isinstance(query, CombinedQuery)
     limit = MAX_COMBINED_CHARACTERS if combined else MAX_CHARACTERS
@@ -608,9 +622,9 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
             raise MaterialError(f"「{owner}」暂无可确认的材料，未生成清单。请先查完整卡 /card {game} {owner}")
         partial = incomplete_groups(query.game_id, card)
         steps = verified_groups(query.game_id, card)
-        by_owner[owner] = steps
         gaps, has_rows = [], False
-        for group, requests in group_requests(targets, owner).items():
+        groups = _group_requests(targets, owner)
+        for group, requests in groups.items():
             raw = mats.get(group.key)
             whole, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
             # 即使完整目标覆盖了另一计划的区间，也必须能独立核对每个原目标。
@@ -634,6 +648,8 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
                 for req in requests:
                     duplicates.update(whole if req.whole else portion_costs(group, steps, req))
             portions = distinct_portions(group, requests)
+            if len(groups) == len(portions) == 1 and portions[0].interval and all(p.interval for p in requests):
+                by_owner[owner] = UpgradeSteps(group, portions[0].slot, portions[0].interval, steps)
             for part in portions:
                 amounts = whole if part.whole else portion_costs(group, steps, part)
                 if len(requests) > 1:
@@ -669,7 +685,8 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
         note = _combined_note(overlap or any(duplicates.values()), estimated)
     else:
         label, note = selection.label, _progress_note(query, selection)
-    return MaterialPlan(query, game, label, note, tuple(warnings), items), by_owner
+    plan = MaterialPlan(query, game, label, note, tuple(warnings), items, can_progress=len(by_owner) == len(cards))
+    return plan, by_owner
 
 
 @dataclass(frozen=True)

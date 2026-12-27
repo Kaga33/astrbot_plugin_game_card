@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
-from .material_steps import Amounts, Portion, distinct_portions, portion_costs
+from .material_steps import GROUPS, Amounts, Portion, portion_costs
 from .materials import (
     CombinedQuery,
     Contribution,
@@ -13,7 +13,6 @@ from .materials import (
     MaterialMenu,
     MaterialPlan,
     MaterialQuery,
-    group_requests,
     plan_with_steps,
     read_cards,
     select,
@@ -92,26 +91,31 @@ def _rounds(steps: Sequence[Sequence[Amounts]], stock: Mapping[str, int]) -> int
 def build_progress(query: MaterialQuery | CombinedQuery, game: str, cards: Sequence[dict],
                    stock: Mapping[str, int]) -> MaterialPlan:
     sources = [q for _, q in query.sources] if isinstance(query, CombinedQuery) else [query]
-    if any(not q.ranges for q in sources):
-        raise MaterialError("进度需要明确的起点和目标。请先查区间，例如 /card 材料 鸣潮 长离 突破 2-5，"
-                            "再发 /card 进度。已保存的计划可用 /card 试算 主队 突破 2-5。")
+    for source in sources:
+        if source.ranges:
+            continue
+        selection = select(source)
+        group, slot = selection.groups[0], selection.slot
+        hint = ""
+        if not group.end or slot in group.extras:
+            hint = f"「{selection.label}」只有整组用量。"
+            group, slot = GROUPS[source.game_id][0], ""
+        example = MaterialQuery(source.game_id, source.names, group.title, slot, (group.start, group.end))
+        raise MaterialError(f"{hint}进度需要明确的起点和目标。请先查区间，例如 {example.command(game)}，再发 /card 进度。")
     # 复用清单的档案身份、来源、完整性和逐级总量校验。图片也只沿用已核对的图标。
     plan, verified = plan_with_steps(query, game, cards, stock)
-    targets = [(q, select(q)) for q in sources]
     members = []
     tracks = []
     for owner in query.names:
-        by_group = group_requests(targets, owner)
-        group, requests = next(iter(by_group.items()))
-        parts = distinct_portions(group, requests)
-        if len(by_group) != 1 or len(parts) != 1 or not parts[0].interval:
+        if owner not in verified:
             raise MaterialError(f"「{owner}」包含不同用途或不连续区间，无法确定单一进度。请分开查看各计划的进度。")
-        part = parts[0]
-        start, end = part.interval
-        rows = [portion_costs(group, verified[owner], Portion(part.slot, (i, i + 1))) for i in range(start, end)]
+        member = verified[owner]
+        group, slot = member.group, member.slot
+        start, end = member.interval
+        rows = [portion_costs(group, member.steps, Portion(slot, (i, i + 1))) for i in range(start, end)]
         tracks.append(rows)
-        purpose = select(MaterialQuery(query.game_id, (owner,), group.title, part.slot)).label
-        if not part.slot and len(group.slots) > 1:
+        purpose = select(MaterialQuery(query.game_id, (owner,), group.title, slot)).label
+        if not slot and len(group.slots) > 1:
             purpose += f"（{len(group.slots)} 项同步）"
         unit = "级" if group.start else "阶"
         members.append(MemberProgress(owner, purpose, unit, start, end, start, start + _rounds([rows], stock)))

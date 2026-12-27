@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 
 from .aliases import normalize_key, safe_filename
 from .choices import Scope
@@ -33,20 +34,25 @@ def check_title(name: str) -> None:
         raise MaterialError("计划名请以汉字、字母或数字开头，最多 20 字，可加短横线或下划线。不能用 全部 或 all。")
 
 
-def _combination_args(args: str) -> tuple[tuple[str, ...], str]:
-    usage = f"请选择 2 至 {MAX_COMBINED_PLANS} 个不同计划，例如 /card 合算 主队 副队 缺口。"
+def _target_args(args: str, *, progress: bool = False) -> tuple[tuple[str, ...], str]:
+    minimum = 1 if progress else 2
+    usage = ("请发送 /card 进度 主队，或在材料页直接发 /card 进度。末尾可加 图片 或 文字。" if progress else
+             f"请选择 2 至 {MAX_COMBINED_PLANS} 个不同计划，例如 /card 合算 主队 副队 缺口。")
     if len(args) > 512:
         raise MaterialError(usage)
-    # 前两个名字是必需参数。第三、四个名字与「图片」等选项同名时可用顿号连写。
+    # 收齐必需的名字后再识别选项。可选名字与「图片」等选项同名时可用顿号连写。
     names = []
     parts = re.sub(r"\s*[、，,]\s*", "、", args).split()
     for i, word in enumerate(parts):
-        if len(names) >= 2 and (word in ("图片", "文字", "缺口") or re.fullmatch(r"第?[0-9]+页", word)):
+        view = word in ("图片", "文字")
+        page = not progress and (word == "缺口" or re.fullmatch(r"第?[0-9]+页", word))
+        if len(names) >= minimum and (view or page):
             break
         names.extend(word.split("、"))
     else:
         i = len(parts)
-    if (not 2 <= len(names) <= MAX_COMBINED_PLANS or len(names) != len(set(names)) or not all(names)):
+    if (not minimum <= len(names) <= MAX_COMBINED_PLANS or len(names) != len(set(names)) or not all(names)
+            or (progress and len(parts[i:]) > 1)):
         raise MaterialError(usage)
     return tuple(names), " ".join(parts[i:])
 
@@ -122,13 +128,21 @@ class PlanStore(UserRecords[Plans]):
         return tuple(sources)
 
     def combine(self, scope: Scope, args: str) -> CombinedQuery:
-        names, display = _combination_args(args)
+        names, display = _target_args(args)
         sources = self.get_many(scope, names)
         first = sources[0][1]
         view = parse_query(display, (), game_id=first.game_id, fixed_names=first.names)
         if view.group or view.slot:
             raise MaterialError("合算只使用已保存的目标，可加 缺口、图片、文字 或 第2页。")
         return CombinedQuery(sources, picture=view.picture, deficit=view.deficit, page=view.page)
+
+    def progress_target(self, scope: Scope, args: str) -> tuple[str, MaterialQuery | CombinedQuery]:
+        names, display = _target_args(args, progress=True)
+        sources = self.get_many(scope, names)
+        picture = display == "图片"
+        if len(sources) == 1:
+            return names[0], replace(sources[0][1], picture=picture)
+        return "", CombinedQuery(sources, picture=picture)
 
     def save(self, scope: Scope, name: str, query: MaterialQuery, *, overwrite: bool = False,
              expected: MaterialQuery | None = None) -> bool:
@@ -186,6 +200,9 @@ def plans_text(plans: Plans, labels: Mapping[str, str], game: str | None) -> str
     for name, target in rows:
         lines.append(f"「{name}」{labels.get(target.game_id, target.game_id)}｜{target.describe()}")
     lines.append(f"重算材料 /card 计划 {first}　可加 缺口 或 图片")
+    with_ranges = next((name for name, target in rows if target.ranges), None)
+    if with_ranges:
+        lines.append(f"库存够升到哪一步 /card 进度 {with_ranges} 图片")
     for gid, group in plans.items():
         if (not game or gid == game) and len(group) > 1:
             a, b = tuple(group)[:2]

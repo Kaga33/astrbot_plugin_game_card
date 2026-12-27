@@ -15,7 +15,7 @@ from core.atlas import catalog_rows
 from core.choices import ATLAS_TTL
 from core.material_steps import GROUPS
 from core.material_view import material_html
-from core.materials import MaterialError, MaterialQuery
+from core.materials import MaterialError, MaterialQuery, build_plan
 from core.sync_result import SyncSnapshot
 from core.upgrade_progress import build_progress
 from tests.test_combined_plans import combine, complete
@@ -87,14 +87,31 @@ class ProgressTests(unittest.TestCase):
     def test_contiguous_plans_normalize_aliases_and_never_fill_gaps(self):
         q = combine(query("ww 甲 普攻 1-4"), query("ww 甲 常态攻击 3-6"), query("ww 甲 普攻 6-7"))
         card = complete(WW)
+        self.assertEqual(build_plan(q, "鸣潮", [card]).progress_hint, "/card 进度")
         plan = build_progress(q, "鸣潮", [card], {"通用": 5, "常态攻击": 9})
         member, = plan.progress.members
         self.assertEqual((member.purpose, member.start, member.reached, member.end), ("常态攻击", 1, 3, 7))
         row, = plan.rows
         self.assertEqual((row.need, row.missing, row.duplicate), (9, 4, 0))
         for other in ("ww 甲 普攻 5-8", "ww 甲 技能 2-4", "ww 甲 突破 1-2", "ww 甲 共鸣技能 2-4"):
+            combined = combine(query("ww 甲 普攻 1-4"), query(other))
+            self.assertFalse(build_plan(combined, "鸣潮", [card]).progress_hint)
             with self.subTest(other=other), self.assertRaisesRegex(MaterialError, "无法确定"):
-                build_progress(combine(query("ww 甲 普攻 1-4"), query(other)), "鸣潮", [card], {})
+                build_progress(combined, "鸣潮", [card], {})
+
+    def test_missing_ranges_offer_a_valid_command_for_the_same_game_and_character(self):
+        for text, game, example in (
+            ("终末地 甲", "终末地", "精英化 0-4"),
+            ("终末地 甲 战技 专精", "终末地", "专精 战技 0-3"),
+            ("绝区零 甲 核心技", "绝区零", "晋升 0-5"),
+            ("鸣潮 甲 分支", "鸣潮", "突破 0-6"),
+            ("异环 甲 普攻", "异环", "技能 普通攻击 1-10"),
+        ):
+            target = query(text)
+            cmd = f"{game} 甲 {example}"
+            with self.subTest(text=text), self.assertRaisesRegex(MaterialError, cmd):
+                build_progress(target, game, [complete(target.game_id)], {})
+            self.assertTrue(build_progress(query(cmd), game, [complete(target.game_id)], {}).progress)
 
     def test_whole_group_missing_or_changed_data_never_used_as_steps(self):
         for words in ("ww 甲", "ww 甲 突破", "ww 甲 技能", "ww 甲 分支", "zzz 甲 主动技能"):
@@ -144,9 +161,11 @@ class ProgressCommands(PersonalCommandCase):
         self.assertIn("试算未保存", await self.cmd("试算 主队 0-1 2-3"))
         progress = await self.cmd("进度")
         self.assertIn("试算未保存", progress)
+        self.assertNotIn("/card 保存计划", progress)
+        self.assertIn("/card 清单", progress)
         self.assertIn("全部备齐", progress)
         self.assertIn("本页没有", await self.cmd("备齐 本页"))
-        self.assertIn("试算未保存", await self.cmd("清单"))
+        self.assertIn("/card 保存计划 主队 覆盖", await self.cmd("清单"))
         self.assertEqual(self.store._path(self.scope).read_bytes(), original)
         self.assertIn("贝币　5", await self.cmd("库存"))
 
@@ -222,3 +241,33 @@ class ProgressCommands(PersonalCommandCase):
             release.set()
             self.assertIn("变动", await old)
         self.assertIn("过期", await self.cmd("库存 1=200"))
+
+    async def test_adjustments_during_source_validation_invalidate_or_update_the_answer(self):
+        self.seed()
+        service = self.plugin._materials
+        validate = service._validate
+
+        async def adjust(scope, sheet):
+            await validate(scope, sheet)
+            service.inventory.set_amounts(scope, WW, {"贝币": 3})
+
+        with patch.object(service, "_validate", side_effect=adjust), \
+                patch.object(self.plugin, "_render_personal", return_value=b"outdated"):
+            self.assertIn("库存已更新", await self.cmd("进度 主队 图片"))
+        self.assertIn("过期", await self.cmd("备齐 本页"))
+        service.inventory.set_amounts(self.scope, WW, {"贝币": 1})
+        await self.cmd("进度 主队")
+        with patch.object(service, "_validate", side_effect=adjust):
+            result = await self.cmd("明细 贝币")
+            self.assertIn("有 3　缺 2", result)
+            self.assertIn("按进度页的累计需求", result)
+
+    async def test_long_invalid_and_reserved_titles_and_combined_view_options(self):
+        self.seed()
+        self.store.save(self.scope, "图片", query("ww 长离 突破 2-3"))
+        self.assertIn("进度 · 图片", await self.cmd("进度 图片 文字"))
+        self.assertIn("合算 · 主队、图片", await self.cmd("进度 主队、图片 文字"))
+        for invalid in ("主队 主队", "主队 图片 文字", "主队、副队、图片、甲、乙", "主队、、副队", "甲" * 513):
+            with self.subTest(args=invalid):
+                self.assertIn("请发送", await self.cmd("进度 " + invalid))
+                self.assertIn("过期", await self.cmd("库存 1+=1"))

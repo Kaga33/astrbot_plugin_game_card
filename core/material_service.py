@@ -174,21 +174,6 @@ class MaterialService:
             raise MaterialError(usage)
         return name, replace(target, deficit=view.deficit, picture=view.picture, page=view.page), None
 
-    async def _progress_target(self, scope: Scope, args: str) -> tuple[str, MaterialQuery | CombinedQuery]:
-        if len(args) > 512:
-            raise MaterialError("请发送 /card 进度 主队，或在材料页直接发 /card 进度。")
-        words = args.split()
-        picture = words[-1] == "图片"
-        if words[-1] in ("图片", "文字"):
-            words.pop()
-        if len(words) == 1 and not re.search("[、,，]", words[0]):
-            target = await asyncio.to_thread(self.plans.get, scope, words[0])
-            return words[0], replace(target, picture=picture)
-        combined = await asyncio.to_thread(self.plans.combine, scope, " ".join(words))
-        if combined.page != 1 or combined.deficit or combined.picture:
-            raise MaterialError("请发送 /card 进度 主队 副队，末尾可加 图片 或 文字。")
-        return "", replace(combined, picture=picture)
-
     async def _inventory(self, scope: Scope, action: str, args: str, message_id: str) -> str:
         if not all(scope):
             raise MaterialError(_SCOPE)
@@ -210,11 +195,14 @@ class MaterialService:
                 if not key:
                     raise MaterialError("请指定当前材料页上的编号或完整材料名，例如 /card 明细 1。")
                 row = sheet.rows[sheet.names.index(key)]
-                stock = await asyncio.to_thread(self.inventory.read, scope)
                 await self._validate(scope, sheet)
+                stock = await asyncio.to_thread(self.inventory.read, scope)
                 if self.menus.get(scope) is not menu:
                     raise MaterialError(_CHANGED)
-                return replace(row, held=stock.get(gid, {}).get(key, 0)).detail_text(self.labels[gid])
+                detail = replace(row, held=stock.get(gid, {}).get(key, 0)).detail_text(self.labels[gid])
+                if sheet.progress:
+                    detail += "\n按进度页的累计需求核算，登记后发 /card 刷新 重算进度。"
+                return detail
             updates = ready_amounts(args, sheet.rows) if action == "备齐" else parse_updates(args, sheet.names)
             await self._validate(scope, sheet)
             if self.menus.get(scope) is not menu:
@@ -284,7 +272,7 @@ class MaterialService:
         if selected:
             query = selected
         elif named_progress:
-            saved_name, query = await self._progress_target(scope, args)
+            saved_name, query = await asyncio.to_thread(self.plans.progress_target, scope, args)
         elif action in ("计划", "试算"):
             saved_name, query, original = await self._open_plan(scope, args, trial=action == "试算")
         elif action == "合算":
@@ -334,11 +322,12 @@ class MaterialService:
             await self._validate(scope, sheet)
             return plan.text(interactive=False)
         image = await render(self.paths.for_game(gid), plan) if query.picture else None
-        if (await asyncio.to_thread(self.inventory.read, scope)).get(gid, {}) != stock:
-            raise MaterialError("库存已更新，请重新查询。")
         await self._validate(scope, sheet)
         if team:
             await self.teams.validate(scope, team)
+        # 校验档案、计划和队伍都可能让出事件循环，最后再对照一次库存。
+        if (await asyncio.to_thread(self.inventory.read, scope)).get(gid, {}) != stock:
+            raise MaterialError("库存已更新，请重新查询。")
         if self.menus.get(scope) is not previous:
             raise MaterialError(_CHANGED)
         self.menus.put(scope, Menu((), pages=plan.pages, materials=sheet))
