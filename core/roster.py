@@ -1,17 +1,15 @@
 """手动角色库。用户与会话联合隔离，文件中不保存账户标识或对话内容。"""
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
-from pathlib import Path
 
 from .aliases import AliasResolver, MultiGameAliasResolver, normalize_key, safe_filename
 from .choices import Menu, Scope
-from .paths import RuntimePaths, checked_game_id, resolved_runtime_path
-from .storage import durable_write_text, file_lock, sync_directory
+from .paths import RuntimePaths, checked_game_id
+from .storage import file_lock
+from .user_records import UserRecords
 
 Roster = dict[str, list[str]]
 
@@ -36,35 +34,9 @@ def _decode(raw: str) -> Roster:
     return data["games"]
 
 
-class RosterStore:
+class RosterStore(UserRecords[Roster]):
     def __init__(self, paths: RuntimePaths):
-        self.folder = paths.data_dir / "rosters"
-
-    def _path(self, scope: Scope) -> Path:
-        if not all(scope):
-            raise RosterError("无法确认当前会话和发送者，未读取或修改角色库。")
-        key = hashlib.sha256(json.dumps(scope, ensure_ascii=False).encode("utf-8")).hexdigest()
-        path = self.folder / (key + ".json")
-        if resolved_runtime_path(path) != path or path.is_symlink():
-            raise RosterError("角色库路径异常，请联系管理员检查。")
-        return path
-
-    def _read(self, path: Path) -> Roster:
-        try:
-            return _decode(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
-            return {}
-        except (ValueError, RecursionError) as exc:
-            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
-            path.replace(path.with_name(f"{path.name}.corrupt-{stamp}"))
-            raise RosterError("角色库损坏，原文件已备份。本次操作未执行，请联系管理员恢复。") from exc
-
-    def read(self, scope: Scope) -> Roster:
-        path = self._path(scope)
-        if not path.exists():
-            return {}
-        with file_lock(self.folder / ".lock"):
-            return self._read(path)
+        super().__init__(paths.data_dir / "rosters", "角色库", _decode, RosterError)
 
     def update(self, scope: Scope, action: str, changes: Mapping[str, Sequence[str]]) -> tuple[Roster, int]:
         if action not in {"添加", "删除", "清空角色"}:
@@ -96,11 +68,7 @@ class RosterStore:
                 else:
                     current.pop(gid, None)
             if changed:
-                if current:
-                    durable_write_text(path, json.dumps({"format": 1, "games": current}, ensure_ascii=False))
-                else:
-                    path.unlink(missing_ok=True)
-                    sync_directory(path.parent)
+                self._save(path, current)
             return current, changed
 
 

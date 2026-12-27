@@ -49,7 +49,7 @@ class StoreTests(unittest.TestCase):
 
     def test_corruption_and_failed_save(self):
         self.store.update(self.key, "添加", {"nte": ["妮夏"]})
-        with patch("core.roster.durable_write_text", side_effect=OSError), self.assertRaises(OSError):
+        with patch("core.user_records.durable_write_text", side_effect=OSError), self.assertRaises(OSError):
             self.store.update(self.key, "添加", {"nte": ["早雾"]})
         self.assertEqual(self.store.read(self.key), {"nte": ["妮夏"]})
         path = next(self.store.folder.glob("*.json"))
@@ -141,7 +141,7 @@ class LineupRules(unittest.TestCase):
             self.assertFalse(index.lineups("小刻")[0])
 
 
-class PersonalCommands(unittest.IsolatedAsyncioTestCase):
+class PersonalCommandCase(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -165,6 +165,8 @@ class PersonalCommands(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(replies[0][1], str)
         return replies[0][1]
 
+
+class PersonalCommands(PersonalCommandCase):
     async def test_names_and_aliases_atomic_edit_and_delete(self):
         with patch.object(self.plugin, "_refresh_catalog", side_effect=AssertionError):
             reply = await self.cmd("添加 异环 妮夏，鬼郎丸 达芙 达芙蒂尔", alias=True)

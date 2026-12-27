@@ -189,6 +189,52 @@ def _build_command_groups() -> list[dict[str, Any]]:
             ],
         },
         {
+            "title": "养成材料",
+            "perm_class": "",
+            "perm_label": "本地查询",
+            "items": [
+                {
+                    "usage": "/card 材料 鸣潮 安娜 长离 突破 2-4",
+                    "desc": "已突破二阶，计算升至四阶的用量。同一游戏最多合并四人。末尾可加「图片」。",
+                },
+                {
+                    "usage": "/card 材料 异环 妮夏 变轨技能 6-9",
+                    "desc": "可指定单项技能。省略技能名与区间、只写角色时，合计档案中的养成材料。",
+                },
+                {
+                    "usage": "/card 材料 终末地 小刻 战技 专精 1-3",
+                    "desc": "终末地的精英化、技能和专精分开算。绝区零可查晋升、核心技与主动技能估算。",
+                },
+                {
+                    "usage": "/card 选 1 材料",
+                    "desc": "从图鉴选人。逐级明细不足时可查整组。管理员可用 /card sync 鸣潮 单人 长离 更新。",
+                },
+            ],
+        },
+        {
+            "title": "库存与缺口",
+            "perm_class": "mod",
+            "perm_label": "按会话隔离",
+            "items": [
+                {
+                    "usage": "/card 库存 1=10 2=5",
+                    "desc": "查材料后 2 分钟内按本页编号填写持有量。填 0 移除。查询不会消耗库存。",
+                },
+                {
+                    "usage": "/card 缺口 图片 · /card 清单",
+                    "desc": "只列还缺或待核的材料，或切回完整清单。翻页后按新页编号登记。",
+                },
+                {
+                    "usage": "/card 库存 鸣潮",
+                    "desc": "查看当前会话里自己登记的库存，省略游戏可查全部。群内回复对群成员可见。",
+                },
+                {
+                    "usage": "/card 清空库存 鸣潮",
+                    "desc": "仅删除当前会话里本人登记的鸣潮库存。清除所有游戏请明确写「全部」。",
+                },
+            ],
+        },
+        {
             "title": "我的角色与配队",
             "perm_class": "mod",
             "perm_label": "按会话隔离",
@@ -483,7 +529,7 @@ def render_panel(source: Path | str, target_png: Path | None = None) -> tuple[in
             page.set_viewport_size({"width": 900, "height": max(1200, int(measured_height) + 40)})
             page.wait_for_timeout(120)
             if target_png is None:
-                # 含个人角色库的信息只在内存中生成和传递，不写入公共图片缓存。
+                # 含角色库或库存的信息只在内存中生成和传递，不写入公共图片缓存。
                 return page.locator("#card-root").screenshot(type="png")
             target_png.parent.mkdir(parents=True, exist_ok=True)
             with staging_file(target_png) as tmp_png:

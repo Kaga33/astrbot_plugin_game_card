@@ -107,7 +107,14 @@ def _seed(plugin, core):
             {"name": SAMPLE}, {"name": "队员甲"}, {"name": "队员乙"},
         ]}]},
         "skills": {"priority": [{"name": "技能", "rank": 1}]},
-        "materials": {"ascension_90": [{"name": "材料"}], "skill_upgrade": [{"name": "材料"}]},
+        "materials": {
+            "ascension_90": [{"name": "贝币", "count": 170000}, {"name": "测试材料", "count": 8}],
+            "skill_upgrade": [{"name": "贝币", "count": 2030000}],
+            "steps": {"ascension_90": {"突破": [
+                {"贝币": 5000, "测试材料": 8}, {"贝币": 10000}, {"贝币": 15000},
+                {"贝币": 20000}, {"贝币": 40000}, {"贝币": 80000},
+            ]}},
+        },
     }
     (gp.chars_dir / f"{SAMPLE}.json").write_text(json.dumps(card), encoding="utf-8")
     png = Path("data/plugins") / NAME / "logo.png"
@@ -125,7 +132,7 @@ def _catalog(core):
 
 async def _test():
     from astrbot.core import astrbot_config, db_helper, sp
-    import astrbot.api  # 4.17 需要先初始化公共 API。
+    import_module("astrbot.api")  # 4.17 需要先初始化公共 API。
     from astrbot.core.astrbot_config_mgr import AstrBotConfigManager
     from astrbot.core.event_bus import EventBus
     from astrbot.core.message.components import Image, Plain
@@ -193,7 +200,8 @@ async def _test():
         await config.initialize()
     queue = asyncio.Queue()
     astrbot_config["provider_settings"]["enable"] = False
-    astrbot_config["platform_settings"]["rate_limit"]["count"] = 55
+    astrbot_config["admins_id"] = ["bot-admin"]
+    astrbot_config["platform_settings"]["rate_limit"]["count"] = 70
     providers = SimpleNamespace(llm_tools=FunctionToolManager(), get_using_provider=lambda **kw: None,
                                 get_using_provider_async=AsyncMock(return_value=None))
     ctx = Context(queue, astrbot_config, db_helper, providers,
@@ -210,13 +218,13 @@ async def _test():
     commands = 0
     single_replies = 0
 
-    async def command(sid, cmd, expected_handler):
+    async def command(sid, cmd, expected_handler, *, sender="operator"):
         nonlocal commands, single_replies
         commands += 1
         msg = AstrBotMessage()
         msg.type = MessageType.GROUP_MESSAGE
         msg.self_id, msg.message_id = "bot", str(commands)
-        msg.sender = MessageMember("operator", "管理员")
+        msg.sender = MessageMember(sender, "管理员")
         msg.message_str, msg.message = cmd, [Plain(cmd)]
         msg.session_id = msg.group_id = sid
         msg.raw_message = {"sender": {"role": "admin"}}
@@ -318,6 +326,14 @@ async def _test():
         for group in ("a", "b"):
             mine = await command(group, "/card 图鉴 鸣潮 已登记 文字", "on_card_direct_query")
             assert isinstance(mine, Plain) and (SAMPLE in mine.text) == (group == "a")
+        material = await command("a", "/card 选 1 材料", "on_card_direct_query")
+        assert isinstance(material, Plain) and "2,200,000" in material.text
+        changed = await command("a", "/card 库存 1=30000 2=8", "on_card_direct_query")
+        assert isinstance(changed, Plain) and "已更新 2 种" in changed.text
+        deficit = await command("a", "/card 缺口", "on_card_direct_query")
+        assert isinstance(deficit, Plain) and "2,170,000" in deficit.text and "测试材料" not in deficit.text
+        other = await command("b", "/card 库存 鸣潮", "on_card_direct_query")
+        assert isinstance(other, Plain) and "暂无" in other.text
         assert await patrol() == 1
         assert "已发送 1" in await subscriptions("a")
         assert "待发送 1" in await subscriptions("b", "/card   subs")
@@ -331,6 +347,31 @@ async def _test():
         await subscribe("c", "/card  sub 鸣潮")
         saved = await command("a", "/一图流 我的角色 鸣潮", "cmd_yituliu_alias")
         assert isinstance(saved, Plain) and SAMPLE in saved.text
+        expired = await command("a", "/card 库存 1=0", "on_card_direct_query")
+        assert isinstance(expired, Plain) and "过期" in expired.text
+        stored = await command("a", "/一图流 库存 鸣潮", "cmd_yituliu_alias")
+        assert isinstance(stored, Plain) and "30,000" in stored.text
+        material = await command("a", f"/card 材料 鸣潮 {SAMPLE} 突破 2-4", "on_card_direct_query")
+        assert isinstance(material, Plain) and "35,000" in material.text and "缺 5,000" in material.text
+        with patch.object(import_module(f"data.plugins.{NAME}.main"), "render_materials",
+                          return_value=expected) as rendered:
+            pic = await command("a", "/card 缺口 图片", "on_card_direct_query")
+            rendered.assert_called_once()
+            assert isinstance(pic, Image)
+            await assert_original_image(pic)
+        cleared = await command("a", "/card 清空库存 鸣潮", "on_card_direct_query")
+        assert isinstance(cleared, Plain) and "共 2 种" in cleared.text
+        with patch.object(plugin, "_run_single_sync_background") as single, \
+                patch.object(plugin, "_run_multi_sync_background") as bulk:
+            denied = await command("a", f"/一图流 sync 鸣潮 单人 {SAMPLE}", "cmd_yituliu_alias")
+            assert isinstance(denied, Plain) and "权限不足" in denied.text
+            single.assert_not_called()
+            started = await command("a", f"/card sync 鸣潮 单人 {SAMPLE}", "card_sync", sender="bot-admin")
+            assert isinstance(started, Plain) and "正在核对" in started.text
+            await plugin._sync_task
+            single.assert_awaited_once()
+            assert single.await_args.args[1:] == (GAME, SAMPLE)
+            bulk.assert_not_called()
         reply = await command("a", "/card 我的配队 鸣潮", "on_card_direct_query")
         assert isinstance(reply, Plain) and "已登记 1 位" in reply.text and "缺 队员甲、队员乙" in reply.text
         # 本地宿主禁用浏览器进程。这一步用随包图片单独验证内存发送和指令路由。

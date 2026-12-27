@@ -24,6 +24,7 @@ cards/
 kb_docs/
 output/
 /rosters/
+/inventories/
 data/chars/
 data/plugin_data/
 data/sample_char.json

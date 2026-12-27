@@ -434,6 +434,33 @@ class AliasResolver:
             return sorted(p.stem for p in d.glob("*.json") if _is_public_file(p, ".json"))
 
 
+def select_sync_targets(catalog: list[dict], resolver: AliasResolver, chars: Sequence[str] | None,
+                        *, exact_char: bool = False) -> list[dict]:
+    """手动单人更新已由目录核名，子进程不再模糊匹配。普通同步保留原有别名和前缀。"""
+    if exact_char:
+        if not chars or len(chars) != 1 or not normalize_key(chars[0]):
+            raise ValueError("单人同步必须使用一个完整角色名")
+        name = chars[0]
+        matches = [row for row in catalog if normalize_key(row.get("name", "")) == normalize_key(name)]
+        if len(matches) != 1 or matches[0].get("name") != name:
+            raise ValueError("当前目录无法唯一确认目标角色，已取消单人同步")
+        return matches
+    if not chars:
+        return catalog
+    names = [str(row["name"]) for row in catalog if row.get("name")]
+    matched: set[str] = set()
+    for raw in chars:
+        if not raw or not raw.strip():
+            continue
+        result = resolver.match_candidates(raw, names, allow_prefix=True, allow_substring=False)
+        if result.canonical:
+            matched.add(normalize_key(result.canonical))
+        else:
+            matched.add(normalize_key(raw))
+            matched.add(normalize_key(resolver.resolve_name(raw)))
+    return [row for row in catalog if normalize_key(row.get("name", "")) in matched]
+
+
 class MultiGameAliasResolver:
     """按 game_id 隔离作用域的多游戏别名与本地卡片解析器。"""
 

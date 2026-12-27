@@ -395,6 +395,7 @@ class BaseGameAdapter(ABC):
         self,
         *,
         chars: list[str] | None = None,
+        exact_char: bool = False,
         limit: int = 0,
         force: bool = False,
         fix_missing: bool = False,

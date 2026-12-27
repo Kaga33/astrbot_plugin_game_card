@@ -9,7 +9,7 @@ from typing import Any, ClassVar
 
 from ...card_transaction import recover_game
 from ...sync_result import read_local_profile
-from ...aliases import normalize_key, safe_filename
+from ...aliases import normalize_key, safe_filename, select_sync_targets
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
 from ...legacy_guides import unverified_recommendations, verified_guide_view
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides, unique_catalog_entries
@@ -283,6 +283,7 @@ class NteAdapter(BaseGameAdapter):
         self,
         *,
         chars: list[str] | None = None,
+        exact_char: bool = False,
         limit: int = 0,
         force: bool = False,
         fix_missing: bool = False,
@@ -299,6 +300,8 @@ class NteAdapter(BaseGameAdapter):
         recover_game(game_paths)
         template_hash = get_template_hash(self.get_template_path())
 
+        if exact_char and render_only:
+            raise ValueError("单人目录核验不能与离线重绘同时使用")
         if render_only:
             stats = render_local_cards(
                 char_names=chars,
@@ -369,20 +372,7 @@ class NteAdapter(BaseGameAdapter):
         )
 
         resolver = self.get_resolver(runtime_paths=root_paths)
-        targets = catalog
-        if chars:
-            all_names = [str(c.get("name") or "") for c in catalog if c.get("name")]
-            matched_norms: set[str] = set()
-            for c in chars:
-                if not c or not c.strip():
-                    continue
-                res = resolver.match_candidates(c, all_names, allow_prefix=True, allow_substring=False)
-                if res.canonical:
-                    matched_norms.add(normalize_key(res.canonical))
-                else:
-                    matched_norms.add(normalize_key(c))
-                    matched_norms.add(normalize_key(resolver.resolve_name(c)))
-            targets = [ch for ch in targets if normalize_key(ch.get("name", "")) in matched_norms]
+        targets = select_sync_targets(catalog, resolver, chars, exact_char=exact_char)
         if fix_missing:
             targets = [
                 ch

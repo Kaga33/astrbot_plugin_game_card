@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .atlas import AtlasQuery
+    from .materials import MaterialMenu, MaterialQuery
 
 CHOICE_TTL = 30
 ATLAS_TTL = 120
@@ -24,6 +25,7 @@ class Choice:
     preview: bool = False
     picture: bool = False
     page: int = 1
+    material: MaterialQuery | None = None
 
 
 @dataclass(frozen=True)
@@ -31,6 +33,7 @@ class Menu:
     choices: tuple[Choice, ...]
     atlas: AtlasQuery | None = None
     pages: int = 1
+    materials: MaterialMenu | None = None
 
 
 class Menus:
@@ -50,7 +53,7 @@ class Menus:
         now = time.monotonic()
         self._expire(now)
         self._menus.pop(scope, None)
-        ttl = ATLAS_TTL if menu.atlas else CHOICE_TTL
+        ttl = ATLAS_TTL if menu.atlas or menu.materials else CHOICE_TTL
         self._menus[scope] = now + ttl, menu
         if len(self._menus) > self._limit:
             self._menus.popitem(last=False)

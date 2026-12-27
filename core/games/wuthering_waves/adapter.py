@@ -14,7 +14,7 @@ from typing import Any, ClassVar
 
 from ...card_transaction import recover_game
 from ...sync_result import read_local_profile
-from ...aliases import normalize_key, safe_filename
+from ...aliases import normalize_key, safe_filename, select_sync_targets
 from ...dict_cache import card_regressions
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import (
@@ -293,6 +293,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
         self,
         *,
         chars: list[str] | None = None,
+        exact_char: bool = False,
         limit: int = 0,
         force: bool = False,
         fix_missing: bool = False,
@@ -309,6 +310,8 @@ class WutheringWavesAdapter(BaseGameAdapter):
         recover_game(game_paths)
         template_hash = get_template_hash(self.get_template_path())
 
+        if exact_char and render_only:
+            raise ValueError("单人目录核验不能与离线重绘同时使用")
         if render_only:
             stats = render_local_cards(
                 char_names=chars,
@@ -386,20 +389,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 weapon_by_name = {w["name"]: w for w in weapon_records if w.get("name")}
                 print(f"[INIT] Cached {len(weapon_records)} weapons.")
 
-                targets = resonator_records
-                if chars:
-                    all_names = [str(r.get("name") or "") for r in resonator_records if r.get("name")]
-                    matched_norms: set[str] = set()
-                    for c in chars:
-                        if not c or not c.strip():
-                            continue
-                        res = resolver.match_candidates(c, all_names, allow_prefix=True, allow_substring=False)
-                        if res.canonical:
-                            matched_norms.add(normalize_key(res.canonical))
-                        else:
-                            matched_norms.add(normalize_key(c))
-                            matched_norms.add(normalize_key(resolver.resolve_name(c)))
-                    targets = [r for r in targets if normalize_key(r.get("name", "")) in matched_norms]
+                targets = select_sync_targets(resonator_records, resolver, chars, exact_char=exact_char)
                 if fix_missing:
                     targets = [
                         r for r in targets

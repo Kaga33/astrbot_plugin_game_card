@@ -41,6 +41,10 @@ try:
     from .core.help_card import render_panel
     from .core.lineups import parse_view, plan
     from .core.lineup_view import render_lineups
+    from .core.materials import MaterialError, MaterialQuery
+    from .core.material_service import MaterialService
+    from .core.material_steps import GROUPS, verified_groups
+    from .core.material_view import render_materials
     from .core.roster import RosterError, RosterStore, from_menu, resolve_changes, roster_text, save_changes
     from .core.quick_card import parse_mode, quick_html, render_quick, summarize
     from .core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
@@ -89,6 +93,10 @@ except ImportError:
     from core.help_card import render_panel
     from core.lineups import parse_view, plan
     from core.lineup_view import render_lineups
+    from core.materials import MaterialError, MaterialQuery
+    from core.material_service import MaterialService
+    from core.material_steps import GROUPS, verified_groups
+    from core.material_view import render_materials
     from core.roster import RosterError, RosterStore, from_menu, resolve_changes, roster_text, save_changes
     from core.quick_card import parse_mode, quick_html, render_quick, summarize
     from core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
@@ -377,7 +385,7 @@ def _handle_card_errors(handler):
         try:
             async for result in handler(self, event, *args, **kwargs):
                 yield result
-        except (CardDeliveryHeld, RosterError) as exc:
+        except (CardDeliveryHeld, RosterError, MaterialError) as exc:
             event.stop_event()
             yield event.plain_result(str(exc))
         except CardRecoveryError as exc:
@@ -498,6 +506,9 @@ class GameCardPlugin(Star):
         self._avatar_slots = asyncio.Semaphore(4)
         self._menus = Menus()
         self._rosters = RosterStore(self.paths)
+        self._materials = MaterialService(
+            self.paths, self.multi_resolver, self.adapters, self._menus, self._catalog_previews,
+        )
         self._catalog_slots = asyncio.Semaphore(3)
         self._catalog_query_timeout = 12.0
         self._catalog_probe_inflight: dict[str, asyncio.Task[CatalogNames]] = {}
@@ -859,24 +870,30 @@ class GameCardPlugin(Star):
             except Exception:
                 pass
 
-    async def _sync_single_char_subprocess(self, game_id: str, char_name: str) -> tuple[bool, str]:
+    async def _sync_single_char_subprocess(
+        self, game_id: str, char_name: str, *, exact_refresh: bool = False,
+    ) -> tuple[bool, str]:
         """在外部 Playwright Python 子进程中同步并渲染指定单个角色。"""
         acquired = await self._acquire_sync_lock_with_timeout(self._on_demand_lock_wait)
         if not acquired:
             return False, _SYNC_BUSY
         try:
+            if exact_refresh:
+                return await self._run_card_subprocess(game_id, char_name, offline=False, exact_refresh=True)
             return await self._run_card_subprocess(game_id, char_name, offline=False)
         finally:
             await self._release_sync_lock()
 
     async def _run_card_subprocess(
-        self, game_id: str, char_name: str, *, offline: bool,
+        self, game_id: str, char_name: str, *, offline: bool, exact_refresh: bool = False,
     ) -> tuple[bool, str]:
         self.paths.ensure_dirs()
         py_exe = await asyncio.to_thread(_select_sync_python, self.sync_python_path)
         cmd = [py_exe, "cli.py", "--game", game_id]
         if offline:
             cmd.extend(["--offline", f"--render-cached={char_name}"])
+        elif exact_refresh:
+            cmd.extend(["--sync", "--force", f"--exact-char={char_name}"])
         else:
             cmd.extend(["--sync", "--char", char_name])
         if not offline and self.http_proxy:
@@ -1523,8 +1540,20 @@ class GameCardPlugin(Star):
             return event.plain_result("角色库已更新，请重新查询。")
         return image if image is not None else event.plain_result(result.text())
 
+    async def _material_reply(self, event, action: str, args: str, selected: MaterialQuery | None = None):
+        async def render(gp, plan):
+            return await self._render_personal(event, render_materials, gp, plan)
+
+        try:
+            result = await self._materials.reply(
+                self._menu_scope(event), action, args, self.enabled_games, render, selected,
+            )
+        except (OSError, ValueError, RecursionError):
+            return event.plain_result("材料或库存读写失败，请联系管理员检查本地数据目录。")
+        return event.plain_result(result) if isinstance(result, str) else result
+
     async def _select_result(self, event, args: str):
-        match = re.fullmatch(r"([0-9]{1,2})(?:\s+(简|配装|状态|配队|手法|文字))?", args)
+        match = re.fullmatch(r"([0-9]{1,2})(?:\s+(简|配装|状态|配队|手法|文字|材料))?", args)
         if not match:
             yield event.plain_result("请使用 /card 选 1，也可以指定速查形式，例如 /card 选 1 简。")
             return
@@ -1547,6 +1576,10 @@ class GameCardPlugin(Star):
             yield event.plain_result(f"「{name}」仍为预告，请在开放后重新查询。")
             return
         mode = match[2] or pick.mode
+        if mode == "材料":
+            target = pick.material or MaterialQuery(gid, (name,))
+            yield await self._material_reply(event, mode, "", target)
+            return
         if mode == "我的配队":
             try:
                 data = await asyncio.to_thread(self._rosters.read, self._menu_scope(event))
@@ -1801,6 +1834,15 @@ class GameCardPlugin(Star):
                 yield await self._personal_reply(event, action, args)
             except (OSError, ValueError):
                 yield event.plain_result("角色库读写失败，请联系管理员检查本地数据目录。")
+            return
+        if self._materials.handles(self._menu_scope(event), action):
+            event.stop_event()
+            yield await self._material_reply(event, action, args)
+            return
+        suffix = query.rsplit(None, 1)
+        if len(suffix) == 2 and suffix[1] == "材料" and action not in {"图鉴", "atlas", "选", "选择", "pick"}:
+            event.stop_event()
+            yield await self._material_reply(event, "材料", suffix[0])
             return
         if action in {"图鉴", "atlas", "上一页", "下一页", "刷新"}:
             event.stop_event()
@@ -2202,6 +2244,20 @@ class GameCardPlugin(Star):
 
         tail = _extract_command_tail(event, _SYNC_PATTERNS)
         tokens = [t for t in re.split(r"[\s,，、]+", tail) if t]
+        if "单人" in tokens:
+            gid = resolve_game_id(tokens[0], adapters=self.adapters)
+            if (len(tokens) != 3 or tokens[1] != "单人" or not gid or not normalize_key(tokens[2])
+                    or safe_filename(tokens[2]) != tokens[2] or len(tokens[2]) > 80):
+                yield event.plain_result("请提供一款游戏和一个完整角色名，例如 /card sync 鸣潮 单人 长离。")
+                return
+            if gid not in self.enabled_games:
+                yield event.plain_result("该游戏未启用，未启动单人更新。")
+                return
+            self._sync_task = asyncio.create_task(
+                self._run_single_sync_background(event.unified_msg_origin, gid, tokens[2])
+            )
+            yield event.plain_result(f"正在核对《{self._adapter_display_map()[gid]}》目录，仅更新「{tokens[2]}」。")
+            return
         force = False
         fix_missing = False
         game_tokens: list[str] = []
@@ -2289,6 +2345,51 @@ class GameCardPlugin(Star):
             return stderr_clean[-250:]
         stdout_clean = (stdout_text or "").strip()
         return stdout_clean[-250:]
+
+    async def _single_sync_report(self, gid: str, requested: str) -> str:
+        """管理员主动请求时才更新指定角色。记录任务前后的版本，避免将旧档误报为新结果。"""
+        name, ambiguous = await asyncio.wait_for(self._lookup_catalog_entry_match(
+            gid, requested, allow_prefix=False, allow_substring=False,
+        ), timeout=self._catalog_query_timeout)
+        if not name or name != requested or ambiguous:
+            return "无法在目录中唯一核实该全名，未启动更新。请检查角色全名和目录状态。"
+        if normalize_key(name) in self._catalog_previews(gid):
+            return "角色仍为预告，未启动更新。"
+        adapter = self._get_adapter(gid)
+        adapter.check_card_delivery(name, self.paths)
+        key = (gid, name)
+        if key in self._in_flight_chars:
+            return "该角色正在同步，请稍后重试。"
+        gp = self.paths.for_game(gid)
+        self._in_flight_chars.add(key)
+        try:
+            before, _ = await asyncio.to_thread(SyncSnapshot.read, gp, name)
+            ok, detail = await self._sync_single_char_subprocess(gid, name, exact_refresh=True)
+            if not ok:
+                return _SYNC_BUSY if detail == _SYNC_BUSY else "单人同步未完成，请管理员检查日志。"
+            after, data = await asyncio.to_thread(SyncSnapshot.read, gp, name)
+            adapter.check_card_delivery(name, self.paths)
+            if (not after.refreshed(before) or not data or data["character"].get("name") != name
+                    or normalize_key(name) in self._catalog_previews(gid)):
+                return "未核实到该角色的新档案和图片，请检查来源和本地资料。"
+            groups = verified_groups(gid, data)
+            labels = [g.title for g in GROUPS.get(gid, ()) if g.key in groups]
+            return ("已更新档案和卡片。可核对的材料明细有 " + "、".join(labels) + "。" if labels else
+                    "已更新档案和卡片，来源暂未提供完整的可拆分材料明细。")
+        finally:
+            self._in_flight_chars.discard(key)
+
+    async def _run_single_sync_background(self, umo: str, gid: str, name: str) -> None:
+        try:
+            summary = await self._single_sync_report(gid, name)
+        except CardDeliveryHeld as exc:
+            summary = str(exc)
+        except asyncio.TimeoutError:
+            summary = "目录核验超时，未启动更新。"
+        except Exception as exc:
+            logger.exception(f"[game_card] 单人同步异常 ({gid}/{name}): {exc}")
+            summary = "单人更新未完成，请管理员检查日志。"
+        await self._send_sync_report(umo, f"《{self._adapter_display_map()[gid]}》{name}　{summary}")
 
     async def _run_multi_sync_background(
         self,
@@ -2384,6 +2485,9 @@ class GameCardPlugin(Star):
         finally:
             self._sync_proc = None
 
+        await self._send_sync_report(umo, report)
+
+    async def _send_sync_report(self, umo: str, report: str) -> None:
         try:
             await self.context.send_message(umo, MessageChain().message(report))
         except Exception as e:
