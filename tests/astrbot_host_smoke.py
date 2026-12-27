@@ -410,10 +410,18 @@ async def _test():
         assert "60,000" in costs.text and "合计需 105,000" in costs.text
         stored = await command("a", "/card 保存计划 全队", "on_card_direct_query")
         assert isinstance(stored, Plain) and "已保存" in stored.text
+        trial = await command("a", "/card 试算 全队 3-4 2-3 4-5", "on_card_direct_query")
+        assert isinstance(trial, Plain) and "试算未保存" in trial.text and "需 75,000" in trial.text
         cleared = await command("a", "/card 清空角色 鸣潮", "on_card_direct_query")
         assert isinstance(cleared, Plain) and "已清除 1 条" in cleared.text
         reopened = await command("a", "/card 计划 全队", "on_card_direct_query")
         assert isinstance(reopened, Plain) and "需 105,000" in reopened.text
+        trial = await command("a", "/card 试算 全队 3-4 2-3 4-5", "on_card_direct_query")
+        assert isinstance(trial, Plain) and "需 75,000" in trial.text
+        revised = await command("a", "/card 保存计划 全队 覆盖", "on_card_direct_query")
+        assert isinstance(revised, Plain) and "已保存" in revised.text
+        reopened = await command("a", "/card 计划 全队", "on_card_direct_query")
+        assert isinstance(reopened, Plain) and "需 75,000" in reopened.text and "试算未保存" not in reopened.text
         cleared = await command("a", "/card 清空计划 全部", "on_card_direct_query")
         assert isinstance(cleared, Plain) and "共 1 个" in cleared.text
         for name in ("队员甲", "队员乙"):

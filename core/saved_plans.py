@@ -100,7 +100,8 @@ class PlanStore(UserRecords[Plans]):
             raise MaterialError(f"当前会话没有「{name}」。发送 /card 我的计划 查看已保存的计划。")
         return query
 
-    def save(self, scope: Scope, name: str, query: MaterialQuery, *, overwrite: bool = False) -> bool:
+    def save(self, scope: Scope, name: str, query: MaterialQuery, *, overwrite: bool = False,
+             expected: MaterialQuery | None = None) -> bool:
         check_title(name)
         target = query.target()
         try:
@@ -112,13 +113,15 @@ class PlanStore(UserRecords[Plans]):
         with file_lock(self.folder / ".lock"):
             plans = self._read(path)
             previous = _find(plans, name)
+            if expected is not None and previous != expected:
+                raise MaterialError("原计划已变动，本次未保存。请重新打开计划。")
             if previous == target:
                 return False
             if previous:
-                if not overwrite:
-                    raise MaterialError(f"「{name}」已有其他目标。请换名，或发 /card 保存计划 {name} 覆盖。")
                 if previous.game_id != target.game_id:
                     raise MaterialError("不能跨游戏覆盖同名计划。请换名或先删除旧计划。")
+                if not overwrite:
+                    raise MaterialError(f"「{name}」已有其他目标。请换名，或发 /card 保存计划 {name} 覆盖。")
             elif sum(map(len, plans.values())) >= MAX_PLANS:
                 raise MaterialError(f"当前会话最多保存 {MAX_PLANS} 个计划。请先用 /card 删除计划 <名称> 腾出位置。")
             plans.setdefault(target.game_id, {})[name] = target
@@ -150,5 +153,6 @@ def plans_text(plans: Plans, labels: Mapping[str, str], game: str | None) -> str
     lines = [f"我的养成计划 · 仅当前会话｜共 {len(rows)} 个"]
     for name, target in rows:
         lines.append(f"「{name}」{labels.get(target.game_id, target.game_id)}｜{target.describe()}")
-    lines.extend((f"重算材料 /card 计划 {first}　可加 缺口 或 图片", f"移除目标 /card 删除计划 {first}"))
+    lines.extend((f"重算材料 /card 计划 {first}　可加 缺口 或 图片",
+                  f"换个目标试算 /card 试算 {first} 突破 2-4", f"移除目标 /card 删除计划 {first}"))
     return "\n".join(lines)

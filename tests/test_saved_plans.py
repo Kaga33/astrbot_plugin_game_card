@@ -141,11 +141,90 @@ class PlanStoreTests(unittest.TestCase):
             self.store.clear(self.scope, None)
         self.assertEqual(outside.read_text(encoding="utf-8"), "original")
 
+    def test_trial_compare_and_save_cannot_resurrect_or_replace_another_edit(self):
+        original = self.target.target()
+        revised = query("ww 安娜 长离 突破 3-4 4-5")
+        newer = query("ww 安娜 长离 突破 3-6 4-6")
+        self.store.save(self.scope, "主队", original)
+        self.store.save(self.scope, "主队", newer, overwrite=True)
+        with self.assertRaisesRegex(MaterialError, "已变动"):
+            self.store.save(self.scope, "主队", revised, overwrite=True, expected=original)
+        self.assertEqual(self.store.get(self.scope, "主队"), newer)
+        self.store.delete(self.scope, "主队")
+        with self.assertRaisesRegex(MaterialError, "已变动"):
+            self.store.save(self.scope, "主队", revised, overwrite=True, expected=newer)
+        self.assertFalse(self.store.read(self.scope))
+
 
 class PlanCommands(PersonalCommandCase):
     def seed(self):
         store_card(self.plugin.paths, profile("安娜"))
         return store_card(self.plugin.paths, profile())
+
+    async def test_trial_preserves_bound_roles_and_defers_new_progress_until_explicit_save(self):
+        self.seed()
+        await self.cmd("材料 ww 安娜 长离 突破 2-4 3-5")
+        await self.cmd("库存 1=10")
+        await self.cmd("保存计划 主队")
+        file = next(self.plugin._materials.plans.folder.glob("*.json"))
+        original = file.read_bytes()
+        with patch.object(self.plugin.multi_resolver, "resolve_any_game_detailed", side_effect=AssertionError):
+            preview = await self.cmd("试算 主队 3-4 4-5", alias=True)
+            self.assertIn("安娜 3→4 阶、长离 4→5 阶", preview)
+            self.assertIn("需 24　有 10　缺 14", preview)
+            self.assertIn("试算未保存", preview)
+            self.assertIn("/card 保存计划 主队 覆盖", preview)
+            self.assertIn("试算未保存", await self.cmd("刷新"))
+            self.assertIn("试算未保存", await self.cmd("缺口"))
+            self.assertIn("长离 · 突破 4→5 阶　16", await self.cmd("明细 贝币"))
+            self.assertIn("安娜 2→4 阶", await self.cmd("我的计划"))
+            self.assertIn("已有其他目标", await self.cmd("保存计划 主队"))
+            self.assertEqual(file.read_bytes(), original)
+            self.assertIn("已保存", await self.cmd("保存计划 主队 覆盖"))
+            self.assertNotIn("试算未保存", await self.cmd("清单"))
+            self.assertIn("缺 14", await self.cmd("明细 1"))
+            self.assertIn("需 24", await self.cmd("计划 主队"))
+            self.assertIn("试算未保存", await self.cmd("试算 主队 突破 0-1"))
+            self.assertIn("已保存", await self.cmd("保存计划 另一队"))
+            self.assertIn("需 24", await self.cmd("计划 主队"))
+            self.assertIn("需 2", await self.cmd("计划 另一队"))
+
+    async def test_trial_checks_purpose_and_stage_bounds_and_never_substitutes_members(self):
+        self.seed()
+        await self.cmd("材料 ww 长离 安娜")
+        await self.cmd("保存计划 全部目标")
+        for cmd, hint in (
+            ("试算", "请指定"), ("试算 全部目标", "请指定"), ("试算 全部目标 1-3", "用途"),
+            ("试算 全部目标 安娜 突破 2-4", "已确定"), ("试算 全部目标 突破 0-8", "范围"),
+            ("试算 全部目标 突破 1-2 2-3 3-4", "每人"), ("试算 全部目标 图片", "请指定"),
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIn(hint, await self.cmd(cmd))
+                self.assertIn("过期", await self.cmd("保存计划 全部目标 覆盖"))
+        self.assertIn("没有", await self.cmd("试算 全部目标 突破", group="elsewhere"))
+        self.assertIn("需 326", await self.cmd("计划 全部目标"))
+        self.assertIn("需 126", await self.cmd("试算 全部目标 突破"))
+        self.assertIn("需 200", await self.cmd("试算 全部目标 技能"))
+        self.assertIn("已保存", await self.cmd("保存计划 训练"))
+        self.assertIn("需 200", await self.cmd("计划 训练"))
+
+    async def test_trial_image_suppressed_when_source_plan_changes(self):
+        self.seed()
+        await self.cmd("材料 ww 长离 突破 0-4")
+        await self.cmd("保存计划 主队")
+
+        def change(gp, plan):
+            self.assertTrue(plan.trial)
+            self.assertEqual(plan.query.interval, (2, 4))
+            self.plugin._materials.plans.save(("g", "p"), "主队", query("ww 安娜"), overwrite=True)
+            return b"old"
+
+        with patch.object(self.module.Comp.Image, "fromBytes", create=True), \
+                patch.object(self.module, "render_materials", side_effect=change) as render:
+            self.assertIn("已更新", await self.cmd("试算 主队 2-4 图片"))
+            render.assert_called_once()
+        self.assertIn("过期", await self.cmd("保存计划 主队 覆盖"))
+        self.assertIn("安娜", await self.cmd("计划 主队"))
 
     async def test_reopen_after_expiry_recalculates_profiles_and_inventory(self):
         self.seed()

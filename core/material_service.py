@@ -26,7 +26,7 @@ from .team_materials import TeamMaterials
 
 _PAGE = {"上一页": -1, "下一页": 1, "刷新": 0}
 _MANAGE = {"保存计划", "我的计划", "删除计划", "清空计划"}
-_OPEN = {"材料", "队伍材料", "计划"}
+_OPEN = {"材料", "队伍材料", "计划", "试算"}
 _EXPIRED = "材料清单未打开或已过期，请重新查询，例如 /card 材料 异环 妮夏。"
 _CHANGED = "材料清单已变动，请重新查询。"
 _SCOPE = "无法确认当前会话和发送者，未读取或修改库存。"
@@ -73,7 +73,7 @@ class MaterialService:
     async def _validate(self, scope: Scope, sheet: MaterialMenu) -> None:
         if sheet.saved_name:
             current = await asyncio.to_thread(self.plans.get, scope, sheet.saved_name)
-            if current != sheet.query.target():
+            if current != (sheet.original or sheet.query.target()):
                 raise MaterialError("计划目标已更新，请重新打开计划。")
         adapter = self.adapters[sheet.query.game_id]
         if not await asyncio.to_thread(sheet.current, adapter, self.paths):
@@ -96,7 +96,12 @@ class MaterialService:
             await self._validate(scope, active)
             if self.menus.get(scope) is not menu:
                 raise MaterialError(_CHANGED)
-            changed = await asyncio.to_thread(self.plans.save, scope, name, active.query, overwrite=len(parts) == 2)
+            expected = (active.original or active.query.target()) if name == active.saved_name else None
+            changed = await asyncio.to_thread(self.plans.save, scope, name, active.query,
+                                              overwrite=len(parts) == 2, expected=expected)
+            if self.menus.get(scope) is menu:
+                saved = replace(active, saved_name=name, original=None)
+                self.menus.put(scope, replace(menu, materials=saved))
             status = "已保存" if changed else "已存在，目标未变"
             return (f"「{name}」{status}。{self.labels[active.query.game_id]} · {active.query.describe()}\n"
                     f"发送 /card 计划 {name} 缺口 按最新档案和库存重算。")
@@ -120,27 +125,34 @@ class MaterialService:
             raise MaterialError("请使用 /card 我的计划 或 /card 我的计划 鸣潮。")
         return plans_text(await asyncio.to_thread(self.plans.read, scope), self.labels, game)
 
-    async def _open_plan(self, scope: Scope, args: str) -> tuple[str, MaterialQuery]:
+    async def _open_plan(self, scope: Scope, args: str, *, trial: bool) -> tuple[str, MaterialQuery, MaterialQuery | None]:
         parts = args.split(maxsplit=1)
-        usage = "请使用 /card 计划 主队，可加 缺口、图片 或 第2页。另存目标请先重新查材料。"
-        if not parts:
+        usage = ("请指定计划和新进度，例如 /card 试算 主队 突破 2-4。" if trial else
+                 "请使用 /card 计划 主队，可加 缺口、图片 或 第2页。调整目标用 /card 试算 主队 突破 2-4。")
+        if not parts or (trial and len(parts) == 1):
             raise MaterialError(usage)
         name = parts[0]
         target = await asyncio.to_thread(self.plans.get, scope, name)
         if len(parts) == 1:
-            return name, target
+            return name, target, None
+        if trial:
+            view = parse_query(parts[1], (), game_id=target.game_id, fixed_names=target.names,
+                               default_purpose=(target.group, target.slot))
+            if not (view.group or view.slot):
+                raise MaterialError(usage)
+            return name, view, target
         try:
             view = parse_query(parts[1], (), game_id=target.game_id, fixed_names=target.names)
         except MaterialError as exc:
             raise MaterialError(usage) from exc
         if view.group or view.slot:
             raise MaterialError(usage)
-        return name, replace(target, deficit=view.deficit, picture=view.picture, page=view.page)
+        return name, replace(target, deficit=view.deficit, picture=view.picture, page=view.page), None
 
     async def _inventory(self, scope: Scope, action: str, args: str) -> str:
         if not all(scope):
             raise MaterialError(_SCOPE)
-        if action == "明细" or action == "库存" and ("=" in args or "＝" in args):
+        if action == "明细" or (action == "库存" and ("=" in args or "＝" in args)):
             menu = self.menus.get(scope)
             if not menu or not menu.materials:
                 raise MaterialError(_EXPIRED)
@@ -204,14 +216,15 @@ class MaterialService:
         previous = self.menus.get(scope)
         team = None
         saved_name = ""
+        original = None
         if action in _OPEN and all(scope):
             # 保留本次请求的身份，旧图不能在新查询失败后恢复上一张清单的编号。
             previous = Menu(())
             self.menus.put(scope, previous)
         if selected:
             query = selected
-        elif action == "计划":
-            saved_name, query = await self._open_plan(scope, args)
+        elif action in ("计划", "试算"):
+            saved_name, query, original = await self._open_plan(scope, args, trial=action == "试算")
         elif action == "队伍材料":
             team = self.teams.choose(scope, args)
             await self.teams.validate(scope, team)
@@ -231,6 +244,7 @@ class MaterialService:
                 raise MaterialError(_EXPIRED)
             query = _follow_up(previous, action, args)
             saved_name = previous.materials.saved_name
+            original = previous.materials.original
         self._check_preview(query)
         gid = query.game_id
         if not all(scope) and query.deficit:
@@ -245,8 +259,8 @@ class MaterialService:
         if query.page > plan.pages:
             raise MaterialError(f"清单共 {plan.pages} 页，请使用 " + query.command(plan.game, page=plan.pages))
         if saved_name:
-            plan = replace(plan, saved_name=saved_name)
-            sheet = replace(sheet, saved_name=saved_name)
+            plan = replace(plan, saved_name=saved_name, trial=original is not None)
+            sheet = replace(sheet, saved_name=saved_name, original=original)
         if not all(scope):
             await self._validate(scope, sheet)
             return plan.text(interactive=False)

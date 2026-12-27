@@ -88,7 +88,7 @@ class MaterialQuery:
 
 
 def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
-                fixed_names: tuple[str, ...] = ()) -> MaterialQuery:
+                fixed_names: tuple[str, ...] = (), default_purpose: tuple[str, str] = ("", "")) -> MaterialQuery:
     if len(args) > 512:
         raise MaterialError("输入过长，请一次查询 1 至 4 名角色。")
     tokens = [t for t in re.split(r"[\s,，、]+", args) if t]
@@ -129,7 +129,7 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
         elif word.isdecimal() or word.startswith("第") and word.endswith("阶"):
             raise MaterialError("按阶段计算请写明起点和终点，例如 突破 0-4。")
         elif fixed_names:
-            raise MaterialError(f"队员由配队编号确定，无法识别「{word[:40]}」。请直接指定用途和区间。")
+            raise MaterialError(f"角色名单已确定，无法识别「{word[:40]}」。请直接指定用途和区间。")
         else:
             names.append(word)
     if not names:
@@ -137,7 +137,9 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
     if len(names) > MAX_CHARACTERS:
         raise MaterialError("同款游戏一次最多合并 4 名角色，请分批查询。")
     if ranges and not (group or slot):
-        raise MaterialError("区间需要指定用途，例如 突破 2-4 或 技能 6-8。")
+        group, slot = default_purpose
+        if not (group or slot):
+            raise MaterialError("区间需要指定用途，例如 突破 2-4 或 技能 6-8。")
     if len(ranges) > 1 and len(ranges) != len(names):
         raise MaterialError(f"共 {len(names)} 名角色，请写一个共用区间，或按角色顺序每人写一个区间。")
     return MaterialQuery(game_id, tuple(names), group, slot, ranges[0] if len(ranges) == 1 else None,
@@ -284,6 +286,11 @@ class MaterialPlan:
     warnings: tuple[str, ...]
     items: tuple[Material, ...]
     saved_name: str = ""
+    trial: bool = False
+
+    @property
+    def trial_hint(self) -> str:
+        return f"试算未保存。更新原计划请发 /card 保存计划 {self.saved_name} 覆盖" if self.trial else ""
 
     @property
     def visible(self) -> tuple[Material, ...]:
@@ -327,6 +334,8 @@ class MaterialPlan:
         heading = "材料缺口" if self.query.deficit else "材料清单"
         if self.saved_name:
             heading += f" · {self.saved_name}"
+        if self.trial:
+            heading += "（试算）"
         lines = [f"{self.game} · {heading}｜{self.query.page}/{self.pages}", self.title, self.note]
         lines.extend(self.warnings)
         if self.query.page > self.pages:
@@ -334,6 +343,8 @@ class MaterialPlan:
             return "\n".join(lines)
         if interactive:
             lines.append(f"已备齐 {self.ready}/{len(self.items)} 种 · 仅对照登记库存")
+            if self.trial:
+                lines.append(self.trial_hint)
         if interactive and not self.rows:
             lines.append("已知用量已满足，仍有资料待补。" if self.warnings else "清单中的材料已全部备齐。")
             lines.append("发送 /card 清单 查看全部材料。")
@@ -471,6 +482,8 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
             has_rows |= bool(amounts)
             total.update(amounts)
             purpose = group.title if len(selection.groups) > 1 else selection.label
+            if query.game_id == "zzz" and group.key == "skill_upgrade" and selection.slot != "核心技":
+                purpose += "（估算）"
             if goals:
                 purpose += " " + goals[i][1]
             for item, count in amounts.items():
@@ -504,6 +517,8 @@ class MaterialMenu:
     snapshots: tuple[SyncSnapshot, ...]
     rows: tuple[Material, ...]
     saved_name: str = ""
+    # 试算页的区间可能不同于原计划。发送和覆盖前都要复核起初打开的目标。
+    original: MaterialQuery | None = None
 
     @property
     def names(self) -> tuple[str, ...]:

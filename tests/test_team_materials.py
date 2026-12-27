@@ -49,7 +49,7 @@ class TeamMaterialsCommands(PersonalCommandCase):
             self.assertIn("需 126", await self.cmd("刷新"))
             self.assertIn("过期", await self.cmd("选 1"))
             self.assertIn("图鉴", await self.cmd("登记 1"))
-            self.assertIn("队员由配队编号确定", await self.cmd("队伍材料 1 其他人"))
+            self.assertIn("角色名单已确定", await self.cmd("队伍材料 1 其他人"))
             self.assertIn("过期", await self.cmd("库存 1=5"))
 
     async def test_team_plan_saves_exact_members_and_outlives_the_team_page(self):
