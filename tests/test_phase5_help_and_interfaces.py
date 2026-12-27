@@ -124,6 +124,9 @@ class TestPhase5HelpAndInterfaces(unittest.TestCase):
                 self.assertIn("无需全量同步", help_output)
                 self.assertIn("尝试联网补齐该角色", help_output)
                 self.assertIn("fix 修复资料缺项", help_output)
+                for command in ("/card 队伍材料 1", "突破 2-4 3-5", "/card 明细 贝币",
+                                "/card 保存计划 主队", "/card 计划 主队 缺口", "/card 试算 主队"):
+                    self.assertIn(command, help_output)
             self.assertNotEqual(compute_help_cache_key(ctx1), compute_help_cache_key({**ctx1, "upgrade_hint": "更新"}))
 
             out_html = export_help_html(Path(tmp) / "out" / "help.html", runtime_paths=paths)

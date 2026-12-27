@@ -13,7 +13,7 @@ from pathlib import Path
 from core import RuntimePaths, get_adapter
 from core.help_card import export_help_html, render_help_card_png, render_help_html_file_to_png
 from core.material_view import material_html, render_materials
-from core.materials import MaterialQuery, read_plan
+from core.materials import MaterialQuery, build_plan, read_plan
 from core.renderer import render_single_json
 
 
@@ -55,25 +55,48 @@ def check(paths: RuntimePaths) -> None:
     deficit = replace(plan, query=replace(query, deficit=True))
     partial = replace(plan, items=tuple(replace(item, partial=True) for item in plan.items))
     complete = replace(deficit, items=tuple(replace(item, held=item.need) for item in plan.items))
+    # 每位的逐级合计都可验证。合并后超过单项输入上限，仍须完整显示数值。
+    team_query = MaterialQuery(game, tuple("长名称样本·" * 6 + str(i) for i in range(4)), "突破",
+                               picture=True, individual=((0, 6), (1, 5), (2, 4), (3, 6)))
+    team = build_plan(team_query, "鸣潮", [
+        {"character": {"name": member}, "meta": {"game_id": game}, "materials": {
+            "ascension_90": [{"name": "贝币", "count": 900_000_000_000}],
+            "steps": {"ascension_90": {"突破": [{"贝币": 150_000_000_000}] * 6}},
+        }} for member in team_query.names
+    ], {"贝币": 999_999_999_999})
+    assert team.items[0].missing == 1_250_000_000_001 and len(team.items[0].contributions) == 4
+    team = replace(team, saved_name="长计划名" * 5, trial=True)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 900, "height": 1200}, offline=True)
             requests = []
             page.on("request", lambda req: requests.append(req.url[:80]))
-            for case in (plan, replace(plan, query=replace(query, page=2)), deficit, partial, complete):
+            for case in (plan, replace(plan, query=replace(query, page=2)), deficit, partial, complete, team):
                 page.set_content(material_html(gp, case), wait_until="load")
                 page.evaluate("() => document.fonts.ready")
                 checked = page.evaluate("""() => {
                     const root = document.getElementById('card-root');
                     const numbers = [...root.querySelectorAll('article .value')];
+                    const inside = [...root.querySelectorAll('*')].every(el => {
+                        const box = el.getBoundingClientRect();
+                        return box.left >= -0.1 && box.right <= root.offsetWidth + 0.1 &&
+                            (!el.clientWidth || el.scrollWidth <= el.clientWidth + 1);
+                    });
                     return [root.offsetWidth, root.querySelectorAll('article').length,
+                            inside, root.querySelectorAll('.goal').length,
                             [...document.images].every(i => i.complete && i.naturalWidth > 0),
                             numbers.every(i => i.scrollWidth <= i.clientWidth + 1 &&
                               i.offsetHeight <= parseFloat(getComputedStyle(i).lineHeight) + 1 &&
                               parseFloat(getComputedStyle(i).fontSize) >= 11)];
                 }""")
-                assert checked == [900, len(case.rows), True, True], checked
+                assert checked == [900, len(case.rows), True, len(case.query.individual), True, True], checked
+                if case.saved_name:
+                    assert case.saved_name in page.locator(".game").inner_text()
+                if case.trial:
+                    assert case.trial_hint in page.locator("footer").text_content()
+                if case.rows:
+                    assert case.detail_command in page.locator("footer").inner_text()
             assert not requests, requests
         finally:
             browser.close()
