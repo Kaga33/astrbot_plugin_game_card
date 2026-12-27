@@ -432,6 +432,12 @@ async def _test():
         assert isinstance(combined, Plain) and "需 90,000　有 30,000　缺 60,000" in combined.text
         detail = await command("a", "/card 明细 1", "on_card_direct_query")
         assert isinstance(detail, Plain) and "重叠部分已扣除 20,000" in detail.text
+        ready = await command("a", "/card 备齐 本页", "on_card_direct_query")
+        assert isinstance(ready, Plain) and "贝币 30,000→90,000" in ready.text
+        again = await command("a", "/一图流 备齐 1", "cmd_yituliu_alias")
+        assert isinstance(again, Plain) and "未修改" in again.text
+        complete = await command("a", "/card 缺口", "on_card_direct_query")
+        assert isinstance(complete, Plain) and "全部备齐" in complete.text
         other = await command("b", "/card 合算 全队 备用", "on_card_direct_query")
         assert isinstance(other, Plain) and "没有" in other.text
         refused = await command("a", "/card 保存计划 全队 覆盖", "on_card_direct_query")

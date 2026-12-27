@@ -317,6 +317,10 @@ class Material:
         return not self.partial and self.missing == 0
 
     @property
+    def can_register_need(self) -> bool:
+        return not self.partial and valid_count(self.need) and not any(c.estimated for c in self.contributions)
+
+    @property
     def amount_text(self) -> str:
         return _amount_text(self.need, self.partial)
 
@@ -387,6 +391,13 @@ class MaterialPlan:
         return "/card 库存 1=10" + (" 2=5" if len(self.rows) > 1 else "")
 
     @property
+    def ready_command(self) -> str:
+        for i, row in enumerate(self.rows, 1):
+            if row.missing and row.can_register_need:
+                return f"/card 备齐 {i}"
+        return ""
+
+    @property
     def detail_command(self) -> str:
         if not self.rows:
             return ""
@@ -434,6 +445,8 @@ class MaterialPlan:
         if interactive:
             lines.append(f"2 分钟内按本页编号登记 {self.registration}，再发 /card 缺口")
             more = f"查看分项用量 {self.detail_command}"
+            if self.ready_command:
+                more += f"　确认已备齐 {self.ready_command}"
             if not self.saved_name and not self.combined:
                 more += "　保存目标 /card 保存计划 主队"
             lines.append(more)

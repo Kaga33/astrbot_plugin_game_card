@@ -7,7 +7,7 @@ from collections.abc import Mapping, Sequence
 
 from .choices import Scope
 from .material_steps import Amounts, valid_count, valid_label
-from .materials import MaterialError
+from .materials import Material, MaterialError
 from .paths import RuntimePaths, checked_game_id
 from .storage import file_lock
 from .user_records import UserRecords
@@ -34,23 +34,34 @@ class InventoryStore(UserRecords[Inventory]):
         super().__init__(paths.data_dir / "inventories", "材料库存", _decode, MaterialError)
 
     def set_amounts(self, scope: Scope, game: str, amounts: Amounts) -> int:
+        return len(self._update(scope, game, amounts, minimum=False))
+
+    def mark_ready(self, scope: Scope, game: str, amounts: Amounts) -> dict[str, tuple[int, int]]:
+        """只补到用户确认的用量。在写锁内复查最新持有量，保留超出的部分。"""
+        return self._update(scope, game, amounts, minimum=True)
+
+    def _update(self, scope: Scope, game: str, amounts: Amounts, *,
+                minimum: bool) -> dict[str, tuple[int, int]]:
         checked_game_id(game)
         if not amounts or not all(
-            valid_label(name) and type(n) is int and 0 <= n <= 10**12 for name, n in amounts.items()
+            valid_label(name) and (valid_count(n) or (not minimum and type(n) is int and n == 0))
+            for name, n in amounts.items()
         ):
             raise MaterialError("库存数据无效，本次未修改。")
         path = self._path(scope)
         with file_lock(self.folder / ".lock"):
             data = self._read(path)
             current = data.setdefault(game, {})
-            changed = 0
+            changed = {}
             for name, n in amounts.items():
-                if current.get(name, 0) != n:
-                    changed += 1
-                    if n:
-                        current[name] = n
-                    else:
-                        current.pop(name)
+                before = current.get(name, 0)
+                if before == n or (minimum and before > n):
+                    continue
+                changed[name] = (before, n)
+                if n:
+                    current[name] = n
+                else:
+                    current.pop(name)
             if changed:
                 if not current:
                     data.pop(game)
@@ -78,6 +89,28 @@ def page_name(key: str, names: Sequence[str]) -> str:
         number = int(key)
         return names[number - 1] if 1 <= number <= len(names) else ""
     return key if key in names else ""
+
+
+def ready_amounts(args: str, rows: Sequence[Material]) -> Amounts:
+    """只用上次展示的本页需求，绝不按库存变化后的新顺序解释编号。"""
+    if not rows:
+        raise MaterialError("本页没有待登记的材料。可发 /card 清单 查看完整需求。")
+    if not args.strip() or len(args) > 1024:
+        raise MaterialError("确认已持有后发 /card 备齐 1 3，或 /card 备齐 本页。")
+    by_name = {row.name: row for row in rows}
+    names = tuple(by_name)
+    tokens = names if args == "本页" else re.split(r"[\s,，、]+", args.strip())
+    amounts = {}
+    for token in tokens:
+        key = token if args == "本页" else page_name(token, names)
+        if not key or key in amounts:
+            raise MaterialError(f"「{token[:40]}」不在当前材料页或重复指定，本次未修改。")
+        row = by_name[key]
+        if not row.can_register_need:
+            raise MaterialError(f"「{key}」的用量待核、含估算或超出登记上限，本次未修改。"
+                                "请用 /card 库存 按实际持有量登记。")
+        amounts[key] = row.need
+    return amounts
 
 
 def parse_updates(args: str, names: Sequence[str]) -> Amounts:

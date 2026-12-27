@@ -95,7 +95,7 @@ footer{margin-top:22px}
 <footer>
 {% if plan.trial %}<p class="missing">{{ plan.trial_hint }}</p>{% endif %}
 {% if rows %}
-<p>2 分钟内按本页编号操作　<span class="cmd">{{ plan.registration }}　{{ plan.detail_command }}</span></p>
+<p>2 分钟内按本页编号操作　<span class="cmd">{{ plan.registration }}　{{ plan.detail_command }}</span>{% if plan.ready_command %}　已持有可发 <span class="cmd">{{ plan.ready_command }}</span>{% endif %}</p>
 {% endif %}
 <div class="bottom">
 <span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}{% if plan.navigation %}　{{ plan.navigation }}{% endif %}{% if not plan.saved_name and not plan.combined %}　/card 保存计划 主队{% endif %}</span>

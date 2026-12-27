@@ -282,6 +282,22 @@ class LocalRecords(unittest.TestCase):
             list(pool.map(update, range(1, 17)))
         self.assertEqual(self.store.read(self.scope)[WW], {f"材料{n}": n for n in range(1, 17)})
 
+    def test_concurrent_ready_uses_maximum_and_can_be_corrected_by_explicit_count(self):
+        def ready(n):
+            return InventoryStore(self.paths).mark_ready(self.scope, WW, {"贝币": n, "素材": 50 - n})
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            list(pool.map(ready, [3, 12, 41, 9, 2, 39, 18, 14]))
+        self.assertEqual(self.store.read(self.scope)[WW], {"贝币": 41, "素材": 48})
+        with patch("core.user_records.durable_write_text", side_effect=AssertionError):
+            self.assertEqual(self.store.mark_ready(self.scope, WW, {"贝币": 30}), {})
+        for value in (True, 0, -1, 1.7, 10**12 + 1):
+            with self.assertRaises(MaterialError):
+                self.store.mark_ready(self.scope, WW, {"贝币": 100, "素材": value})
+        self.assertEqual(self.store.read(self.scope)[WW]["贝币"], 41)
+        self.assertEqual(self.store.set_amounts(self.scope, WW, {"贝币": 20}), 1)
+        self.assertEqual(self.store.read(self.scope)[WW]["贝币"], 20)
+
     def test_changed_json_and_symlinks_invalidate_menu(self):
         data = profile()
         path = store_card(self.paths, data)

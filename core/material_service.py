@@ -8,7 +8,13 @@ from dataclasses import replace
 
 from .aliases import MultiGameAliasResolver, normalize_key
 from .choices import CHOICE_TTL, Choice, Menu, Menus, Scope
-from .inventory import InventoryStore, inventory_text, page_name, parse_updates
+from .inventory import (
+    InventoryStore,
+    inventory_text,
+    page_name,
+    parse_updates,
+    ready_amounts,
+)
 from .materials import (
     CombinedQuery,
     MaterialAmbiguity,
@@ -28,6 +34,7 @@ from .team_materials import TeamMaterials
 _PAGE = {"上一页": -1, "下一页": 1, "刷新": 0}
 _MANAGE = {"保存计划", "我的计划", "删除计划", "清空计划"}
 _OPEN = {"材料", "队伍材料", "计划", "试算", "合算"}
+_INVENTORY = {"库存", "清空库存", "明细", "备齐"}
 _EXPIRED = "材料清单未打开或已过期，请重新查询，例如 /card 材料 异环 妮夏。"
 _CHANGED = "材料清单已变动，请重新查询。"
 _SCOPE = "无法确认当前会话和发送者，未读取或修改库存。"
@@ -64,7 +71,7 @@ class MaterialService:
         if action in _PAGE:
             menu = self.menus.get(scope)
             return bool(menu and menu.materials)
-        return action in _OPEN or action in _MANAGE or action in ("库存", "清空库存", "清单", "缺口", "明细")
+        return action in _OPEN or action in _MANAGE or action in _INVENTORY or action in ("清单", "缺口")
 
     def _check_preview(self, query: MaterialQuery | CombinedQuery) -> None:
         previews = self.previews(query.game_id)
@@ -160,7 +167,7 @@ class MaterialService:
     async def _inventory(self, scope: Scope, action: str, args: str) -> str:
         if not all(scope):
             raise MaterialError(_SCOPE)
-        if action == "明细" or (action == "库存" and ("=" in args or "＝" in args)):
+        if action in ("明细", "备齐") or (action == "库存" and ("=" in args or "＝" in args)):
             menu = self.menus.get(scope)
             if not menu or not menu.materials:
                 raise MaterialError(_EXPIRED)
@@ -176,10 +183,17 @@ class MaterialService:
                 if self.menus.get(scope) is not menu:
                     raise MaterialError(_CHANGED)
                 return replace(row, held=stock.get(gid, {}).get(key, 0)).detail_text(self.labels[gid])
-            updates = parse_updates(args, sheet.names)
+            updates = ready_amounts(args, sheet.rows) if action == "备齐" else parse_updates(args, sheet.names)
             await self._validate(scope, sheet)
             if self.menus.get(scope) is not menu:
                 raise MaterialError(_CHANGED)
+            if action == "备齐":
+                changes = await asyncio.to_thread(self.inventory.mark_ready, scope, gid, updates)
+                if not changes:
+                    return "库存已满足所选用量，本次未修改。发送 /card 缺口 重新查看。"
+                values = "、".join(f"{name} {before:,}→{after:,}" for name, (before, after) in changes.items())
+                return (f"《{self.labels[gid]}》已按需求登记 {len(changes)} 种材料。{values}\n"
+                        "原有更高库存已保留。发送 /card 缺口 重新查看。")
             changed = await asyncio.to_thread(self.inventory.set_amounts, scope, gid, updates)
             values = "、".join(f"{k}={v:,}" for k, v in updates.items())
             return (f"《{self.labels[gid]}》已更新 {changed} 种库存。{values}\n"
@@ -217,7 +231,7 @@ class MaterialService:
     async def reply(self, scope: Scope, action: str, args: str, enabled_games: Sequence[str],
                     render: Callable[[GameRuntimePaths, MaterialPlan], Awaitable[object]],
                     selected: MaterialQuery | None = None) -> object:
-        if action in ("库存", "清空库存", "明细"):
+        if action in _INVENTORY:
             return await self._inventory(scope, action, args)
         if action in _MANAGE:
             return await self._manage_plans(scope, action, args)

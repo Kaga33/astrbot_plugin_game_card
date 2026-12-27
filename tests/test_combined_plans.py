@@ -191,6 +191,54 @@ class CombinedCommands(PersonalCommandCase):
             with self.subTest(args=args), self.assertRaises(MaterialError):
                 self.store.combine(self.scope, args)
 
+    async def test_mark_ready_uses_deduplicated_total_and_never_lowers_higher_stock(self):
+        self.seed()
+        self.assertIn("/card 备齐 1", await self.cmd("合算 主队 副队"))
+        self.assertIn("更新 2 种", await self.cmd("库存 1=4 2=99"))
+        reply = await self.cmd("备齐 本页", alias=True)
+        self.assertIn("登记 1 种", reply)
+        self.assertIn("贝币 4→31", reply)
+        self.assertIn("未修改", await self.cmd("备齐 01，素材"))
+        self.assertIn("素材　99", await self.cmd("库存"))
+        self.assertIn("全部备齐", await self.cmd("缺口"))
+        self.assertIn("没有待登记", await self.cmd("备齐 本页"))
+        self.assertNotIn("/card 备齐", await self.cmd("清单"))
+        self.assertIn("更新 1 种", await self.cmd("库存 1=0"))
+        self.store.save(self.scope, "主队", query("ww 长离 技能"), overwrite=True)
+        self.assertIn("已更新", await self.cmd("备齐 1"))
+        self.assertNotIn("贝币", await self.cmd("库存"))
+
+    async def test_ready_batch_is_scoped_atomic_and_limited_to_displayed_page(self):
+        path = self.seed(extra=14)
+        await self.cmd("材料 ww 长离 第2页")
+        self.assertIn("过期", await self.cmd("备齐 本页", sender="q"))
+        self.assertIn("过期", await self.cmd("备齐 1", group="h"))
+        self.assertIn("发送者", await self.cmd("备齐 1", sender=""))
+        for invalid in ("备齐", "备齐 1 0", "备齐 1 5", "备齐 1 贝币", "备齐 1 01", "备齐 1 本页", "备齐 全部"):
+            self.assertNotIn("已按需求", await self.cmd(invalid))
+            self.assertIn("暂无", await self.cmd("库存"))
+        self.assertIn("登记 2 种", await self.cmd("备齐 1、材料12"))
+        self.assertIn("登记 2 种", await self.cmd("备齐 本页"))
+        self.assertIn("4 种", await self.cmd("库存"))
+        self.assertNotIn("贝币", await self.cmd("库存"))
+        self.assertIn("需 163", await self.cmd("上一页"))
+        path.unlink()
+        self.assertIn("变动", await self.cmd("备齐 1"))
+        self.assertIn("4 种", await self.cmd("库存"))
+
+    async def test_ready_refuses_estimates_or_incomplete_materials_before_any_write(self):
+        store_card(self.plugin.paths, complete("zzz"))
+        await self.cmd("材料 zzz 甲")
+        self.assertIn("估算", await self.cmd("备齐 晋升 通用"))
+        self.assertIn("暂无", await self.cmd("库存"))
+        self.assertIn("登记 1 种", await self.cmd("备齐 晋升"))
+        legacy = profile()
+        legacy["materials"].pop("skill_upgrade")
+        store_card(self.plugin.paths, legacy)
+        self.assertNotIn("/card 备齐", await self.cmd("材料 ww 长离"))
+        self.assertIn("未修改", await self.cmd("备齐 本页"))
+        self.assertIn("暂无", await self.cmd("库存 鸣潮"))
+
     async def test_missing_cross_game_and_other_scopes_never_fall_back(self):
         self.seed()
         self.store.save(self.scope, "异环队", query("异环 妮夏"))
