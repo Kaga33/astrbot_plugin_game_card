@@ -1,7 +1,6 @@
 """只登记当前材料清单中出现的条目。库存按绝对数量保存，查询永不消耗。"""
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
 
@@ -15,18 +14,13 @@ from .user_records import UserRecords
 Inventory = dict[str, Amounts]
 
 
-def _decode(raw: str) -> Inventory:
-    data = json.loads(raw)
-    if (not isinstance(data, dict) or type(data.get("format")) is not int
-            or data["format"] != 1 or not isinstance(data.get("games"), dict)):
-        raise ValueError("库存结构不完整")
-    for gid, amounts in data["games"].items():
-        checked_game_id(gid)
+def _decode(games: dict) -> Inventory:
+    for amounts in games.values():
         if not isinstance(amounts, dict) or not all(
             valid_label(k) and valid_count(v) for k, v in amounts.items()
         ):
             raise ValueError("库存数据异常")
-    return data["games"]
+    return games
 
 
 class InventoryStore(UserRecords[Inventory]):

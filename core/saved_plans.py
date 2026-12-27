@@ -1,7 +1,6 @@
 """按会话保存个人养成目标。只保留全名、用途与区间，重开时再读档案和库存。"""
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping
 
@@ -16,7 +15,7 @@ from .materials import (
     parse_query,
     select,
 )
-from .paths import RuntimePaths, checked_game_id
+from .paths import RuntimePaths
 from .storage import file_lock
 from .user_records import UserRecords
 
@@ -82,22 +81,10 @@ def _restore(gid: str, raw: dict) -> MaterialQuery:
     return query
 
 
-def _unique(pairs):
-    data = dict(pairs)
-    if len(data) != len(pairs):
-        raise ValueError("计划文件包含重复字段")
-    return data
-
-
-def _decode(raw: str) -> Plans:
-    data = json.loads(raw, object_pairs_hook=_unique)
-    if (not isinstance(data, dict) or type(data.get("format")) is not int
-            or data["format"] != 1 or not isinstance(data.get("games"), dict)):
-        raise ValueError("养成计划结构不完整")
+def _decode(games: dict) -> Plans:
     result: Plans = {}
     seen = set()
-    for gid, group in data["games"].items():
-        checked_game_id(gid)
+    for gid, group in games.items():
         if not isinstance(group, dict) or not group:
             raise ValueError("计划分组无效")
         for name, details in group.items():

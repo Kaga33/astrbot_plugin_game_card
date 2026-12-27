@@ -74,6 +74,16 @@ class StoreTests(unittest.TestCase):
         with self.assertRaises(RosterError):
             self.store.read(self.key)
 
+    def test_repeated_game_or_invalid_format_is_preserved_before_any_update(self):
+        self.store.folder.mkdir(parents=True)
+        original = self.store._path(self.key)
+        for raw in ('{"format":1,"games":{"nte":["甲"],"nte":["乙"]}}', '{"format":true,"games":{}}'):
+            original.write_text(raw, encoding="utf-8")
+            with self.assertRaisesRegex(RosterError, "已备份"):
+                self.store.update(self.key, "添加", {"nte": ["丙"]})
+            self.assertFalse(original.exists())
+            self.assertIn(raw, [p.read_text(encoding="utf-8") for p in self.store.folder.glob("*.corrupt-*")])
+
 
 class LineupRules(unittest.TestCase):
     def test_do_not_mix_members_or_rank_duplicates(self):

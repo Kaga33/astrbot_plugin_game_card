@@ -1,7 +1,6 @@
 """手动角色库。用户与会话联合隔离，文件中不保存账户标识或对话内容。"""
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Mapping, Sequence
 
@@ -23,15 +22,11 @@ def _valid_name(name: str) -> bool:
             and safe_filename(name) == name and bool(normalize_key(name)))
 
 
-def _decode(raw: str) -> Roster:
-    data = json.loads(raw)
-    if not isinstance(data, dict) or data.get("format") != 1 or not isinstance(data.get("games"), dict):
-        raise ValueError("角色库结构不完整")
-    for gid, names in data["games"].items():
-        checked_game_id(gid)
+def _decode(games: dict) -> Roster:
+    for names in games.values():
         if not isinstance(names, list) or not all(_valid_name(n) for n in names):
             raise ValueError("角色名单不完整")
-    return data["games"]
+    return games
 
 
 class RosterStore(UserRecords[Roster]):

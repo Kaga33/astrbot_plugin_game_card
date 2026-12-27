@@ -15,8 +15,16 @@ from .storage import durable_write_text, file_lock, sync_directory
 T = TypeVar("T", bound=dict)
 
 
+def _unique(pairs):
+    # json.loads 默认只保留最后一个同名字段。含重复材料、计划或游戏名的原件必须可恢复。
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("个人记录包含重复字段")
+    return data
+
+
 class UserRecords(Generic[T]):
-    def __init__(self, folder: Path, label: str, decode: Callable[[str], T], error: type[Exception]):
+    def __init__(self, folder: Path, label: str, decode: Callable[[dict], T], error: type[Exception]):
         self.folder = folder
         self.label = label
         self._decode = decode
@@ -33,7 +41,13 @@ class UserRecords(Generic[T]):
 
     def _read(self, path: Path) -> T:
         try:
-            return self._decode(path.read_text(encoding="utf-8"))
+            data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+            if (not isinstance(data, dict) or type(data.get("format")) is not int
+                    or data["format"] != 1 or not isinstance(data.get("games"), dict)):
+                raise ValueError("个人记录格式无效")
+            for gid in data["games"]:
+                checked_game_id(gid)
+            return self._decode(data["games"])
         except FileNotFoundError:
             return {}
         except (ValueError, RecursionError) as exc:

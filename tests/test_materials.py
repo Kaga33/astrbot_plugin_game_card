@@ -282,6 +282,16 @@ class LocalRecords(unittest.TestCase):
             list(pool.map(update, range(1, 17)))
         self.assertEqual(self.store.read(self.scope)[WW], {f"材料{n}": n for n in range(1, 17)})
 
+    def test_ambiguous_inventory_is_backed_up_before_mark_ready(self):
+        self.store.folder.mkdir(parents=True)
+        original = self.store._path(self.scope)
+        raw = '{"format":1,"games":{"wuthering_waves":{"贝币":73,"贝币":23}}}'
+        original.write_text(raw, encoding="utf-8")
+        with self.assertRaisesRegex(MaterialError, "备份"):
+            self.store.mark_ready(self.scope, WW, {"贝币": 50})
+        self.assertFalse(original.exists())
+        self.assertEqual(next(self.store.folder.glob("*.corrupt-*")).read_text(encoding="utf-8"), raw)
+
     def test_concurrent_ready_uses_maximum_and_can_be_corrected_by_explicit_count(self):
         def ready(n):
             return InventoryStore(self.paths).mark_ready(self.scope, WW, {"贝币": n, "素材": 50 - n})
