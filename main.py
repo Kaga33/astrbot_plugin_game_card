@@ -1553,8 +1553,11 @@ class GameCardPlugin(Star):
             return await self._render_personal(event, render_materials, gp, plan)
 
         try:
+            message_id = getattr(getattr(event, "message_obj", None), "message_id", None)
+            key = str(message_id).strip() if type(message_id) in (int, str) else ""
             result = await self._materials.reply(
                 self._menu_scope(event), action, args, self.enabled_games, render, selected,
+                message_id=key if key and key != "0" else "",
             )
         except (OSError, ValueError, RecursionError):
             return event.plain_result("材料、计划或库存读写失败，请联系管理员检查本地数据目录。")

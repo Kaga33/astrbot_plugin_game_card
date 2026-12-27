@@ -9,6 +9,8 @@ from dataclasses import replace
 from .aliases import MultiGameAliasResolver, normalize_key
 from .choices import CHOICE_TTL, Choice, Menu, Menus, Scope
 from .inventory import (
+    Changes,
+    Delta,
     InventoryStore,
     inventory_text,
     page_name,
@@ -35,10 +37,15 @@ from .upgrade_progress import read_progress
 _PAGE = {"上一页": -1, "下一页": 1, "刷新": 0}
 _MANAGE = {"保存计划", "我的计划", "删除计划", "清空计划"}
 _OPEN = {"材料", "队伍材料", "计划", "试算", "合算"}
-_INVENTORY = {"库存", "清空库存", "明细", "备齐"}
+_INVENTORY = {"库存", "清空库存", "明细", "备齐", "撤销库存"}
 _EXPIRED = "材料清单未打开或已过期，请重新查询，例如 /card 材料 异环 妮夏。"
 _CHANGED = "材料清单已变动，请重新查询。"
 _SCOPE = "无法确认当前会话和发送者，未读取或修改库存。"
+_UNDO_HINT = "2 分钟内可发 /card 撤销库存。"
+
+
+def _changes_text(changes: Changes) -> str:
+    return "、".join(f"{name} {before:,}→{after:,}" for name, (before, after) in changes.items())
 
 
 def _follow_up(menu: Menu, action: str, args: str) -> MaterialQuery | CombinedQuery:
@@ -182,9 +189,15 @@ class MaterialService:
             raise MaterialError("请发送 /card 进度 主队 副队，末尾可加 图片 或 文字。")
         return "", replace(combined, picture=picture)
 
-    async def _inventory(self, scope: Scope, action: str, args: str) -> str:
+    async def _inventory(self, scope: Scope, action: str, args: str, message_id: str) -> str:
         if not all(scope):
             raise MaterialError(_SCOPE)
+        if action == "撤销库存":
+            if args:
+                raise MaterialError("请直接发送 /card 撤销库存，撤销最近一次登记或备齐。清空库存不可撤销。")
+            gid, changes = await asyncio.to_thread(self.inventory.undo, scope, message_id=message_id)
+            return (f"已撤销《{self.labels.get(gid, gid)}》最近一次库存登记。{_changes_text(changes)}\n"
+                    "可发 /card 库存 核对持有量。")
         if action in ("明细", "备齐") or (action == "库存" and ("=" in args or "＝" in args)):
             menu = self.menus.get(scope)
             if not menu or not menu.materials:
@@ -207,22 +220,24 @@ class MaterialService:
             if self.menus.get(scope) is not menu:
                 raise MaterialError(_CHANGED)
             if action == "备齐":
-                changes = await asyncio.to_thread(self.inventory.mark_ready, scope, gid, updates)
+                changes = await asyncio.to_thread(self.inventory.mark_ready, scope, gid, updates, message_id=message_id)
                 if not changes:
                     return f"库存已满足所选用量，本次未修改。发送 {follow} 重新查看。"
-                values = "、".join(f"{name} {before:,}→{after:,}" for name, (before, after) in changes.items())
-                return (f"《{self.labels[gid]}》已按需求登记 {len(changes)} 种材料。{values}\n"
-                        f"原有更高库存已保留。发送 {follow} 重新查看。")
-            changed = await asyncio.to_thread(self.inventory.set_amounts, scope, gid, updates)
-            values = "、".join(f"{k}={v:,}" for k, v in updates.items())
-            return (f"《{self.labels[gid]}》已更新 {changed} 种库存。{values}\n"
-                    f"发送 {follow} 查看还缺哪些，或 /card 清单 查看全部。")
+                return (f"《{self.labels[gid]}》已按需求登记 {len(changes)} 种材料。{_changes_text(changes)}\n"
+                        f"原有更高库存已保留。发送 {follow} 重新查看。{_UNDO_HINT}")
+            changes = await asyncio.to_thread(self.inventory.edit, scope, gid, updates, message_id=message_id)
+            if any(isinstance(n, Delta) for n in updates.values()):
+                values = _changes_text(changes)
+            else:
+                values = "、".join(f"{k}={v:,}" for k, v in updates.items())
+            return (f"《{self.labels[gid]}》已更新 {len(changes)} 种库存。{values}\n"
+                    f"发送 {follow} 查看还缺哪些，或 /card 清单 查看全部。" + (_UNDO_HINT if changes else ""))
         parts = args.split()
         game = resolve_game_id(parts[0], adapters=list(self.adapters.values())) if parts else None
         if action == "清空库存":
             if args not in ("全部", "all") and (not game or len(parts) != 1):
                 raise MaterialError("请指定游戏，例如 /card 清空库存 鸣潮。清除当前会话全部库存请用 /card 清空库存 全部。")
-            removed = await asyncio.to_thread(self.inventory.clear, scope, game)
+            removed = await asyncio.to_thread(self.inventory.clear, scope, game, message_id=message_id)
             self.menus.forget(scope)
             return f"已清除你在当前会话的{self.labels.get(game, '全部游戏')}库存，共 {removed} 种。"
         rest = parts[1:] if game else parts
@@ -249,9 +264,9 @@ class MaterialService:
 
     async def reply(self, scope: Scope, action: str, args: str, enabled_games: Sequence[str],
                     render: Callable[[GameRuntimePaths, MaterialPlan], Awaitable[object]],
-                    selected: MaterialQuery | None = None) -> object:
+                    selected: MaterialQuery | None = None, *, message_id: str = "") -> object:
         if action in _INVENTORY:
-            return await self._inventory(scope, action, args)
+            return await self._inventory(scope, action, args, message_id)
         if action in _MANAGE:
             return await self._manage_plans(scope, action, args)
         previous = self.menus.get(scope)

@@ -160,9 +160,11 @@ class PersonalCommandCase(unittest.IsolatedAsyncioTestCase):
         self.plugin = self.module.GameCardPlugin(_FakeContext(), config={"enable_auto_sync": False})
         self.addAsyncCleanup(self.plugin.terminate)
 
-    async def cmd(self, query, sender="p", group="g", alias=False):
+    async def cmd(self, query, sender="p", group="g", alias=False, message_id=None):
         event = _StopTrackingEvent(umo=group, sender_id=sender,
                                    message_str=("/一图流 " if alias else "/card ") + query)
+        if message_id is not None:
+            event.message_obj.message_id = message_id
         event.chain_result = lambda chain: ("chain", chain)
         handler = self.plugin.cmd_yituliu_alias if alias else self.plugin.on_card_direct_query
         replies = [r async for r in handler(event)]

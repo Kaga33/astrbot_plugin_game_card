@@ -1,17 +1,61 @@
 """只登记当前材料清单中出现的条目。库存按绝对数量保存，查询永不消耗。"""
 from __future__ import annotations
 
+import hashlib
 import re
+import time
+from collections import OrderedDict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
-from .choices import Scope
+from .choices import ATLAS_TTL, Scope
 from .material_steps import Amounts, valid_count, valid_label
 from .materials import Material, MaterialError
 from .paths import RuntimePaths, checked_game_id
+from .renderer import _file_revision
 from .storage import file_lock
 from .user_records import UserRecords
 
 Inventory = dict[str, Amounts]
+Changes = dict[str, tuple[int, int]]
+
+
+@dataclass(frozen=True)
+class Delta:
+    amount: int
+
+
+@dataclass(frozen=True)
+class _Undo:
+    expires: float
+    game: str
+    changes: tuple[tuple[str, int, int], ...]
+    revision: tuple[int, int, int] | None
+
+
+def _apply(current: Amounts, updates: Mapping[str, int | Delta], minimum: bool) -> Changes:
+    """不落盘也不修改传入值。整批通过后才交给写入逻辑。"""
+    if not updates:
+        raise MaterialError("库存数据为空，本次未修改。")
+    changes = {}
+    for name, entry in updates.items():
+        if not valid_label(name):
+            raise MaterialError("材料名无效，本次未修改。")
+        before = current.get(name, 0)
+        if isinstance(entry, Delta):
+            if minimum or type(entry.amount) is not int or not valid_count(abs(entry.amount)):
+                raise MaterialError("增减数量必须是非零整数，本次未修改。")
+            after = before + entry.amount
+            if after < 0:
+                raise MaterialError(f"「{name}」现有 {before:,}，不足以扣除 {-entry.amount:,}，本次未修改。")
+        else:
+            after = entry
+        if not valid_count(after) and not (not minimum and type(after) is int and after == 0):
+            raise MaterialError(f"「{name}」库存数值无效或超出上限，本次未修改。")
+        if after != before and (not minimum or after > before):
+            changes[name] = (before, after)
+    return changes
 
 
 def _decode(games: dict) -> Inventory:
@@ -27,40 +71,98 @@ class InventoryStore(UserRecords[Inventory]):
     def __init__(self, paths: RuntimePaths):
         super().__init__(paths.data_dir / "inventories", "材料库存", _decode, MaterialError)
 
+        # 与库存文件共用写锁。只在本实例中短时保留，不写聊天标识、消息或历史库存到磁盘。
+        self._last: OrderedDict[Path, _Undo] = OrderedDict()
+        self._seen: OrderedDict[bytes, float] = OrderedDict()
+
+    def _check_event(self, path: Path, message_id: str) -> bytes:
+        now = time.monotonic()
+        while self._last and next(iter(self._last.values())).expires <= now:
+            self._last.popitem(last=False)
+        while self._seen and next(iter(self._seen.values())) <= now:
+            self._seen.popitem(last=False)
+        if not message_id:
+            return b""
+        key = hashlib.sha256((path.stem + ":" + message_id).encode("utf-8")).digest()
+        if key in self._seen:
+            raise MaterialError("这条库存指令已处理，重复投递未再次修改。")
+        return key
+
+    def _record_event(self, key: bytes) -> None:
+        if key:
+            self._seen[key] = time.monotonic() + ATLAS_TTL
+            if len(self._seen) > 4096:
+                self._seen.popitem(last=False)
+
+    def _commit(self, path: Path, data: Inventory, game: str, changes: Changes) -> None:
+        current = data.setdefault(game, {})
+        for name, (_, n) in changes.items():
+            if n:
+                current[name] = n
+            else:
+                current.pop(name, None)
+        if not current:
+            data.pop(game)
+        self._save(path, data)
+
     def set_amounts(self, scope: Scope, game: str, amounts: Amounts) -> int:
-        return len(self._update(scope, game, amounts, minimum=False))
+        return len(self.edit(scope, game, amounts))
 
-    def mark_ready(self, scope: Scope, game: str, amounts: Amounts) -> dict[str, tuple[int, int]]:
+    def mark_ready(self, scope: Scope, game: str, amounts: Amounts, *, message_id: str = "") -> Changes:
         """只补到用户确认的用量。在写锁内复查最新持有量，保留超出的部分。"""
-        return self._update(scope, game, amounts, minimum=True)
+        return self.edit(scope, game, amounts, minimum=True, message_id=message_id)
 
-    def _update(self, scope: Scope, game: str, amounts: Amounts, *,
-                minimum: bool) -> dict[str, tuple[int, int]]:
+    def edit(self, scope: Scope, game: str, updates: Mapping[str, int | Delta], *,
+             minimum: bool = False, message_id: str = "") -> Changes:
         checked_game_id(game)
-        if not amounts or not all(
-            valid_label(name) and (valid_count(n) or (not minimum and type(n) is int and n == 0))
-            for name, n in amounts.items()
-        ):
-            raise MaterialError("库存数据无效，本次未修改。")
         path = self._path(scope)
         with file_lock(self.folder / ".lock"):
+            event = self._check_event(path, message_id)
             data = self._read(path)
-            current = data.setdefault(game, {})
-            changed = {}
-            for name, n in amounts.items():
-                before = current.get(name, 0)
-                if before == n or (minimum and before > n):
-                    continue
-                changed[name] = (before, n)
-                if n:
-                    current[name] = n
-                else:
-                    current.pop(name)
-            if changed:
-                if not current:
-                    data.pop(game)
-                self._save(path, data)
-            return changed
+            changes = _apply(data.get(game, {}), updates, minimum)
+            if changes:
+                self._commit(path, data, game, changes)
+                self._last.pop(path, None)
+                entries = tuple((name, old, new) for name, (old, new) in changes.items())
+                self._last[path] = _Undo(time.monotonic() + ATLAS_TTL, game, entries, _file_revision(path))
+                if len(self._last) > 512:
+                    self._last.popitem(last=False)
+            self._record_event(event)
+            return changes
+
+    def undo(self, scope: Scope, *, message_id: str = "") -> tuple[str, Changes]:
+        path = self._path(scope)
+        expired = "当前会话没有可撤销的库存登记。只可在 2 分钟内撤销最近一次实际修改。"
+        if not self.folder.exists():
+            raise MaterialError(expired)
+        with file_lock(self.folder / ".lock"):
+            event = self._check_event(path, message_id)
+            previous = self._last.get(path)
+            if not previous:
+                raise MaterialError(expired)
+            data = self._read(path)
+            current = data.get(previous.game, {})
+            if (_file_revision(path) != previous.revision
+                    or any(current.get(name, 0) != new for name, _, new in previous.changes)):
+                self._last.pop(path, None)
+                raise MaterialError("库存已变动，未撤销。请用 /card 库存 核对最新记录。")
+            changes = {name: (new, old) for name, old, new in previous.changes}
+            self._commit(path, data, previous.game, changes)
+            self._last.pop(path)
+            self._record_event(event)
+            return previous.game, changes
+
+    def clear(self, scope: Scope, game: str | None, *, message_id: str = "") -> int:
+        path = self._path(scope)
+        if not self.folder.exists():
+            return super().clear(scope, game)
+        with file_lock(self.folder / ".lock"):
+            event = self._check_event(path, message_id)
+            removed = super().clear(scope, game)
+            # 主动清空后即使文件已经不存在，也不能从上次归零操作中恢复旧值。
+            self._last.pop(path, None)
+            self._record_event(event)
+            return removed
 
 
 def _amount(raw: str) -> int:
@@ -107,22 +209,30 @@ def ready_amounts(args: str, rows: Sequence[Material]) -> Amounts:
     return amounts
 
 
-def parse_updates(args: str, names: Sequence[str]) -> Amounts:
+def parse_updates(args: str, names: Sequence[str]) -> dict[str, int | Delta]:
     """先核对整批输入，再执行一次原子替换。数字只代表上一张清单的本页编号。"""
     if len(args) > 1024:
         raise MaterialError("输入过长，请按本页材料分批登记。")
     changes = {}
     # 数字内部的千位逗号要保留。仅当后面跟下一组赋值时才用逗号分隔。
     for item in re.split(r"\s*[,，、]\s*(?=[^\s,，、=＝]+[=＝])|\s+", args.strip()):
-        match = re.fullmatch(r"([^=＝]+)[=＝]([^=＝]+)", item)
+        match = re.fullmatch(r"([^=＝]+?)([+＋－-]?)[=＝]([^=＝]+)", item)
         if not match:
             raise MaterialError("请填写本页编号和非负整数，例如 /card 库存 1=10 2=5。本次未修改。")
-        key = page_name(match[1], names)
+        label, sign, raw = match.groups()
+        key = page_name(label, names)
+        if sign and label + sign in names:
+            if key:
+                raise MaterialError("材料名与增减符号有歧义，请用本页编号。本次未修改。")
+            key, sign = label + sign, ""
         if not key:
             raise MaterialError(f"「{match[1][:40]}」不在当前材料页，本次未修改。")
         if key in changes:
             raise MaterialError(f"「{key}」重复指定，本次未修改。")
-        changes[key] = _amount(match[2])
+        amount = _amount(raw)
+        if sign and not amount:
+            raise MaterialError("请写明实际增减数量，例如 1+=5 或 2-=3。本次未修改。")
+        changes[key] = Delta(amount if sign in ("+", "＋") else -amount) if sign else amount
     return changes
 
 
