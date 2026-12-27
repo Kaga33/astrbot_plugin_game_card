@@ -37,6 +37,10 @@ class MaterialError(Exception):
     """可向发起人展示的查询或清单错误。"""
 
 
+class MaterialNotFound(MaterialError):
+    """没有可用的本地角色档案。"""
+
+
 class MaterialAmbiguity(MaterialError):
     def __init__(self, name: str, candidates: list[tuple[str, str]]):
         super().__init__(f"「{name}」匹配多个角色，请指定游戏和全名。")
@@ -88,7 +92,8 @@ class MaterialQuery:
 
 
 def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
-                fixed_names: tuple[str, ...] = (), default_purpose: tuple[str, str] = ("", "")) -> MaterialQuery:
+                fixed_names: tuple[str, ...] = (), default_purpose: tuple[str, str] = ("", ""),
+                allow_display: bool = True) -> MaterialQuery:
     if len(args) > 512:
         raise MaterialError("输入过长，请一次查询 1 至 4 名角色。")
     tokens = [t for t in re.split(r"[\s,，、]+", args) if t]
@@ -103,6 +108,8 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
     deficit = False
     for word in tokens:
         word = {"普攻": "普通攻击", "三项主动技能": "主动技能", "分支强化": "分支"}.get(word, word)
+        if not allow_display and (word in ("图片", "文字", "缺口") or word.endswith("页")):
+            raise MaterialError("独立查询只输出全量需求，不支持图片、文字、缺口或页码选项。")
         if word in ("图片", "文字"):
             if picture is not None:
                 raise MaterialError("请只指定一种输出形式，图片或文字。")
@@ -165,7 +172,7 @@ def resolve_query(query: MaterialQuery, resolver: MultiGameAliasResolver, paths:
             if game and game not in enabled_games:
                 raise MaterialError(f"《{labels[game]}》未启用，且没有「{raw}」的本地资料。")
             lookup = " ".join(filter(None, ("/card", labels.get(game), raw)))
-            raise MaterialError(f"本地没有「{raw}」的明确匹配。请先查完整卡 {lookup}")
+            raise MaterialNotFound(f"本地没有「{raw}」的明确匹配。请先查完整卡 {lookup}")
         game, name, _ = hits[0]
         if normalize_key(name) in {normalize_key(n) for n in names}:
             raise MaterialError(f"「{name}」重复出现，请只保留一次，未合并本次清单。")
@@ -235,6 +242,7 @@ class Contribution:
     purpose: str
     need: int
     partial: bool
+    estimated: bool = False
 
 
 @dataclass(frozen=True)
@@ -269,7 +277,8 @@ class Material:
     def detail_text(self, game: str) -> str:
         lines = [f"{game} · {self.name}｜用量明细"]
         for cost in self.contributions:
-            lines.append(f"{cost.owner} · {cost.purpose}　{_amount_text(cost.need, cost.partial)}")
+            estimate = "（估算）" if cost.estimated else ""
+            lines.append(f"{cost.owner} · {cost.purpose}{estimate}　{_amount_text(cost.need, cost.partial)}")
         balance = f"缺 {self.balance}" if self.missing else self.balance
         lines.append(f"合计需 {self.amount_text}　有 {self.held:,}　{balance}")
         if self.partial:
@@ -482,12 +491,11 @@ def build_plan(query: MaterialQuery, game: str, cards: Sequence[dict],
             has_rows |= bool(amounts)
             total.update(amounts)
             purpose = group.title if len(selection.groups) > 1 else selection.label
-            if query.game_id == "zzz" and group.key == "skill_upgrade" and selection.slot != "核心技":
-                purpose += "（估算）"
+            estimated = query.game_id == "zzz" and group.key == "skill_upgrade" and selection.slot != "核心技"
             if goals:
                 purpose += " " + goals[i][1]
             for item, count in amounts.items():
-                cost = Contribution(owner, purpose, count, incomplete or item in unknown)
+                cost = Contribution(owner, purpose, count, incomplete or item in unknown, estimated)
                 contributions.setdefault(item, []).append(cost)
                 if paths.get(item):
                     icons.setdefault(item, paths[item])
@@ -555,7 +563,9 @@ def read_plan(query: MaterialQuery, adapter, paths: RuntimePaths,
     missing = [name for name, data in zip(query.names, cards, strict=True) if not data]
     if len(missing) > 1:
         lookups = "\n".join(f"/card {adapter.display_name} {name}" for name in missing)
-        raise MaterialError(f"有 {len(missing)} 份本地档案缺失或无法读取，未合并。请先逐一查完整卡。\n{lookups}")
+        raise MaterialNotFound(f"有 {len(missing)} 份本地档案缺失或无法读取，未合并。请先逐一查完整卡。\n{lookups}")
+    if missing:
+        raise MaterialNotFound(f"「{missing[0]}」的本地档案缺失或无法读取，请先查完整卡 /card {adapter.display_name} {missing[0]}")
     result = build_plan(query, adapter.display_name, cards, stock)
     menu = MaterialMenu(query, tuple(snapshots), result.rows)
     return result, menu

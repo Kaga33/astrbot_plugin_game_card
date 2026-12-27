@@ -18,17 +18,14 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from dataclasses import replace
 from pathlib import Path
 
-from core.card_transaction import CardRecoveryError
-from core.games.base import CardDeliveryHeld
-from core.materials import MaterialError, parse_query, read_plan, resolve_query
 from core import (
     DEFAULT_GAME_ID,
     AliasResolver,
-    MultiGameAliasResolver,
     discover_adapters,
     export_help_html,
     get_adapter,
@@ -36,6 +33,10 @@ from core import (
     render_help_card_png,
     render_help_html_file_to_png,
 )
+from core.card_transaction import CardRecoveryError
+from core.games.base import CardDeliveryHeld
+from core.material_export import local_plan, plan_payload
+from core.materials import MaterialError, parse_query
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -57,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
         nargs="+",
         metavar="条件",
         help="按本地档案合计材料，最多四人。区间可共用或每人一个。例：--game ww --materials 安娜 长离 突破 2-4 3-5",
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="与 --materials 一起使用，输出所有材料和各角色分项的 JSON。",
     )
     parser.add_argument(
         "--probe",
@@ -162,18 +167,14 @@ def build_parser() -> argparse.ArgumentParser:
 def _materials(args, paths) -> int:
     try:
         adapter = get_adapter(args.game)
-        gid = adapter.game_id
-        resolver = MultiGameAliasResolver.from_adapters([adapter], runtime_paths=paths)
-        resolver.reload_all()
-        query = parse_query(" ".join(args.materials), [adapter], game_id=gid)
-        if query.picture or query.deficit or query.page != 1:
-            raise MaterialError("命令行仅输出全部文字清单，不读取聊天库存。请省略图片、缺口和页码。")
-        query = resolve_query(query, resolver, paths, [gid], {gid: adapter.display_name})
-        plan, sheet = read_plan(query, adapter, paths)
-        if not sheet.current(adapter, paths):
-            raise MaterialError("材料清单已变动，请重新查询。")
+        query = parse_query(" ".join(args.materials), [adapter], game_id=adapter.game_id,
+                            allow_display=not args.json)
+        plan = local_plan(query, adapter, paths)
+        if args.json:
+            print(json.dumps(plan_payload(plan), ensure_ascii=False))
+            return 0
         for page in range(1, plan.pages + 1):
-            print(replace(plan, query=replace(query, page=page)).text(interactive=False))
+            print(replace(plan, query=replace(plan.query, page=page)).text(interactive=False))
         return 0
     except (MaterialError, CardDeliveryHeld, CardRecoveryError, OSError, ValueError, KeyError, RecursionError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
@@ -184,6 +185,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     paths = get_runtime_paths(args.data_dir)
+
+    if args.json and not args.materials:
+        print("[ERROR] --json 仅与 --materials 一起使用。", file=sys.stderr)
+        return 1
 
     if args.exact_char is not None:
         if (not args.sync or not args.exact_char.strip() or args.name or args.char is not None or args.offline

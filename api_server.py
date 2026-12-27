@@ -8,6 +8,7 @@
   GET /games                          返回已注册游戏列表、别名与缓存计数
   GET /characters?game=zzz            列出指定游戏本地已有角色与卡片（默认 wuthering_waves）
   GET /card?game=zzz&name=星见雅      返回对应角色一图流 PNG 图片（默认 game=wuthering_waves）
+  GET /materials?game=ww&name=安娜&name=长离&target=突破+2-4+3-5  本地材料需求与分项 JSON
 """
 
 from __future__ import annotations
@@ -37,9 +38,22 @@ from core import (
     get_runtime_paths,
     normalize_key,
 )
-from core.catalog import CatalogCache, SyncCooldown
 from core.card_transaction import CardRecoveryError, recover_game
+from core.catalog import CatalogCache, SyncCooldown
 from core.games.base import CardDeliveryHeld
+from core.material_export import (
+    MaterialChanged,
+    MaterialUnavailable,
+    local_plan,
+    plan_payload,
+)
+from core.materials import (
+    MAX_CHARACTERS,
+    MaterialAmbiguity,
+    MaterialError,
+    MaterialNotFound,
+    parse_query,
+)
 
 _CATALOG_CACHE = CatalogCache()
 _SYNC_COOLDOWN_LOCK = threading.Lock()
@@ -83,6 +97,46 @@ def _recovery_unavailable() -> tuple[HTTPStatus, str, bytes, dict[str, str]]:
             _json_bytes({"error": "卡片恢复未完成，已暂停读取，请检查运行目录。"}), {"Cache-Control": "no-store"})
 
 
+def _materials(qs: dict[str, list[str]], paths: RuntimePaths) -> tuple[HTTPStatus, str, bytes, dict[str, str]]:
+    """只计算公开档案的需求。无论服务是否允许同步，此路由都不联网或加载聊天用户记录。"""
+    def response(status: HTTPStatus, payload: dict):
+        return status, "application/json; charset=utf-8", _json_bytes(payload), {"Cache-Control": "no-store"}
+
+    try:
+        if set(qs) - {"game", "name", "target", "token"}:
+            raise MaterialError("仅支持 game、name 和 target 参数。查材料不会触发同步。")
+        if any(len(values) != 1 for key, values in qs.items() if key != "name"):
+            raise MaterialError("只有 name 可以重复提供。")
+        names = tuple(value.strip() for value in qs.get("name", ()))
+        if not 1 <= len(names) <= MAX_CHARACTERS:
+            raise MaterialError("请提供 1 至 4 个 name 参数，每个参数对应一名角色。")
+        if any(not normalize_key(n) or len(n) > 128 or not n.isprintable() or "/" in n or "\\" in n for n in names):
+            raise MaterialError("角色名无效，请逐个填写 name。")
+        game = qs.get("game", [DEFAULT_GAME_ID])[0].strip()
+        try:
+            adapter = get_adapter(game)
+        except KeyError as exc:
+            raise MaterialError("游戏未注册，请查看 /games。") from exc
+        raw = qs.get("target", [""])[0]
+        query = parse_query(raw, (), game_id=adapter.game_id, fixed_names=names, allow_display=False)
+        if "target" in qs and not (query.group or query.slot):
+            raise MaterialError("target 不能为空。计算养成合计时请省略此参数。")
+        plan = local_plan(query, adapter, paths)
+        return response(HTTPStatus.OK, plan_payload(plan))
+    except MaterialNotFound as exc:
+        return response(HTTPStatus.NOT_FOUND, {"error": str(exc)})
+    except (MaterialAmbiguity, MaterialChanged, CardDeliveryHeld) as exc:
+        return response(HTTPStatus.CONFLICT, {"error": str(exc)})
+    except MaterialUnavailable as exc:
+        return response(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": str(exc)})
+    except MaterialError as exc:
+        return response(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+    except CardRecoveryError:
+        return _recovery_unavailable()
+    except (OSError, ValueError, RecursionError):
+        return response(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "本地材料档案暂时无法读取。"})
+
+
 def dispatch_api_request(
     raw_path: str,
     *,
@@ -96,20 +150,23 @@ def dispatch_api_request(
     """纯函数路由分发：返回 (status, content_type, body_bytes, extra_headers)。"""
     parsed = urlparse(raw_path)
     path = parsed.path.rstrip("/") or "/"
-    qs = parse_qs(parsed.query)
+    qs = parse_qs(parsed.query, keep_blank_values=path == "/materials")
     paths = runtime_paths or get_runtime_paths()
     adapters = discover_adapters()
 
     expected_token = str(api_token or "").strip()
     if expected_token and path != "/health":
         supplied_token = _extract_request_token(qs, headers)
-        if not supplied_token or not hmac.compare_digest(supplied_token, expected_token):
+        if not supplied_token or not hmac.compare_digest(supplied_token.encode(), expected_token.encode()):
             return (
                 HTTPStatus.UNAUTHORIZED,
                 "application/json; charset=utf-8",
                 _json_bytes({"error": "未授权：缺少或无效的 API Token"}),
                 {"WWW-Authenticate": "Bearer"},
             )
+
+    if path == "/materials":
+        return _materials(qs, paths)
 
     try:
         if path == "/games":
@@ -258,6 +315,7 @@ def dispatch_api_request(
                     "/games",
                     "/characters?game=zzz",
                     "/card?game=zzz&name=星见雅",
+                    "/materials?game=ww&name=安娜&name=长离&target=突破+2-4+3-5",
                 ],
             }
         ),
@@ -266,7 +324,7 @@ def dispatch_api_request(
 
 
 class CardHttpHandler(BaseHTTPRequestHandler):
-    """处理 /card、/characters、/games、/health 请求的轻量 HTTP 处理器。"""
+    """处理 /card、/materials、/characters、/games、/health 请求的轻量 HTTP 处理器。"""
 
     allow_online_sync: bool = False
     runtime_paths: RuntimePaths | None = None
