@@ -138,6 +138,7 @@ class ZzzAdapter(BaseGameAdapter):
     """基于米游社 OBC + HoYoWiki + Prydwen 零 Token 混合管线的《绝区零》适配器。"""
 
     game_id: ClassVar[str] = "zzz"
+    tracks_previews: ClassVar[bool] = True
     display_name: ClassVar[str] = "绝区零"
     aliases: ClassVar[tuple[str, ...]] = ("绝区零", "zzz", "绝")
     template_name: ClassVar[str] = "card_zzz.html"

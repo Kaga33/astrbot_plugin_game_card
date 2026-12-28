@@ -12,23 +12,25 @@ from http.client import HTTPException
 from pathlib import Path
 from typing import Any, ClassVar
 
-from ...card_transaction import recover_game
-from ...sync_result import read_local_profile
 from ...aliases import normalize_key, safe_filename, select_sync_targets
+from ...card_transaction import recover_game
 from ...dict_cache import card_regressions
 from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
 from ...paths import (
     DEFAULT_GAME_ID,
     TEMPLATES_DIR,
     GameRuntimePaths,
+    RuntimePaths,
     get_runtime_paths,
 )
+from ...preview_state import Hold
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
     render_and_commit_character,
     render_local_cards,
 )
+from ...sync_result import SyncSnapshot, read_local_profile
 from ..base import BaseGameAdapter
 from .parser import (
     CATALOGUE_API_URL,
@@ -71,21 +73,35 @@ def _wiki_opener(proxy: str | None):
     return urllib.request.build_opener()
 
 
+def _other_marker(entry: CatalogEntry) -> bool:
+    """库街区类型 3 也用于已实装角色。它本身既不能确认前瞻，也不能解除前瞻。"""
+    content = entry.raw.get("content") if isinstance(entry.raw, dict) else None
+    if not isinstance(content, dict) or content.get("showTeaserIcon") is not True:
+        return False
+    link = content.get("linkConfig")
+    return (content.get("showTeaserIconNum") == 3 and not entry.raw.get("invalid")
+            and str(entry.raw.get("entryId")) == entry.entry_id and content.get("title") == entry.name
+            and isinstance(link, dict) and str(link.get("entryId")) == entry.entry_id)
+
+
 def _active_teaser(entry: CatalogEntry, now_cn: datetime, *, held: bool) -> bool | None:
     """True 需核对专题，False 无预告或已过期。已知预告缺字段时保留未知。"""
     try:
         raw = entry.raw
         content = raw.get("content") or {}
-        no_marker = content.get("showTeaserIcon") is None and not content.get("teaserDateRange")
-        if no_marker and not held:
-            return False
-        if (raw.get("invalid") or str(raw.get("entryId")) != entry.entry_id
+        dates = content.get("teaserDateRange")
+        no_marker = content.get("showTeaserIcon") is None and (not dates or dates == ["", ""])
+        if (raw.get("invalid") or ("entryId" in raw and str(raw["entryId"]) != entry.entry_id)
                 or (content.get("title") and content["title"] != entry.name)
                 or (content.get("linkConfig") and str(content["linkConfig"]["entryId"]) != entry.entry_id)):
             return None
+        if no_marker and not held:
+            return False
+        if "entryId" not in raw:
+            return None
         if (held and (not content.get("linkConfig") or content.get("title") != entry.name)):
             return None
-        if no_marker:
+        if no_marker or (held and _other_marker(entry)):
             # 旧预告在正式上线后可能直接移除角标，仅由同名正式专题解锁。
             return True
         if content.get("showTeaserIcon") is False:
@@ -116,11 +132,27 @@ class WutheringWavesAdapter(BaseGameAdapter):
     schema_version: ClassVar[int] = SCHEMA_VERSION
     # v2.7.0 曾将因预算跳过的前瞻当作已解除。仅升级后复核一次未终结的旧记录。
     preview_revision: ClassVar[int] = 2
+    tracks_previews: ClassVar[bool] = True
+    unrelated_preview_marker = staticmethod(_other_marker)
     # 国服首期唤取计划只约束最早复查时间。复刻不录入，改期时保留原始身份。
     review_schedule: ClassVar[dict[tuple[str, str], str]] = {
         # https://www.taptap.cn/moment/883417318233736070 第四张图，第二阶段角色活动唤取。
         ("1575575456906248192", "露希尔"): "2027-01-14T10:00:00+08:00",
     }
+
+    def catalog_hold(self, name: str, runtime_paths: RuntimePaths) -> Hold | None:
+        hold = super().catalog_hold(name, runtime_paths)
+        if hold:
+            return hold
+        # 升级后尚未联网时，只对档案 ID 与全名均相符的旧卡应用官方排期。
+        for (eid, full_name), after in self.review_schedule.items():
+            if name != full_name or datetime.now(_CN_TIME) >= datetime.fromisoformat(after):
+                continue
+            _, data = SyncSnapshot.read(runtime_paths.for_game(self.game_id), name)
+            if ((data.get("character") or {}).get("name") == name
+                    and str((data.get("meta") or {}).get("entry_id")) == eid):
+                return Hold(after=after)
+        return None
 
     def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
         return needs_recommendation_review(char_json)
@@ -159,7 +191,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
         opener = _wiki_opener(proxy)
 
         entries: list[CatalogEntry] = []
-        seen_ids: dict[str, str] = {}
+        seen_ids: dict[str, dict[str, Any]] = {}
         seen_names: dict[str, str] = {}
         total = 0
         page_num = 1
@@ -187,11 +219,14 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 name = str(rec.get("name") or "").strip()
                 if not eid or not name:
                     continue
-                if seen_ids.get(eid, name) != name or seen_names.get(name, eid) != eid:
+                if seen_names.get(name, eid) != eid:
                     raise RuntimeError("库街区角色目录包含冲突的名称或 ID")
                 if eid in seen_ids:
+                    # 角标和预告起止时间在原始记录中，不能在核对前按 ID 丢弃不同版本。
+                    if seen_ids[eid] != rec:
+                        raise RuntimeError("库街区角色目录中同一 ID 的记录不一致")
                     continue
-                seen_ids[eid] = name
+                seen_ids[eid] = rec
                 seen_names[name] = eid
                 added_this_page += 1
                 rc = rec.get("content") or {}
@@ -265,7 +300,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
             if normalize_key(entry.name) in names:
                 results[entry.entry_id] = False
                 continue
-            if entry.raw["content"].get("showTeaserIcon") is None:
+            if entry.raw["content"].get("showTeaserIcon") is None or _other_marker(entry):
                 results[entry.entry_id] = None
                 continue
             if not remaining:

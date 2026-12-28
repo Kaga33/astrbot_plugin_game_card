@@ -285,7 +285,7 @@ class MaterialService:
             query = parse_query(args, list(self.adapters.values()))
             try:
                 query = await asyncio.to_thread(
-                    resolve_query, query, self.resolver, self.paths, enabled_games, self.labels,
+                    resolve_query, query, self.resolver, self.paths, enabled_games, self.adapters,
                 )
             except MaterialAmbiguity as exc:
                 if self.menus.get(scope) is not previous:

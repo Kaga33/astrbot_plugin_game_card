@@ -650,7 +650,7 @@ class GameCardPlugin(Star):
             try:
                 async with self._catalog_slots:
                     entries = await asyncio.to_thread(
-                        adapter.probe_catalog_for_runtime, runtime_paths=self.paths, proxy=self.http_proxy or None,
+                        adapter.query_catalog, runtime_paths=self.paths, proxy=self.http_proxy or None,
                     )
                 names, english = catalog_names(entries)
                 self._atlas_catalog[game_id] = catalog_rows(entries)
@@ -696,7 +696,7 @@ class GameCardPlugin(Star):
                 logger.warning(f"[game_card] 旧卡补档未命中同名目录项 ({game_id}/{card.stem})")
             elif (game_id, name) in self._in_flight_chars or self._is_sync_lock_busy():
                 return
-            elif adapter.cached_card_state(gp, card).repair_on_query:
+            elif adapter.allows_card_delivery(name, self.paths) and adapter.cached_card_state(gp, card).repair_on_query:
                 self._in_flight_chars.add((game_id, name))
                 try:
                     ok, detail = await self._sync_single_char_subprocess(game_id, name)
@@ -1005,6 +1005,8 @@ class GameCardPlugin(Star):
             png = self.paths.for_game(game_id).cards_dir / f"{local.stem}.png" if local.suffix.lower() == ".json" else local
             adapter = self._get_adapter(game_id)
             if adapter:
+                if can_sync and adapter.is_catalog_preview(png.stem, self.paths):
+                    await self._lookup_catalog_entry_match(game_id, png.stem, allow_prefix=False)
                 adapter.check_card_delivery(png.stem, self.paths)
             state = adapter.cached_card_state(self.paths.for_game(game_id), png) if adapter else None
             repair = bool(can_sync and not png.is_symlink() and state and state.repair_on_query)
@@ -1019,6 +1021,7 @@ class GameCardPlugin(Star):
                             announced = True
                             yield event.plain_result(f"正在补齐《{gname}》「{canonical}」的旧卡资料，请稍候…")
                     await asyncio.shield(task)
+                    adapter.check_card_delivery(png.stem, self.paths)
                     state = adapter.cached_card_state(self.paths.for_game(game_id), png)
             if await self._refresh_cached_card(game_id, png, preserve_incomplete=repair, state=state):
                 if not announced:
@@ -1113,6 +1116,7 @@ class GameCardPlugin(Star):
                 return
 
         event.stop_event()
+        self._check_missing_card(game_id, raw_name)
         yield event.plain_result(not_found_text)
 
     def _check_subscription_permission(self, event: AstrMessageEvent) -> bool:
@@ -1421,7 +1425,15 @@ class GameCardPlugin(Star):
         return session, sender
 
     def _catalog_previews(self, gid):
+        adapter = self._get_adapter(gid)
+        if adapter and (holds := adapter.catalog_holds(self.paths)) is not None:
+            return set(holds)
         return {normalize_key(row.name) for row in self._atlas_catalog.get(gid, ()) if row.preview}
+
+    def _check_missing_card(self, gid: str, raw: str) -> None:
+        """本地没有档案时，避免把已知预告引向同样不可用的完整卡。"""
+        if gid in self.enabled_games and (adapter := self._get_adapter(gid)):
+            adapter.check_card_delivery(self.multi_resolver.resolve_name(gid, raw), self.paths)
 
     async def _render_personal(self, event, render, *args):
         """个人信息只经内存传给当前会话，不走公共图片缓存或云端渲染。"""
@@ -1508,6 +1520,7 @@ class GameCardPlugin(Star):
                     event, rest, hits, amb, mode="我的配队", picture=picture, page=page,
                 ))
             if not hits:
+                self._check_missing_card(gid, rest)
                 return event.plain_result(f"本地没有对应攻略，请先查完整卡：/card {args}")
             gid, owner, _ = hits[0]
         if not gid or gid not in labels or marker is None:
@@ -1583,7 +1596,7 @@ class GameCardPlugin(Star):
             yield event.plain_result("名单已变动，请重新查询。")
             return
         adapter.check_card_delivery(name, self.paths)
-        if pick.preview:
+        if pick.preview and normalize_key(name) in self._catalog_previews(gid):
             yield event.plain_result(f"「{name}」仍为预告，请在开放后重新查询。")
             return
         mode = match[2] or pick.mode
@@ -1614,7 +1627,7 @@ class GameCardPlugin(Star):
                 ), self._catalog_query_timeout)
             except asyncio.TimeoutError:
                 exact = None
-            if exact != name or any(r.preview and r.name == name for r in self._atlas_catalog.get(gid, ())):
+            if exact != name or normalize_key(name) in self._catalog_previews(gid):
                 yield event.plain_result(f"暂时无法确认「{name}」的目录记录，请重新查询。")
                 return
         async for res in self._reply_card_with_on_demand(
@@ -1803,6 +1816,7 @@ class GameCardPlugin(Star):
         if not hits:
             if gid and gid not in self.enabled_games:
                 return event.plain_result("该游戏未启用，且没有本地资料。")
+            self._check_missing_card(gid, name)
             return event.plain_result(f"本地暂无资料，请先查完整卡：/card {query}")
         gid, canonical, _ = hits[0]
         return await self._quick_result(event, gid, canonical, mode, exclude)

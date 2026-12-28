@@ -181,6 +181,15 @@ def _materials(args, paths) -> int:
         return 1
 
 
+def _print_catalog(adapter, entries, limit: int) -> None:
+    print(f"[{adapter.game_id}] {adapter.display_name}: 探测到 {len(entries)} 名角色")
+    previews = [item.name for item in entries if item.is_preview]
+    if previews:
+        print(f"  预告或待核实（{len(previews)}）：{'、'.join(previews)}")
+    for item in entries[:limit]:
+        print(f"  - {item.name} (id={item.entry_id}, elem={item.element}, upd={item.update_at})")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -230,14 +239,12 @@ def main(argv: list[str] | None = None) -> int:
         failures = 0
         for adapter in discover_adapters():
             try:
-                entries = adapter.probe_catalog_for_runtime(runtime_paths=paths, proxy=args.proxy)
+                entries = adapter.query_catalog(runtime_paths=paths, proxy=args.proxy)
             except Exception as exc:
                 failures += 1
                 print(f"[ERROR] {adapter.game_id}: {exc}", file=sys.stderr)
                 continue
-            print(f"[{adapter.game_id}] {adapter.display_name}: 探测到 {len(entries)} 名角色")
-            for item in entries[:5]:
-                print(f"  - {item.name} (id={item.entry_id}, elem={item.element}, upd={item.update_at})")
+            _print_catalog(adapter, entries, 5)
         return int(bool(failures))
 
     try:
@@ -260,13 +267,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.probe:
         try:
-            entries = adapter.probe_catalog_for_runtime(runtime_paths=paths, proxy=args.proxy)
+            entries = adapter.query_catalog(runtime_paths=paths, proxy=args.proxy)
         except Exception as exc:
             print(f"[ERROR] {adapter.game_id}: {exc}", file=sys.stderr)
             return 1
-        print(f"[{adapter.game_id}] {adapter.display_name}: 探测到 {len(entries)} 名角色")
-        for item in entries[:10]:
-            print(f"  - {item.name} (id={item.entry_id}, elem={item.element}, upd={item.update_at})")
+        _print_catalog(adapter, entries, 10)
         return 0
 
     try:
@@ -278,8 +283,15 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.sync:
+            targets = args.char or ([args.name] if args.name else None)
+            if targets and len(targets) == 1 and not args.render_only and adapter.tracks_previews:
+                # 子进程启动前可能已收到更新的预告记录，只在本地复核，不重复请求目录。
+                full_name = targets[0]
+                if not args.exact_char:
+                    full_name = adapter.get_resolver(runtime_paths=paths).resolve_name(full_name)
+                adapter.check_card_delivery(full_name, paths)
             stats = adapter.sync_all(
-                chars=args.char or ([args.name] if args.name else None),
+                chars=targets,
                 limit=args.limit,
                 force=args.force,
                 fix_missing=args.fix_missing,
@@ -294,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
                 print("[ERROR] 未确认唯一匹配的同步目标。", file=sys.stderr)
                 return 1
             return 1 if (isinstance(stats, dict) and int(stats.get("failed") or 0) > 0) else 0
-    except (CardRecoveryError, ValueError) as exc:
+    except (CardDeliveryHeld, CardRecoveryError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 

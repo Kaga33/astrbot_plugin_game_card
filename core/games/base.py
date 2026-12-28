@@ -7,19 +7,21 @@ import json
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
+from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
 
 from ..aliases import AliasResolver, GENERIC_QUERY_STOPWORDS, MatchResult, normalize_key, safe_filename
 from ..card_transaction import CardRecoveryError, card_guard, guard_directory
 from ..catalog import CatalogCache, CatalogNames, SyncCooldown, catalog_names
-from ..sync_result import SyncSnapshot
-from ..models import CatalogEntry, ReadinessResult
+from ..models import CatalogEntry, ReadinessResult, unique_catalog_entries
 from ..paths import ALIASES_PATH, DEFAULT_GAME_ID, TEMPLATES_DIR, GameRuntimePaths, RuntimePaths, get_runtime_paths
+from ..preview_state import Hold, PreviewCheck, pending_reviews, preview_holds
 from ..quality import evaluate_card_quality, has_profile_mismatch, is_name_index
 from ..renderer import get_template_hash, prepare_portrait_assets_for_render, render_single_json
+from ..sync_result import SyncSnapshot
 
 
 class CardDeliveryHeld(RuntimeError):
@@ -72,6 +74,7 @@ class BaseGameAdapter(ABC):
     icon_filename: ClassVar[str] = ""
     default_theme_rgb: ClassVar[str] = "243, 210, 107"
     schema_version: ClassVar[int] = 2
+    tracks_previews: ClassVar[bool] = False
 
     def get_aliases_paths(
         self,
@@ -232,7 +235,7 @@ class BaseGameAdapter(ABC):
         match: Callable[[CatalogNames], MatchResult],
     ) -> MatchResult:
         def probe() -> CatalogNames:
-            return catalog_names(self.probe_catalog_for_runtime(runtime_paths=paths, proxy=proxy))
+            return catalog_names(self.query_catalog(runtime_paths=paths, proxy=proxy))
 
         if cache is None:
             return match(probe())
@@ -255,6 +258,7 @@ class BaseGameAdapter(ABC):
             target = self._match_catalog(paths, proxy, catalog_cache, exact).canonical
         except Exception:
             target = None
+        self.check_card_delivery(png.stem, paths)
         with _PROFILE_REPAIR_LOCK:
             state = self.cached_card_state(gp, png)
             now = time.monotonic()
@@ -302,6 +306,15 @@ class BaseGameAdapter(ABC):
             raise ValueError(f"匹配到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。")
         if force_sync and not allow_online_sync:
             raise PermissionError("当前未允许在线抓取同步")
+        if (hit is not None and not force_sync and allow_online_sync and not force_render
+                and self.is_catalog_preview(hit.stem, paths) and is_profile_query(raw_name, resolver)):
+            # 有旧图时也要允许复核已知预告。失败仍使用本地限制，不能降级发送旧图。
+            try:
+                self._match_catalog(paths, proxy, catalog_cache, lambda catalog: resolver.match_candidates(
+                    hit.stem, catalog[0], en_names=catalog[1], allow_prefix=False, allow_substring=False,
+                ))
+            except (OSError, ValueError, RuntimeError):
+                pass
         if hit is not None and not force_sync:
             self.check_card_delivery(hit.stem, paths)
 
@@ -362,6 +375,7 @@ class BaseGameAdapter(ABC):
                         or self.cached_card_state(gp, png).mismatched):
                     raise
                 return name, png
+        self.check_card_delivery(name, paths)
         raise FileNotFoundError(f"未找到角色「{raw_name}」（归一化：{name}）的可用资料或卡片，请先同步该角色。")
 
     def prepare_render_context(
@@ -380,6 +394,27 @@ class BaseGameAdapter(ABC):
     ) -> list[CatalogEntry]:
         """按当前实例读取目录。没有持久化目录来源的适配器仍沿用纯 HTTP 探测。"""
         return self.probe_catalog(proxy=proxy)
+
+    def query_catalog(
+        self, *, runtime_paths: RuntimePaths, proxy: str | None = None,
+    ) -> list[CatalogEntry]:
+        """查名与在线图鉴保留预告条目，先记录开放状态，再把姓名交给匹配器。"""
+        check = PreviewCheck(runtime_paths, self.game_id) if self.tracks_previews else None
+        entries = unique_catalog_entries(self.probe_catalog_for_runtime(runtime_paths=runtime_paths, proxy=proxy))
+        if not check or not entries:
+            return entries
+        now = datetime.now().astimezone()
+        review = getattr(self, "probe_previews", None)
+        unresolved = []
+        if review:
+            pending = [e for e in entries if e.is_preview is None and e.raw]
+            if pending:
+                pending = check.review_order(pending)
+                held = check.observed_ids(pending)
+                states = review(pending, now=now, proxy=proxy, held=held)
+                unresolved = pending_reviews(pending, states, held, getattr(self, "unrelated_preview_marker", None))
+                entries = [replace(e, is_preview=states[e.entry_id]) if e.entry_id in states else e for e in entries]
+        return check.publish(entries, now, query=True, pending=unresolved)
 
     @abstractmethod
     def probe_catalog(
@@ -415,12 +450,29 @@ class BaseGameAdapter(ABC):
         """在宽松模式和重启恢复中同样生效。"""
         return bool((char_json.get("meta") or {}).get("guide_pending"))
 
+    def catalog_holds(self, runtime_paths: RuntimePaths) -> Mapping[str, Hold] | None:
+        if not self.tracks_previews:
+            return None
+        try:
+            return preview_holds(runtime_paths, self.game_id)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise CardDeliveryHeld("无法核对预告记录，已暂停发送。请重新查询在线图鉴。") from exc
+
+    def catalog_hold(self, name: str, runtime_paths: RuntimePaths) -> Hold | None:
+        holds = self.catalog_holds(runtime_paths)
+        return holds.get(normalize_key(name)) if holds else None
+
+    def is_catalog_preview(self, name: str, runtime_paths: RuntimePaths) -> bool:
+        return self.catalog_hold(name, runtime_paths) is not None
+
     def allows_card_delivery(self, name: str, runtime_paths: RuntimePaths) -> bool:
         """发送前只读复核本地已知的改期等限制，不发起网络请求。"""
-        return True
+        return not self.is_catalog_preview(name, runtime_paths)
 
     def check_card_delivery(self, name: str, runtime_paths: RuntimePaths) -> None:
         if not self.allows_card_delivery(name, runtime_paths):
+            if hold := self.catalog_hold(name, runtime_paths):
+                raise CardDeliveryHeld(hold.message(name))
             raise CardDeliveryHeld(f"「{name}」的开放时间有调整，等待官方公告复核后再提供卡片。")
 
     def evaluate_quality(self, char_json: dict[str, Any]) -> list[str]:
