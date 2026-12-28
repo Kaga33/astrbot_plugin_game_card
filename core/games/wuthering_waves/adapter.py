@@ -7,6 +7,7 @@ import random
 import time
 import urllib.request
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from pathlib import Path
@@ -31,7 +32,7 @@ from ...renderer import (
     render_local_cards,
 )
 from ...sync_result import read_local_profile
-from ..base import BaseGameAdapter
+from ..base import BaseGameAdapter, CardDeliveryHeld
 from .parser import (
     CATALOGUE_API_URL,
     HOME_URL,
@@ -65,6 +66,7 @@ _WIKI_HEADERS = {
 }
 _CN_TIME = timezone(timedelta(hours=8))
 _PREVIEW_ERRORS = (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError)
+_PREVIEW_API = "https://api.kurobbs.com/wiki/core/catalogue/"
 
 
 def _wiki_opener(proxy: str | None):
@@ -132,6 +134,33 @@ def _topic_names(tree: dict[str, Any]) -> frozenset[str]:
     return names
 
 
+def _preview_data(payload: dict[str, Any]) -> dict[str, Any]:
+    if not _success(payload) or payload.get("success") is not True:
+        raise ValueError("库街区预告核对失败")
+    return payload["data"]
+
+
+@dataclass
+class _SyncReview:
+    """阶段二沿用当前页面的攻略树与请求会话，已核实的正式详情交给资料解析复用。"""
+    topics: frozenset[str]
+    target_ids: set[str]
+    request: Any
+    cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def detail(self, eid: str) -> dict[str, Any]:
+        from playwright.sync_api import Error
+
+        try:
+            response = self.request.post(_PREVIEW_API + "item/getEntryDetail", data=f"id={eid}",
+                                         headers=_WIKI_HEADERS, timeout=5000)
+            if not response.ok:
+                raise ValueError("库街区角色详情不可用")
+            return _preview_data(response.json())
+        except Error as exc:
+            raise ValueError("库街区角色详情不可用") from exc
+
+
 class WutheringWavesAdapter(BaseGameAdapter):
     """基于库街区《鸣潮》官方 WIKI 的角色一图流适配器。"""
 
@@ -155,15 +184,16 @@ class WutheringWavesAdapter(BaseGameAdapter):
     def catalog_hold(self, name: str, runtime_paths: RuntimePaths) -> Hold | None:
         state = self._preview_state(runtime_paths)
         key = normalize_key(name)
-        if state and (hold := state.hold(key)):
-            return hold
+        hold = state.hold(key) if state else None
+        released = state.opened.get(key) if state else None
         # 只对同 ID、同全名的历史记录应用官方排期。冷启动时即使已到计划时间也要有解除证据。
         for (eid, full_name), after in self.review_schedule.items():
-            if name != full_name or (state and state.opened.get(key) == after):
+            if name != full_name or released == after:
                 continue
-            if scheduled_identity(runtime_paths, self.game_id, eid, name):
-                return Hold(after=after)
-        return None
+            if ((hold and hold.after == after) or (state and state.origins.get(key) == (eid, full_name))
+                    or scheduled_identity(runtime_paths, self.game_id, eid, name)):
+                return (hold or Hold())._replace(after=after)
+        return hold
 
     def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
         return needs_recommendation_review(char_json)
@@ -264,7 +294,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
     def probe_previews(
         self, entries: Sequence[CatalogEntry], *, now: datetime, proxy: str | None = None,
-        held: frozenset[str] = frozenset(), topics: frozenset[str] | None = None,
+        held: frozenset[str] = frozenset(), sync: _SyncReview | None = None,
     ) -> dict[str, bool | None]:
         """逐角色核对预告。None 表示无法核实，未返回的 ID 超出本轮两份详情预算。"""
         now_cn = now.astimezone(_CN_TIME)
@@ -278,26 +308,21 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 results[entry.entry_id] = active
         if not candidates:
             return results
-        if topics is not None:
-            # 同步时仅复用本次页面已取到的完整专题树，不另起一轮辅助请求。
-            for entry in candidates:
-                results[entry.entry_id] = False if normalize_key(entry.name) in topics else None
-            return results
 
         def read(endpoint: str, data: bytes = b"") -> dict[str, Any]:
-            req = urllib.request.Request(
-                f"https://api.kurobbs.com/wiki/core/catalogue/{endpoint}", data=data, headers=_WIKI_HEADERS,
-            )
+            req = urllib.request.Request(_PREVIEW_API + endpoint, data=data, headers=_WIKI_HEADERS)
             with opener.open(req, timeout=5) as resp:
-                payload = json.load(resp)
-            if not _success(payload) or payload.get("success") is not True:
-                raise ValueError("库街区预告核对失败")
-            return payload["data"]
+                return _preview_data(json.load(resp))
 
-        try:
-            opener = _wiki_opener(proxy)
-            names = _topic_names(read("config/getTree"))
-        except _PREVIEW_ERRORS:
+        if sync is not None:
+            names = sync.topics
+        else:
+            try:
+                opener = _wiki_opener(proxy)
+                names = _topic_names(read("config/getTree"))
+            except _PREVIEW_ERRORS:
+                names = frozenset()
+        if not names:
             results.update((entry.entry_id, None) for entry in candidates)
             return results
 
@@ -306,21 +331,25 @@ class WutheringWavesAdapter(BaseGameAdapter):
             if normalize_key(entry.name) in names:
                 results[entry.entry_id] = False
                 continue
-            if entry.raw["content"].get("showTeaserIcon") is not True or _other_marker(entry):
+            if ((sync is not None and entry.entry_id not in sync.target_ids)
+                    or entry.raw["content"].get("showTeaserIcon") is not True or _other_marker(entry)):
                 results[entry.entry_id] = None
                 continue
             if not remaining:
                 continue
             remaining -= 1
             try:
-                detail = read("item/getEntryDetail", f"id={entry.entry_id}".encode("ascii"))
+                detail = (sync.detail(entry.entry_id) if sync is not None else
+                          read("item/getEntryDetail", f"id={entry.entry_id}".encode("ascii")))
                 _check_character_entry(detail, entry.entry_id, entry.name)
                 group = detail["orgFullName"].split(">")[-1].strip()
                 if group == "共鸣者":
                     results[entry.entry_id] = False
+                    if sync is not None:
+                        sync.cache[entry.entry_id] = detail
                 elif group == "共鸣者前瞻":
                     # 已知预告不能仅凭前瞻正文中一个未核实目标身份的链接解除。
-                    results[entry.entry_id] = (entry.entry_id in held or
+                    results[entry.entry_id] = (sync is not None or entry.entry_id in held or
                                                not find_topic_id(None, detail, entry.name, entry.entry_id, {}))
                 else:
                     results[entry.entry_id] = None
@@ -435,21 +464,23 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 except _PREVIEW_ERRORS:
                     pass  # 无法核实的专题不能作为解除证据，保留原预告。
                 entries = unique_catalog_entries([self._catalog_entry(rec) for rec in resonator_records])
-                self._review_catalog(check, entries, topics=topics)
 
-                targets = select_sync_targets(resonator_records, resolver, chars, exact_char=exact_char)
+                review = _SyncReview(topics, set(), context.request)
+                try:
+                    targets = select_sync_targets(resonator_records, resolver, chars, exact_char=exact_char)
+                    review.target_ids = {str(r["entryId"]) for r in targets}
+                finally:
+                    # 即使单人目标已从目录消失，也要先保存本批其余角色的新限制。
+                    self._review_catalog(check, entries, sync=review)
+
+                def missing(name: str) -> bool:
+                    return is_char_missing_data(game_paths.chars_dir / f"{safe_filename(name)}.json", template_hash)
+
+                targets, stats = self.filter_sync_targets(
+                    targets, root_paths, explicit=bool(chars), limit=limit, missing=missing if fix_missing else None,
+                )
                 if fix_missing:
-                    targets = [
-                        r for r in targets
-                        if is_char_missing_data(
-                            game_paths.chars_dir / f"{safe_filename(r.get('name', ''))}.json", template_hash,
-                        )
-                    ]
                     print(f"[INIT] --fix-missing matched {len(targets)} characters with missing data.")
-                if limit > 0:
-                    targets = targets[:limit]
-
-                targets, stats = self._filter_sync_targets(targets, root_paths, explicit=bool(chars))
                 if not targets:
                     return stats
 
@@ -459,7 +490,6 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 weapon_by_name = {w["name"]: w for w in weapon_records if w.get("name")}
                 print(f"[INIT] Cached {len(weapon_records)} weapons.")
 
-                entry_cache: dict[str, dict[str, Any]] = {}
                 for idx, rec in enumerate(targets):
                     name = rec.get("name", "")
                     sname = safe_filename(name)
@@ -487,7 +517,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                             weapon_by_name,
                             resonator_by_name,
                             guide_cat_map,
-                            entry_cache,
+                            review.cache,
                             template_hash,
                             runtime_paths=game_paths,
                         )
@@ -526,6 +556,9 @@ class WutheringWavesAdapter(BaseGameAdapter):
                         )
                         print(f"  -> OK: {json_path.name} | {md_path.name} | {png_path.name} ({pw}x{ph})")
                         stats["updated"] += 1
+                    except CardDeliveryHeld as exc:
+                        print(f"  -> [SKIP] {exc}")
+                        stats["failed" if chars else "skipped"] += 1
                     except Exception as e:
                         print(f"  -> [ERROR] {name}: {e}")
                         stats["failed"] += 1

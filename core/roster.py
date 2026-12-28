@@ -3,11 +3,11 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 
 from .aliases import AliasResolver, MultiGameAliasResolver, normalize_key, safe_filename
 from .choices import Menu, Scope
 from .paths import RuntimePaths, checked_game_id
-from .storage import file_lock
 from .user_records import UserRecords
 
 Roster = dict[str, list[str]]
@@ -33,7 +33,8 @@ class RosterStore(UserRecords[Roster]):
     def __init__(self, paths: RuntimePaths):
         super().__init__(paths.data_dir / "rosters", "角色库", _decode, RosterError)
 
-    def update(self, scope: Scope, action: str, changes: Mapping[str, Sequence[str]]) -> tuple[Roster, int]:
+    def update(self, scope: Scope, action: str, changes: Mapping[str, Sequence[str]], *,
+               guard: AbstractContextManager[None] | None = None) -> tuple[Roster, int]:
         if action not in {"添加", "删除", "清空角色"}:
             raise RosterError("不支持的角色库操作。")
         path = self._path(scope)
@@ -41,7 +42,7 @@ class RosterStore(UserRecords[Roster]):
             checked_game_id(gid)
             if not all(_valid_name(name) for name in names):
                 raise RosterError("角色名无效，本次未修改。")
-        with file_lock(self.folder / ".lock"):
+        with self.locked():
             current = self._read(path)
             if action == "清空角色" and not changes:
                 changes = {game: [] for game in current}
@@ -62,8 +63,9 @@ class RosterStore(UserRecords[Roster]):
                     current[gid] = sorted(after.values())
                 else:
                     current.pop(gid, None)
-            if changed:
-                self._save(path, current)
+            with guard if guard is not None else nullcontext():
+                if changed:
+                    self._save(path, current)
             return current, changed
 
 
@@ -141,8 +143,8 @@ def resolve_changes(store: RosterStore, scope: Scope, action: str, tokens: str, 
 
 
 def save_changes(store: RosterStore, scope: Scope, action: str, changes: Roster,
-                 labels: Mapping[str, str]) -> str:
-    data, changed = store.update(scope, action, changes)
+                 labels: Mapping[str, str], *, guard: AbstractContextManager[None] | None = None) -> str:
+    data, changed = store.update(scope, action, changes, guard=guard)
     remaining = sum(len(names) for names in data.values())
     if action == "清空角色":
         return f"已清除 {changed} 条登记，当前会话还登记了 {remaining} 位角色。"

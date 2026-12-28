@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from functools import wraps
@@ -1449,6 +1450,21 @@ class GameCardPlugin(Star):
             logger.warning(f"[game_card] 个人图片渲染失败，返回文字：{type(exc).__name__}")
             return None
 
+    @contextmanager
+    def _registration_guard(self, changes):
+        """取得角色库写锁后再核实整批登记。跨游戏按固定顺序加锁，不在锁内等待消息。"""
+        with ExitStack() as stack:
+            for game in sorted(changes):
+                adapter = self._get_adapter(game)
+                if adapter.tracks_previews:
+                    stack.enter_context(adapter.delivery_guard(self.paths))
+                previews = self._catalog_previews(game)
+                for name in changes[game]:
+                    if normalize_key(name) in previews:
+                        raise RosterError("不能登记预告角色，本次未修改。")
+                    adapter.check_card_delivery(name, self.paths)
+            yield
+
     async def _change_roster(self, scope, action, args, gid, rest, labels):
         if action == "登记":
             changes = from_menu(self._menus.get(scope), args)
@@ -1468,14 +1484,8 @@ class GameCardPlugin(Star):
                 resolve_changes, self._rosters, scope, action, rest, games, self.multi_resolver,
                 self.paths, labels, catalog, online_games=self.enabled_games if self.enable_on_demand_sync else (),
             )
-        if action == "添加":
-            for game, names in changes.items():
-                previews = self._catalog_previews(game)
-                for name in names:
-                    if normalize_key(name) in previews:
-                        raise RosterError("不能登记预告角色，本次未修改。")
-                    self._get_adapter(game).check_card_delivery(name, self.paths)
-        result = await asyncio.to_thread(save_changes, self._rosters, scope, action, changes, labels)
+        guard = self._registration_guard(changes) if action == "添加" else None
+        result = await asyncio.to_thread(save_changes, self._rosters, scope, action, changes, labels, guard=guard)
         self._team_materials.pages.forget(scope)
         if action == "清空角色":
             self._menus.forget(scope)
@@ -1560,6 +1570,10 @@ class GameCardPlugin(Star):
         latest = await asyncio.to_thread(self._rosters.read, scope)
         if latest.get(gid) != data[gid]:
             return event.plain_result("角色库已更新，请重新查询。")
+        # 读角色库也可能等待文件锁。发出图片、文字和队号前逐人复核本页。
+        if adapter.tracks_previews:
+            for name in {n for row, _ in result.choices for n in row.members}:
+                adapter.check_card_delivery(name, self.paths)
         self._team_materials.publish(scope, marker, gid, data[gid], result)
         return image if image is not None else event.plain_result(result.text())
 

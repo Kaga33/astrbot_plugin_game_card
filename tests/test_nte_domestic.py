@@ -15,6 +15,7 @@ from core.games.nte.adapter import NteAdapter
 from core.games.nte.domestic import NEWS, fetch_cn_releases, merge_cn_releases, released_characters
 from core.games.nte.station import fetch_station_profile, parse_station_profile
 from core.renderer import create_jinja_env
+from tests.card_fixture import publish_card
 
 NOTICE = NEWS + "20261216/265608.html"
 NOW = datetime(2026, 12, 17, 3, tzinfo=timezone.utc)
@@ -481,8 +482,7 @@ class TestNteDomestic(unittest.TestCase):
             self.assertEqual(names, ["妮夏"])
             card["meta"]["fetched_at"] = str(int(card["meta"].get("fetched_at", "0")) + 1)
             card["meta"]["catalog_update_at"] = catalog_version
-            jp.write_text(json.dumps(card), encoding="utf-8")
-            (self.paths.cards_dir / "妮夏.png").write_bytes(b"fixture")
+            publish_card(self.paths, "妮夏", card)
             return {"returncode": 0}
 
         sched = UpdateScheduler(runtime_paths=self.root, adapters=[self.game], push_state=state, sync_executor=sync)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +33,13 @@ class SyncSnapshot:
     png_revision: tuple[int, int, int] | None
     catalog: str
     fetched: str
+    json_digest: bytes = b""
+
+    def matches_profile(self, path: Path) -> bool:
+        """持卡片锁时仅复核本页命中项，避免等长原地改写在低精度时钟上误用旧需求。"""
+        if not self.json_digest or path.is_symlink() or _file_revision(path) != self.json_revision:
+            return False
+        return hashlib.sha256(path.read_bytes()).digest() == self.json_digest
 
     @classmethod
     def read(cls, gp: GameRuntimePaths, name: str) -> tuple[SyncSnapshot, dict[str, Any]]:
@@ -48,7 +56,8 @@ class SyncSnapshot:
         before = _file_revision(jp)
         image = _file_revision(png)
         try:
-            data = json.loads(jp.read_text(encoding="utf-8")) if before else {}
+            raw = jp.read_bytes() if before else b""
+            data = json.loads(raw.decode("utf-8")) if raw else {}
             if (before != _file_revision(jp) or image != _file_revision(png)
                     or has_profile_mismatch(gp.game_id, data, file_stem=stem)
                     or not (data.get("character") or {}).get("name")):
@@ -57,7 +66,7 @@ class SyncSnapshot:
             data = {}
         meta = data.get("meta") or {}
         return cls(before, image, str(meta.get("catalog_update_at") or ""),
-                   str(meta.get("fetched_at") or "")), data
+                   str(meta.get("fetched_at") or ""), hashlib.sha256(raw).digest() if data else b""), data
 
     def refreshed(self, old: SyncSnapshot, expected_catalog: str = "") -> bool:
         if (not self.png_revision or not self.png_revision[1] or self.png_revision == old.png_revision

@@ -24,6 +24,7 @@ from core.atlas import AtlasIndex, AtlasQuery, catalog_rows
 from core.catalog import CatalogCache
 from core.games.base import CardDeliveryHeld
 from core.games.zzz import sources as zzz_sources
+from core.lineups import Lineup
 from core.preview_state import PreviewCheck
 from tests.test_materials import WW, profile, store_card
 from tests.test_personal_lineups import PersonalCommandCase
@@ -270,6 +271,72 @@ class PreviewDeliveryTests(unittest.TestCase):
             game.query_catalog(runtime_paths=self.paths)
             self.assertEqual(game.catalog_hold(row.name, self.paths).after, schedule[(row.entry_id, row.name)])
             self.assertTrue(game.allows_card_delivery("其他人", self.paths))
+
+    def test_revised_schedule_applies_to_both_held_and_opened_without_profile_or_patrol(self):
+        game = get_adapter(WW)
+        first = (WW_NOW + timedelta(hours=1)).isoformat()
+        revised = (WW_NOW + timedelta(hours=15)).isoformat()
+        previous = [replace(_entry("1", "旧预告"), is_preview=True, review_after=first),
+                    replace(_entry("2", "旧开放"), is_preview=False, review_after=first)]
+        schedule = {(r.entry_id, r.name): first for r in previous}
+        PreviewCheck(self.paths, WW, review_schedule=schedule).publish(
+            previous, WW_NOW + timedelta(hours=1), query=True)
+        self.assertFalse(game.allows_card_delivery("旧预告", self.paths))
+        self.assertTrue(game.allows_card_delivery("旧开放", self.paths))
+        moved = [_entry("11", "旧预告"), _entry("12", "旧开放")]
+        with patch.object(game, "review_schedule", dict.fromkeys(schedule, revised)), \
+                patch.object(game, "probe_catalog", return_value=moved), \
+                patch("core.games.base.datetime", wraps=datetime) as clock, patch("urllib.request.build_opener") as op:
+            for row in moved:
+                self.assertEqual(game.catalog_hold(row.name, self.paths).after, revised)
+            op.return_value.open.side_effect = [_tree([r.name for r in moved]) for _ in range(2)]
+            for hour, blocked in ((2, True), (15, False)):
+                clock.now.return_value = WW_NOW + timedelta(hours=hour)
+                rows = game.query_catalog(runtime_paths=self.paths)
+                self.assertEqual([r.is_preview for r in rows], [blocked, blocked])
+                reloaded = RuntimePaths.from_data_dir(self.paths.data_dir)
+                self.assertEqual([game.allows_card_delivery(r.name, reloaded) for r in rows], [not blocked] * 2)
+                state = PreviewCheck(reloaded, WW).previous
+                self.assertEqual(set(state.origins.values()), set(schedule))
+                self.assertEqual(state.opened, {} if blocked else {r.name: revised for r in rows})
+        self.assertFalse(self.paths.push_state_path.exists())
+        self.assertFalse(self.paths.for_game(WW).chars_dir.exists())
+
+    def test_legacy_schedule_without_origin_uses_only_matching_old_patrol_identity(self):
+        game = get_adapter(WW)
+        first = (WW_NOW + timedelta(hours=1)).isoformat()
+        revised = (WW_NOW + timedelta(hours=15)).isoformat()
+        old = replace(_entry("1", "改期"), is_preview=True, review_after=first)
+        record = PreviewCheck(self.paths, WW)
+        record.publish([old], WW_NOW, query=True)
+        data = json.loads(record.path.read_text(encoding="utf-8"))
+        data.pop("origins")
+        record.path.write_text(json.dumps(data), encoding="utf-8")
+        store = PushStateStore(self.paths.push_state_path)
+        store.seed_baseline(WW, [old], now=WW_NOW)
+        schedule = {(old.entry_id, old.name): revised}
+        with patch.object(game, "review_schedule", schedule), patch.object(
+            game, "probe_catalog", return_value=[_entry("11", old.name)]
+        ), patch("core.games.base.datetime", wraps=datetime) as clock, patch("urllib.request.build_opener") as op:
+            op.return_value.open.return_value = _tree([old.name])
+            clock.now.return_value = WW_NOW + timedelta(hours=2)
+            self.assertTrue(game.query_catalog(runtime_paths=self.paths)[0].is_preview)
+            current = PreviewCheck(self.paths, WW).previous
+            self.assertEqual(current.holds[old.name].after, revised)
+            self.assertEqual(current.origins[old.name], (old.entry_id, old.name))
+
+    def test_stale_schedule_merge_never_confirms_a_conflicting_origin(self):
+        old = replace(_entry("1", "同名"), is_preview=True, review_after=(NOW + timedelta(hours=1)).isoformat())
+        other = replace(old, entry_id="2", review_after=(NOW + timedelta(hours=2)).isoformat())
+        unrelated = replace(old, entry_id="3", name="独立排期")
+        stale = PreviewCheck(self.paths, WW)
+        PreviewCheck(self.paths, WW).publish([old], NOW, query=True)
+        with self.assertRaisesRegex(RuntimeError, "变动"):
+            stale.publish([other, unrelated], NOW, query=True)
+        current = PreviewCheck(self.paths, WW).previous
+        self.assertEqual(current.holds[old.name].after, other.review_after)
+        self.assertNotIn(old.name, current.origins)
+        self.assertEqual(current.origins[unrelated.name], (unrelated.entry_id, unrelated.name))
 
     def test_ww_over_budget_rotates_before_failures_and_preserves_holds(self):
         game = get_adapter(WW)
@@ -527,7 +594,10 @@ class PreviewDeliveryTests(unittest.TestCase):
         self.observe(HOLD)
         original = json.loads(self.holds.read_text(encoding="utf8"))
         for bad in ({"verified": "卡芙卡"}, {"verified": ["卡芙卡"]}, {"verified": ["星见雅", "星见雅"]},
-                    {"opened": {"星见雅": "bad"}}, {"opened": []}):
+                    {"opened": {"星见雅": "bad"}}, {"opened": []}, {"origins": []},
+                    {"origins": {"卡芙卡": ["1", "卡芙卡"]}},
+                    {"opened": {"星见雅": NOW.isoformat()}, "origins": {"星见雅": ["2", "其他人"]}},
+                    {"opened": {"星见雅": NOW.isoformat()}, "origins": {"星见雅": ["", "星见雅"]}}):
             self.holds.write_text(json.dumps({**original, **bad}), encoding="utf8")
             with self.assertRaises(CardDeliveryHeld):
                 self.adapter.check_card_delivery("星见雅", self.paths)
@@ -615,6 +685,41 @@ class PreviewDeliveryTests(unittest.TestCase):
 
 
 class PreviewChatTests(PersonalCommandCase):
+    async def test_new_hold_during_registration_stops_entire_batch(self):
+        for name in (HOLD.name, "星见雅"):
+            store_card(self.plugin.paths, profile(name, "zzz"))
+        store = self.plugin._rosters
+        read = store._read
+
+        def read_with_hold(path):
+            current = read(path)
+            PreviewCheck(self.plugin.paths, "zzz").publish([HOLD], NOW, query=False)
+            return current
+
+        with patch.object(store, "_read", side_effect=read_with_hold):
+            self.assertIn("预告", await self.cmd("添加 绝区零 星见雅 卡妈"))
+        self.assertEqual(store.read(("g", "p")), {})
+
+    async def test_new_hold_during_last_roster_read_invalidates_lineup_and_team_numbers(self):
+        store = self.plugin._rosters
+        store.update(("g", "p"), "添加", {"zzz": ["星见雅"]})
+        row = Lineup("星见雅", ("星见雅", HOLD.name, "艾莲"), "样本配队", True)
+        read = store.read
+
+        def read_with_hold(scope):
+            current = read(scope)
+            if changed.call_count == 2:
+                PreviewCheck(self.plugin.paths, "zzz").publish([HOLD], NOW, query=False)
+            return current
+
+        with patch.object(AtlasIndex, "lineups", return_value=([row], 0)), \
+                patch.object(store, "read", side_effect=read_with_hold) as changed, \
+                patch.object(self.plugin._team_materials, "publish") as publish:
+            reply = await self.cmd("我的配队 绝区零 文字")
+            self.assertNotIn("样本配队", reply)
+            self.assertIn("预告", reply)
+            publish.assert_not_called()
+
     async def test_manual_refresh_reports_new_preview_even_after_worker_failure(self):
         game = self.plugin._get_adapter("zzz")
 

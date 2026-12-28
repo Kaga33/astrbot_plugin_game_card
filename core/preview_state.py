@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
@@ -49,6 +50,8 @@ class PreviewState:
     verified: frozenset[str] | None = None
     # 保留已解除的排期，区分到达计划时间和确实已核实同一排期。
     opened: Mapping[str, str] = field(default_factory=dict)
+    # 仅保存有排期依据时的原目录 ID 和全名。后续目录换号不能据此改写原身份。
+    origins: Mapping[str, tuple[str, str]] = field(default_factory=dict)
 
     def hold(self, key: str) -> Hold | None:
         if key in self.holds:
@@ -56,6 +59,42 @@ class PreviewState:
         if self.verified is not None and key not in self.verified:
             return Hold(pending=True)
         return None
+
+    def restricted(self, extra: Mapping[str, Hold] | None, *,
+                   origins: Mapping[str, tuple[str, str]] | None = None) -> PreviewState:
+        """补入并发或尚未落盘的限制。迟到的快照不能用于解除或缩短排期。"""
+        if not extra:
+            return self
+        holds = dict(self.holds)
+        known = dict(self.origins)
+        for key, new in extra.items():
+            old = holds.get(key, Hold())
+            after = old.after or new.after
+            if old.after and new.after and _scheduled(new.after) > _scheduled(old.after):
+                after = new.after
+            holds[key] = Hold(old.observed or new.observed, after, old.pending or new.pending)
+            # 独立角色的原身份随新排期一并保留。同名来源冲突时只保留较晚限制，不认领其 ID。
+            previous = old.after or self.opened.get(key)
+            if after != previous:
+                origin = origins.get(key) if origins else None
+                if after and origin and (not previous or origin == known.get(key)):
+                    known[key] = origin
+                else:
+                    known.pop(key, None)
+        verified = self.verified.difference(extra) if self.verified is not None else None
+        opened = {key: after for key, after in self.opened.items() if key not in extra}
+        return PreviewState(MappingProxyType(holds), verified, MappingProxyType(opened), MappingProxyType(known))
+
+
+# 磁盘写入失败时，在当前进程继续拦截已经看到的预告，直至后续复核成功落盘。
+# 每次替换整份映射，用对象身份区分同一文件版本下的两次失败。
+_unsaved: dict[Path, Mapping[str, Hold]] = {}
+_unsaved_lock = threading.Lock()
+
+
+def _buffered(path: Path) -> Mapping[str, Hold] | None:
+    with _unsaved_lock:
+        return _unsaved.get(path)
 
 
 def _state_path(paths: RuntimePaths, game: str) -> Path:
@@ -145,7 +184,14 @@ def _read(path: Path, revision: Revision, game: str) -> PreviewState:
         if (not _valid_key(key) or key in result or (verified is not None and key not in verified)
                 or not isinstance(after, str) or not _scheduled(after)):
             raise ValueError("排期解除记录错误")
-    return PreviewState(MappingProxyType(result), verified, MappingProxyType(opened))
+    origins = {}
+    for key, pair in raw.get("origins", {}).items():
+        if (not _valid_key(key) or not isinstance(pair, list) or len(pair) != 2
+                or not all(isinstance(s, str) and s and s == s.strip() for s in pair)
+                or normalize_key(pair[1]) != key or not (result.get(key, Hold()).after or key in opened)):
+            raise ValueError("排期身份记录错误")
+        origins[key] = (pair[0], pair[1])
+    return PreviewState(MappingProxyType(result), verified, MappingProxyType(opened), MappingProxyType(origins))
 
 
 _BAD_DATA = (ValueError, TypeError, KeyError, AttributeError, RecursionError)
@@ -191,7 +237,9 @@ def _snapshot(paths: RuntimePaths, game: str, *, repair: bool = False) -> tuple[
 def preview_state(paths: RuntimePaths, game: str) -> PreviewState | None:
     """None 表示尚无本地证据，空表表示最新核验已解除全部预告。"""
     try:
-        _, revision, state = _snapshot(paths, game)
+        path, revision, state = _snapshot(paths, game)
+        if state is not None:
+            state = state.restricted(_buffered(path))
         return state if state is not None and (revision or state.holds) else None
     except _BAD_DATA as exc:
         raise ValueError("预告记录异常，请重新核对在线目录。") from exc
@@ -218,19 +266,28 @@ class PreviewCheck:
                 previous, _ = _patrol_evidence(paths, game)
             except _BAD_DATA:
                 pass
-        self.previous = previous or PreviewState()
+        self.buffered = _buffered(self.path)
+        self.previous = (previous or PreviewState()).restricted(self.buffered)
         if self.damaged:
             self.previous = replace(self.previous, verified=frozenset())
-        for (eid, name), after in (review_schedule or {}).items():
+        self._prior_holds = self.previous.holds
+        self._schedule = review_schedule or {}
+        self._origins = dict(self.previous.origins)
+        for (eid, name), after in self._schedule.items():
             key = normalize_key(name)
             prior = self.previous.hold(key) or Hold()
-            if prior.after or self.previous.opened.get(key) == after:
+            released = self.previous.opened.get(key)
+            # 排期变更时须重新核实原 ID 与全名，不能沿用旧的解除时间。
+            if self._origins.get(key) != (eid, name) and not scheduled_identity(paths, game, eid, name):
                 continue
-            if scheduled_identity(paths, game, eid, name):
-                holds = {**self.previous.holds, key: prior._replace(after=after)}
-                verified = self.previous.verified
-                opened = {k: v for k, v in self.previous.opened.items() if k != key}
-                self.previous = PreviewState(holds, verified - {key} if verified is not None else None, opened)
+            self._origins[key] = (eid, name)
+            if prior.after == after or released == after:
+                continue
+            holds = {**self.previous.holds, key: prior._replace(after=after)}
+            verified = self.previous.verified
+            opened = {k: v for k, v in self.previous.opened.items() if k != key}
+            self.previous = replace(self.previous, holds=holds, opened=opened,
+                                    verified=verified - {key} if verified is not None else None)
 
     def observed_ids(self, entries: Sequence[CatalogEntry]) -> frozenset[str]:
         held = set()
@@ -253,13 +310,18 @@ class PreviewCheck:
         current = dict(self.previous.holds)
         verified = set(self.previous.verified) if self.previous.verified is not None else None
         opened = dict(self.previous.opened)
+        origins = dict(self._origins)
         unresolved: dict[str, str | None] = dict.fromkeys(pending)
         result = []
         for entry in entries:
             key = normalize_key(entry.name)
             observed, prior, waiting = self.previous.hold(key) or Hold()
-            after = entry.review_after or prior
+            after = entry.review_after or prior or opened.get(key, "")
             scheduled = _scheduled(after)
+            if entry.review_after and entry.entry_id:
+                identity = (entry.entry_id, entry.name)
+                if self._schedule.get(identity) == entry.review_after or (not prior and key not in opened):
+                    origins[key] = identity
             if entry.is_preview is not None:
                 observed = entry.is_preview
                 waiting = False
@@ -288,25 +350,52 @@ class PreviewCheck:
         for key in unresolved.values():
             if key:
                 current[key] = current.pop(key)
-        state = PreviewState(current, frozenset(verified) if verified is not None else None, opened)
-        if (state == PreviewState() and not self.previous.holds and not self.revision and not self.path.exists()):
+        state = PreviewState(current, frozenset(verified) if verified is not None else None, opened, origins)
+        if (state == PreviewState() and not self.previous.holds and not self.revision
+                and not self.path.exists() and _buffered(self.path) is None):
             return result
+        confirmed = {normalize_key(e.name) for e in entries if e.is_preview is True}
+        additions = {k: v for k, v in current.items() if k in confirmed or v != self._prior_holds.get(k)}
+        try:
+            self._commit(state, additions)
+        except OSError:
+            if additions:
+                with _unsaved_lock:
+                    old = _unsaved.get(self.path, {})
+                    _unsaved[self.path] = PreviewState(old).restricted(additions).holds
+            raise
+        return result
+
+    def _commit(self, state: PreviewState, additions: Mapping[str, Hold]) -> None:
         with preview_lock(self.paths, self.game):
             if self.path.is_symlink() or resolved_runtime_path(self.path) != self.path:
                 raise ValueError("预告记录路径异常")
-            if _file_revision(self.path) != self.revision:
-                if _snapshot(self.paths, self.game)[2] != state:
-                    raise RuntimeError("预告状态已变动，请重新查询。")
-                return result
+            buffered = _buffered(self.path)
+            if _file_revision(self.path) != self.revision or buffered is not self.buffered:
+                latest = _snapshot(self.paths, self.game)[2].restricted(buffered)
+                if latest == state:
+                    return
+                # 另一角色先写入时，也必须保留本轮已确认的预告。冲突请求不能发送旧结果。
+                if additions:
+                    self._write(latest.restricted(additions, origins=state.origins), buffered)
+                raise RuntimeError("预告状态已变动，请重新查询。")
             # 仅备份将被替换的独立文件。旧巡检文件由 PushStateStore 管理，始终只读。
             if self.damaged and self.revision and not _backup_corrupt_file(self.path):
                 raise OSError("无法备份损坏的预告记录")
             # 即使预告名单未变，也要让并发中的更早解除结果察觉本轮已重新确认。
-            if self.damaged or not self.revision or state != self.previous or current:
-                data = {"format": 1, "game": self.game, "holds": current}
-                if verified is not None:
-                    data["verified"] = sorted(verified)
-                if opened:
-                    data["opened"] = opened
-                durable_write_text(self.path, json.dumps(data, ensure_ascii=False))
-        return result
+            if self.damaged or buffered or not self.revision or state != self.previous or state.holds:
+                self._write(state, buffered)
+
+    def _write(self, state: PreviewState, buffered: Mapping[str, Hold] | None) -> None:
+        data = {"format": 1, "game": self.game, "holds": dict(state.holds)}
+        if state.verified is not None:
+            data["verified"] = sorted(state.verified)
+        if state.opened:
+            data["opened"] = dict(state.opened)
+        if state.origins:
+            data["origins"] = dict(state.origins)
+        durable_write_text(self.path, json.dumps(data, ensure_ascii=False))
+        if buffered:
+            with _unsaved_lock:
+                if _unsaved.get(self.path) is buffered:
+                    _unsaved.pop(self.path)

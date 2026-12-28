@@ -39,6 +39,9 @@ def profile(name="长离", gid=WW, *, extra=0):
     }
     if gid == WW:
         mats["steps"] = {asc: {"突破": [{"贝币": 1, "素材": 5}] + [{"贝币": 2 ** i} for i in range(1, 6)]}}
+    elif gid == "zzz":
+        # 清单、队号及库存用例需要一份可核实的完整晋升表，旧卡另用原始结构覆盖。
+        mats["steps"] = {asc: {"晋升": [{"贝币": 3, "素材": 5}] + [{"贝币": 2 ** i} for i in range(2, 6)]}}
     return {"character": {"name": name}, "meta": {"game_id": gid}, "materials": mats}
 
 

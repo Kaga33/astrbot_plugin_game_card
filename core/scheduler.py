@@ -375,6 +375,11 @@ class UpdateScheduler:
         push_candidates = list(diff.new_entries) + list(diff.watching_entries)
         raw_silent_updates = list(diff.updated_entries) if sync_existing_updates else []
 
+        def can_refresh(entry: CatalogEntry) -> bool:
+            # 已建基线或推送过的角色保留原状态。后补预告和改期不能占用静默名额，也不推进修订。
+            return (not entry.is_preview and entry.entry_id not in diff.waiting_preview_ids
+                    and (previews is None or adapter.allows_card_delivery(entry.name, self.paths)))
+
         push_targets: list[CatalogEntry] = []
         silent_targets: list[CatalogEntry] = []
         seen_names: set[str] = set()
@@ -387,7 +392,7 @@ class UpdateScheduler:
         if max_new_per_cycle > 0:
             push_targets = push_targets[:max(0, max_new_per_cycle - diff.current_ready_count)]
         for e in raw_silent_updates:
-            if e.name and e.name not in seen_names:
+            if e.name and e.name not in seen_names and can_refresh(e):
                 seen_names.add(e.name)
                 silent_targets.append(e)
         # 仅处理查询实际命中的旧资料。复核单个文件和目录身份，沿用老角色静默配额。
@@ -395,8 +400,7 @@ class UpdateScheduler:
         if stem and sync_existing_updates:
             self.deferred_profile_repairs.discard(adapter.game_id)
             matches = [e for e in entries if e.name and safe_filename(e.name).casefold() == stem.casefold()]
-            if (len(matches) == 1 and matches[0] not in push_candidates
-                    and matches[0].entry_id not in diff.waiting_preview_ids):
+            if len(matches) == 1 and matches[0] not in push_candidates and can_refresh(matches[0]):
                 if max_silent_updates_per_cycle > 0 and len(silent_targets) >= max_silent_updates_per_cycle:
                     if matches[0] not in silent_targets[:max_silent_updates_per_cycle]:
                         self.deferred_profile_repairs.add(adapter.game_id)

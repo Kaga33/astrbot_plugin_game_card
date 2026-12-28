@@ -22,7 +22,7 @@ from ...renderer import (
     render_and_commit_character,
     render_local_cards,
 )
-from ..base import BaseGameAdapter
+from ..base import BaseGameAdapter, CardDeliveryHeld
 from .sources import (
     SCHEMA_VERSION,
     _resolve_prydwen_slug,
@@ -313,20 +313,15 @@ class ZzzAdapter(BaseGameAdapter):
 
         resolver = self.get_resolver(runtime_paths=root_paths)
         targets = select_sync_targets(agents, resolver, chars, exact_char=exact_char)
-        if fix_missing:
-            targets = [
-                a
-                for a in targets
-                if is_zzz_char_missing_data(
-                    game_paths.chars_dir / f"{safe_filename(a.get('name', ''))}.json",
-                    template_hash,
-                )
-            ]
-            print(f"[INIT] --fix-missing matched {len(targets)} ZZZ agents.")
-        if limit > 0:
-            targets = targets[:limit]
 
-        targets, stats = self._filter_sync_targets(targets, root_paths, explicit=bool(chars))
+        def missing(name: str) -> bool:
+            return is_zzz_char_missing_data(game_paths.chars_dir / f"{safe_filename(name)}.json", template_hash)
+
+        targets, stats = self.filter_sync_targets(
+            targets, root_paths, explicit=bool(chars), limit=limit, missing=missing if fix_missing else None,
+        )
+        if fix_missing:
+            print(f"[INIT] --fix-missing matched {len(targets)} ZZZ agents.")
         if not targets:
             return stats
 
@@ -474,6 +469,9 @@ class ZzzAdapter(BaseGameAdapter):
                         )
                         print(f"  -> OK: {json_path.name} | {md_path.name} | {png_path.name} ({pw}x{ph})")
                         stats["updated"] += 1
+                    except CardDeliveryHeld as exc:
+                        print(f"  -> [SKIP] {exc}")
+                        stats["failed" if chars else "skipped"] += 1
                     except Exception as e:
                         print(f"  -> [ERROR] {name}: {e}")
                         stats["failed"] += 1

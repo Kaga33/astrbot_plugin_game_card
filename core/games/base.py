@@ -7,7 +7,8 @@ import json
 import threading
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
@@ -18,7 +19,7 @@ from ..card_transaction import CardRecoveryError, card_guard, guard_directory
 from ..catalog import CatalogCache, CatalogNames, SyncCooldown, catalog_names
 from ..models import CatalogEntry, ReadinessResult, unique_catalog_entries
 from ..paths import ALIASES_PATH, DEFAULT_GAME_ID, TEMPLATES_DIR, GameRuntimePaths, RuntimePaths, get_runtime_paths
-from ..preview_state import Hold, PreviewCheck, PreviewState, pending_reviews, preview_state
+from ..preview_state import Hold, PreviewCheck, PreviewState, pending_reviews, preview_lock, preview_state
 from ..quality import evaluate_card_quality, has_profile_mismatch, is_name_index
 from ..renderer import get_template_hash, prepare_portrait_assets_for_render, render_single_json
 from ..sync_result import SyncSnapshot
@@ -186,15 +187,24 @@ class BaseGameAdapter(ABC):
                 # 只有 PNG、JSON 已损坏或模板暂不可读时，保留旧卡的可用性。
                 return CachedCardState()
 
+    @contextmanager
+    def delivery_guard(self, paths: RuntimePaths) -> Iterator[None]:
+        """用统一锁序读取本地档案和预告，仅保护短时复核及本地文件提交。"""
+        with card_guard(paths.for_game(self.game_id)), (
+            preview_lock(paths, self.game_id) if self.tracks_previews else nullcontext()
+        ):
+            yield
+
     def load_card_image(
         self, gp: GameRuntimePaths, png: Path, *, source_version: tuple[str, str] | None = None,
     ) -> bytes:
         """在同一快照里复核身份、待发目录版本和图像，宿主可在解锁后异步发送。"""
-        self.check_card_delivery(png.stem, RuntimePaths.from_data_dir(gp.root_data_dir))
-        with card_guard(gp):
+        paths = RuntimePaths.from_data_dir(gp.root_data_dir)
+        with self.delivery_guard(paths):
             if (gp.game_id != self.game_id or png.parent != gp.cards_dir or png.suffix != ".png"
                     or png.is_symlink() or png.resolve().parent != gp.cards_dir):
                 raise ValueError("卡片文件不属于当前游戏")
+            self.check_card_delivery(png.stem, paths)
             if self.cached_card_state(gp, png).mismatched:
                 raise ValueError("角色资料与卡片不符")
             if source_version is not None:
@@ -258,6 +268,8 @@ class BaseGameAdapter(ABC):
             return self.cached_card_state(gp, png)
         try:
             target = self._match_catalog(paths, proxy, catalog_cache, exact).canonical
+        except CardDeliveryHeld:
+            raise
         except Exception:
             target = None
         self.check_card_delivery(png.stem, paths)
@@ -273,9 +285,12 @@ class BaseGameAdapter(ABC):
             try:
                 if target:
                     self.sync_all(chars=[target], data_dir=gp.root_data_dir, proxy=proxy)
+            except CardDeliveryHeld:
+                raise
             except Exception:
                 # 可用的旧 PNG 不能因探测失败或上游临时不可用变成接口错误。
                 pass
+            self.check_card_delivery(png.stem, paths)
             current = self.cached_card_state(gp, png)
             if current.repair_on_query:
                 _PROFILE_BACKOFF[png] = time.monotonic() + 300
@@ -440,22 +455,29 @@ class BaseGameAdapter(ABC):
                 entries = [replace(e, is_preview=states[e.entry_id]) if e.entry_id in states else e for e in entries]
         return check.publish(entries, now, query=True, pending=unresolved)
 
-    def _filter_sync_targets(
-        self, targets: list[dict], paths: RuntimePaths, *, explicit: bool,
+    def filter_sync_targets(
+        self, targets: list[dict], paths: RuntimePaths, *, explicit: bool, limit: int,
+        missing: Callable[[str], bool] | None = None,
     ) -> tuple[list[dict], dict[str, int]]:
-        """在别名、前缀及重复参数归一后逐人核对。全量巡检跳过预告，明确指定的目标要报告失败。"""
-        stats = {"total": len(targets), "updated": 0, "skipped": 0, "failed": 0}
+        """先检查预告，再检查缺项。自动批次的预告不占名额，明确指定的目标要报告失败。"""
+        stats = {"total": 0, "updated": 0, "skipped": 0, "failed": 0}
         allowed = []
         for target in targets:
+            if limit > 0 and (stats["total"] if explicit else len(allowed)) >= limit:
+                break
+            name = target["name"]
             try:
-                self.check_card_delivery(target["name"], paths)
+                self.check_card_delivery(name, paths)
             except CardDeliveryHeld as exc:
                 if explicit and len(targets) == 1:
                     raise
                 stats["failed" if explicit else "skipped"] += 1
                 print(f"[SKIP] {exc}")
             else:
+                if missing and not missing(name):
+                    continue
                 allowed.append(target)
+            stats["total"] += 1
         return allowed, stats
 
     @abstractmethod

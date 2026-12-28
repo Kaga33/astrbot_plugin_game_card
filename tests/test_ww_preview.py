@@ -4,13 +4,18 @@ import io
 import json
 import tempfile
 import unittest
+from contextlib import ExitStack, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core import RuntimePaths, UpdateScheduler
+from core.games.base import CardDeliveryHeld
 from core.games.wuthering_waves import WutheringWavesAdapter
+from core.games.wuthering_waves import adapter as ww_adapter
 from core.models import CatalogEntry
+from core.preview_state import PreviewCheck
+from tests.test_materials import profile
 
 
 NOW = datetime(2026, 12, 21, 16, tzinfo=timezone.utc)
@@ -117,6 +122,101 @@ class TestWWPreview(unittest.TestCase):
         self.assertEqual(self.open.call_count, 3)
 
 
+class TestWWSyncReview(unittest.TestCase):
+    """复用同步会话中的专题树和角色详情，替换网络、资料组装和渲染。"""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.paths = RuntimePaths.from_data_dir(stack.enter_context(tempfile.TemporaryDirectory()))
+        self.ww = WutheringWavesAdapter()
+        self.rows = [_entry(str(i), f"候选{i}") for i in range(1, 4)]
+        self.home = {"catalogue/config/getTree": [json.load(_tree())]}
+        stack.enter_context(redirect_stdout(io.StringIO()))
+        stack.enter_context(patch("core.games.base.datetime", wraps=datetime)).now.return_value = NOW
+        self.open = stack.enter_context(patch("urllib.request.build_opener")).return_value.open
+        browser = stack.enter_context(patch("playwright.sync_api.sync_playwright"))
+        context = browser.return_value.__enter__.return_value.chromium.launch.return_value.new_context.return_value
+        self.post = context.request.post
+        self.tree = stack.enter_context(patch.object(ww_adapter, "fetch_api_on_goto", return_value=self.home))
+        self.catalog = stack.enter_context(patch.object(ww_adapter, "fetch_catalogue_records"))
+        self.parse = stack.enter_context(patch.object(
+            ww_adapter, "parse_character_bundle", side_effect=lambda *a, **kw: (profile(a[2]["name"]), "kb")))
+        stack.enter_context(patch.object(ww_adapter, "render_and_commit_character", return_value=(1800, 3000)))
+
+    def sync(self, *targets, fix_missing=False):
+        self.catalog.side_effect = [[dict(r.raw, name=r.name) for r in self.rows], []]
+        return self.ww.sync_all(chars=list(targets), force=not fix_missing, fix_missing=fix_missing,
+                                data_dir=self.paths.data_dir, min_delay=0, max_delay=0)
+
+    def test_same_formal_detail_releases_both_stages_even_without_a_topic(self):
+        row = self.rows[-1]  # 两个无关角标不能用掉所选角色的详情预算。
+        PreviewCheck(self.paths, self.ww.game_id).publish([replace(row, is_preview=True)], NOW, query=True)
+        args = row.name, row.entry_id, row.name
+        self.open.side_effect = [_tree(), _detail(*args, group="共鸣者")]
+        with patch.object(self.ww, "probe_catalog", return_value=[row]):
+            self.assertFalse(self.ww.query_catalog(runtime_paths=self.paths)[0].is_preview)
+        self.assertEqual(self.open.call_count, 2)
+        self.open.reset_mock()
+        detail = json.load(_detail(*args, group="共鸣者"))
+        self.post.return_value.json.return_value = detail
+        self.assertEqual(self.sync(row.name)["updated"], 1)
+        self.assertTrue(self.ww.allows_card_delivery(row.name, self.paths))
+        self.assertFalse(self.ww.allows_card_delivery(self.rows[0].name, self.paths))
+        self.open.assert_not_called()
+        self.tree.assert_called_once()
+        self.post.assert_called_once()
+        self.assertTrue(self.post.call_args.args[0].endswith("/catalogue/item/getEntryDetail"))
+        self.assertEqual(self.post.call_args.kwargs["data"], "id=3")
+        self.assertEqual(self.post.call_args.kwargs["timeout"], 5000)
+        self.assertEqual(self.parse.call_args.args[7], {"3": detail["data"]})
+
+    def test_unverified_or_new_preview_in_second_stage_preserves_hold(self):
+        row = self.rows[0]
+        args = row.name, row.entry_id, row.name
+        for body in (TimeoutError(), {"code": 503, "success": False}, json.load(_detail(*args)),
+                     json.load(_detail(*args, link="攻略 https://wiki.kurobbs.com/mc/item/777")),
+                     json.load(_detail(*args, group="故事")),
+                     json.load(_detail(row.name, "2", row.name, group="共鸣者")),
+                     json.load(_detail(row.name, "1", "其他人", group="共鸣者"))):
+            with self.subTest(body=body):
+                self.post.side_effect = [body if isinstance(body, Exception) else Mock(ok=True, json=lambda: body)]
+                with self.assertRaises(CardDeliveryHeld):
+                    self.sync(row.name)
+                self.assertFalse(self.ww.allows_card_delivery(row.name, self.paths))
+        self.post.reset_mock()
+        self.home["catalogue/config/getTree"] = [json.load(_response({"children": []}))]
+        with self.assertRaises(CardDeliveryHeld):
+            self.sync(row.name)
+        self.post.assert_not_called()
+        self.open.assert_not_called()
+        self.parse.assert_not_called()
+
+    def test_sync_uses_at_most_two_details_and_defers_unchecked_targets(self):
+        answers = [json.load(_detail(r.name, r.entry_id, r.name, group="共鸣者")) for r in self.rows]
+        self.post.return_value.json.side_effect = answers
+        result = self.sync(*(r.name for r in self.rows))
+        self.assertEqual((result["total"], result["updated"], result["failed"]), (3, 2, 1))
+        self.assertEqual(self.post.call_count, 2)
+        self.assertFalse(self.ww.allows_card_delivery(self.rows[2].name, self.paths))
+        self.open.assert_not_called()
+
+    def test_explicit_fix_missing_reports_held_complete_target_and_repairs_the_other(self):
+        held, opened = self.rows[:2]
+        self.home["catalogue/config/getTree"] = [json.load(_tree([opened.name]))]
+        self.post.return_value.json.return_value = json.load(_detail(held.name, held.entry_id, held.name))
+        with patch.object(ww_adapter, "is_char_missing_data", side_effect=lambda p, _: p.stem == opened.name) as missing:
+            with self.assertRaises(CardDeliveryHeld):
+                self.sync(held.name, fix_missing=True)
+            missing.assert_not_called()
+            result = self.sync(held.name, opened.name, fix_missing=True)
+            missing.assert_called_once()
+        self.assertEqual(result, {"total": 2, "updated": 1, "skipped": 0, "failed": 1})
+        self.parse.assert_called_once()
+        self.assertEqual(self.parse.call_args.args[2]["name"], opened.name)
+        self.assertFalse(self.ww.allows_card_delivery(held.name, self.paths))
+
+
 class TestWWPreviewPatrol(unittest.TestCase):
     """串联真实的适配器、调度器和落盘状态。每轮重启，始终截断在阶段二之前。"""
 
@@ -168,6 +268,26 @@ class TestWWPreviewPatrol(unittest.TestCase):
         self.assertFalse(self.check(hour, *entries))
         self.topics = [e.name for e in entries]
         return self.check(hour, *entries)
+
+    def test_changed_schedule_and_id_are_applied_before_releasing_old_preview(self):
+        old = replace(self.rows[0], review_after=(NOW + timedelta(hours=1)).isoformat())
+        new = _entry("11", old.name)
+        self.ww.review_schedule = {(old.entry_id, old.name): old.review_after}
+        self.assertFalse(self.check(0, old))
+        later = (NOW + timedelta(hours=15)).isoformat()
+        self.ww.review_schedule[(old.entry_id, old.name)] = later
+        self.topics = [new.name]
+        self.assertFalse(self.check(2, new))
+        self.assertEqual(self.records[new.entry_id]["review_after"], later)
+        self.assertEqual(self.records[new.entry_id]["status"], "preview")
+        self.assertEqual(self.ww.catalog_hold(new.name, self.paths).after, later)
+        self.assertFalse(self.ww.allows_card_delivery(new.name, self.paths))
+        self.topics = []
+        self.assertFalse(self.check(15, new))
+        self.assertFalse(self.ww.allows_card_delivery(new.name, self.paths))
+        self.topics = [new.name]
+        self.assertEqual(self.check(15, new), [new.entry_id])
+        self.assertTrue(self.ww.allows_card_delivery(new.name, self.paths))
 
     def test_large_baseline_rotates_with_same_catalog_revision_and_restarts(self):
         batch = self.rows[:5]

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 from core import CatalogEntry, PushStateStore, RuntimePaths, SubscriptionStore, UpdateScheduler, get_adapter
+from tests.card_fixture import publish_card
 from tests.test_phase4_scheduler import _FakeAdapter
 
 
@@ -41,8 +42,7 @@ class TestPreviewPatrol(unittest.TestCase):
             rev = next(e.update_at for e in self.game.catalog if e.name == name)
             card = {"character": {"name": name}, "meta": {"catalog_update_at": rev,
                     "fetched_at": str(len(self.calls)), "guide_pending": self.pending}}
-            (gp.chars_dir / f"{name}.json").write_text(json.dumps(card), encoding="utf-8")
-            (gp.cards_dir / f"{name}.png").write_bytes(b"fixture")
+            publish_card(gp, name, card)
         return {"returncode": 0}
 
     def cycle(self, day, *entries):
@@ -63,6 +63,50 @@ class TestPreviewPatrol(unittest.TestCase):
                 entries.append(get_adapter("zzz").probe_catalog()[0])
         self.assertEqual([e.is_preview for e in entries], [True, True, None, None, False])
         self.assertEqual(len({e.update_at for e in entries}), 1)
+
+    def test_late_preview_never_uses_silent_quota_or_repair_slot(self):
+        self.game = get_adapter("zzz")
+        first = replace(OLD, update_at="v1", is_preview=False)
+        second = replace(NEW, is_preview=False)
+
+        def probe(hour, *entries):
+            self.reload()
+            self.scheduler.profile_repairs["zzz"] = first.name
+            with patch.object(self.game, "probe_catalog", return_value=entries):
+                result = self.scheduler.probe_game(
+                    self.game, now=START + timedelta(hours=hour), max_silent_updates_per_cycle=1,
+                )
+            self.assertFalse(getattr(result, "push_targets", []))
+            self.assertFalse(self.scheduler.deferred_profile_repairs)
+            return getattr(result, "silent_targets", [])
+
+        self.assertFalse(probe(0, first, second))
+        held = replace(first, update_at="v2", is_preview=True)
+        changed = replace(second, update_at="v2")
+        self.assertEqual(probe(4, held, changed), [changed])
+        self.store.record_sync_outcome("zzz", changed, ready=True, is_new_or_watching=False,
+                                       now=START + timedelta(hours=4))
+        with patch.object(self.game, "cached_card_state") as check:
+            self.assertFalse(probe(8, replace(held, is_preview=None), changed))
+            check.assert_not_called()
+        released = replace(held, is_preview=False)
+        self.assertEqual(probe(12, released, changed), [released])
+
+    def test_previously_pushed_role_waits_for_schedule_before_silent_update(self):
+        self.game = get_adapter("wuthering_waves")
+        self.reload()
+        gid = self.game.game_id
+        self.store.seed_baseline(gid, [replace(WW_PREVIEW, review_after="")], now=START)
+        self.store.mark_pushed(gid, WW_PREVIEW.entry_id, now=START)
+        changed = replace(WW_PREVIEW, update_at="v2", is_preview=False)
+        with patch.object(self.game, "probe_catalog", return_value=[changed]):
+            waiting = self.scheduler.probe_game(self.game, now=START)
+            self.assertFalse(getattr(waiting, "silent_targets", []))
+            self.assertFalse(waiting.ready_items)
+            self.reload()
+            result = self.scheduler.probe_game(self.game, now=WW_LAUNCH)
+        self.assertEqual(result.silent_targets, [changed])
+        self.assertFalse(result.push_targets)
 
     def test_baseline_preview_outlasts_window_and_waits_for_real_guide(self):
         preview = replace(NEW, is_preview=True)
