@@ -6,9 +6,7 @@ import base64
 import hashlib
 import html
 import json
-import os
 import re
-import threading
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -158,46 +156,151 @@ def _build_command_groups() -> list[dict[str, Any]]:
                     "desc": "精确按游戏查图（等价 /一图流）；省略游戏前缀时按全局唯一匹配直出。",
                 },
                 {
+                    "usage": "/card <角色> 简",
+                    "desc": "本地速查，末尾可换为文字、状态、配装、配队或手法。筛选示例：/card 配队 妮夏 缺早雾",
+                },
+                {
                     "usage": "/card help [text]",
                     "desc": "渲染暗色工业风 Help 图文卡片；追加 text 参数输出纯文本帮助。",
                 },
             ],
         },
         {
-            "title": "订阅与状态",
+            "title": "图鉴与状态",
             "perm_class": "mod",
-            "perm_label": "群管 / 私聊",
+            "perm_label": "全员可用",
             "items": [
                 {
+                    "usage": "/card 图鉴 鸣潮 热熔",
+                    "desc": "可叠加属性、星级、已登记或未登记。加「在线」查公开目录，加「文字」看名单。",
+                },
+                {
+                    "usage": "/card 选 1 · /card 下一页",
+                    "desc": "图鉴 2 分钟内可选角或翻页，重名列表 30 秒内可选。",
+                },
+                {
                     "usage": "/card games · /card subs",
-                    "desc": "全员可用：查看支持游戏列表、别名统计、当前会话订阅与巡检进度。",
+                    "desc": "查看游戏、别名、缓存卡片数，以及当前会话的订阅与巡检进度。",
                 },
                 {
-                    "usage": "/card sub [游戏列表 / all]",
-                    "desc": "群管/Bot管/私聊：订阅新角色就绪推送，支持批量/连写（如 鸣潮 绝区零）。",
-                },
-                {
-                    "usage": "/card unsub [游戏 / all]",
-                    "desc": "群管/Bot管/私聊：退订指定游戏或清空当前会话的自动推送订阅。",
+                    "usage": "/一图流 <子指令>",
+                    "desc": "与 /card 使用相同的指令和权限，例如「/一图流 图鉴 异环」。",
                 },
             ],
         },
         {
-            "title": "管理与同步",
-            "perm_class": "admin",
-            "perm_label": "Bot 管理员",
+            "title": "养成材料",
+            "perm_class": "",
+            "perm_label": "本地查询",
             "items": [
                 {
-                    "usage": "/card sync [游戏] [fix|force]",
-                    "desc": "默认增量同步，省略游戏则同步全部已启用游戏。fix 修复资料缺项，force 强制重抓。",
+                    "usage": "/card 材料 鸣潮 安娜 长离 突破 2-4 3-5",
+                    "desc": "安娜从二阶到四阶，长离从三阶到五阶。只写一个区间时全员共用，最多合并四人。",
                 },
                 {
-                    "usage": "/一图流 <子指令>",
-                    "desc": "全部 /card 子指令的中文等价别名，例如「/一图流 sub zzz」。",
+                    "usage": "/card 材料 异环 妮夏 变轨技能 6-9",
+                    "desc": "可指定单项技能。省略技能名与区间、只写角色时，合计档案中的养成材料。",
+                },
+                {
+                    "usage": "/card 材料 终末地 小刻 战技 专精 1-3",
+                    "desc": "终末地的精英化、技能和专精分开算。绝区零可查晋升、核心技与主动技能估算。",
+                },
+                {
+                    "usage": "/card 选 1 材料",
+                    "desc": "从图鉴选人。末尾加「图片」看清单图。逐级明细不足时可查已有整组用量。",
+                },
+                {
+                    "usage": "/card 明细 1 · /card 明细 贝币",
+                    "desc": "按当前页编号或材料全名，查看每个角色各项用途需要多少。合计后对照一次库存。",
+                },
+            ],
+        },
+        {
+            "title": "库存与养成计划",
+            "perm_class": "mod",
+            "perm_label": "按会话隔离",
+            "items": [
+                {
+                    "usage": "/card 库存 1=10 2=5",
+                    "desc": "查材料后 2 分钟内按本页编号填写持有量。填 0 移除。查询不会消耗库存。",
+                },
+                {
+                    "usage": "/card 备齐 1 3 · /card 备齐 本页",
+                    "desc": "确认已持有后，按需求量登记选中材料，保留更高库存。含估算或待核项时整批不改。",
+                },
+                {
+                    "usage": "/card 缺口 图片 · /card 清单",
+                    "desc": "只列还缺或待核的材料，或切回完整清单。翻页后按新页编号登记。",
+                },
+                {
+                    "usage": "/card 库存 鸣潮 · /card 清空库存 鸣潮",
+                    "desc": "查看或清空本会话的个人库存。清空所有游戏的库存需明确写「全部」。",
+                },
+                {
+                    "usage": "/card 保存计划 主队 · /card 我的计划",
+                    "desc": "查材料后保存目标，重启后仍可用。同名更新需加「覆盖」。每人每个会话最多十个计划。",
+                },
+                {
+                    "usage": "/card 计划 主队 缺口",
+                    "desc": "按最新库存重算。改进度用 /card 试算 主队 突破 3-5。移除用 /card 删除计划 主队。",
+                },
+                {
+                    "usage": "/card 合算 主队 副队 缺口",
+                    "desc": "同款游戏可选 2 至 4 个计划，共用角色的同一阶段只算一次。合计后再对照库存。",
+                },
+            ],
+        },
+        {
+            "title": "我的角色与配队",
+            "perm_class": "mod",
+            "perm_label": "按会话隔离",
+            "items": [
+                {
+                    "usage": "/card 添加 异环 妮夏 早雾",
+                    "desc": "也可在图鉴页发送 /card 登记 1 3。仅记录本人主动登记的角色。",
+                },
+                {
+                    "usage": "/card 我的角色 · /card 删除 异环 早雾",
+                    "desc": "按游戏清空用 /card 清空角色 异环。群内指令和回复对群成员可见。",
+                },
+                {
+                    "usage": "/card 我的配队 异环 妮夏 图片",
+                    "desc": "按本地攻略查缺员。可省略角色名，去掉「图片」看文字，加「第2页」翻页。",
+                },
+                {
+                    "usage": "/card 双队 异环",
+                    "desc": "找两套成员齐全、互不重复的队伍。只查角色，不评估装备与练度。",
+                },
+                {
+                    "usage": "/card 队伍材料 1 突破 2-4",
+                    "desc": "查看配队后 2 分钟内按本页队号查全队。加「已登记」只算自己登记的队员。",
+                },
+            ],
+        },
+        {
+            "title": "订阅与同步",
+            "perm_class": "admin",
+            "perm_label": "按权限",
+            "items": [
+                {
+                    "usage": "/card sub [游戏列表 / all]",
+                    "desc": "群管/Bot管/私聊可订阅攻略推送，支持多款游戏连写，例如 鸣潮绝区零。",
+                },
+                {
+                    "usage": "/card unsub [游戏 / all]",
+                    "desc": "群管/Bot管/私聊可退订指定游戏或清空当前会话订阅。",
+                },
+                {
+                    "usage": "/card sync [游戏] [fix|force]",
+                    "desc": "仅 Bot 管理员。默认增量同步，fix 修复资料缺项，force 强制重抓。",
+                },
+                {
+                    "usage": "/card sync 鸣潮 单人 长离",
+                    "desc": "仅 Bot 管理员。用角色全名精确更新本地档案和卡片，能否补齐明细取决于来源。",
                 },
                 {
                     "usage": "/更新鸣潮一图流 [force]",
-                    "desc": "向后兼容保留指令，等价于 /card sync wuthering_waves [force]。",
+                    "desc": "仅 Bot 管理员。兼容旧指令，等价于 /card sync wuthering_waves [force]。",
                 },
             ],
         },
@@ -398,12 +501,19 @@ def render_help_html_file_to_png(
     output_png: Path | str,
 ) -> tuple[int, int]:
     """使用 Playwright Chromium 将已生成的 Help HTML 文件渲染为 2x 高清 PNG 并动态扩展视口防截断。"""
-    from playwright.sync_api import sync_playwright
-
     src_html = Path(html_path).resolve()
-    target_png = Path(output_png)
     if not src_html.is_file():
         raise FileNotFoundError(f"Help HTML 文件不存在: {src_html}")
+    # 插件导出的帮助卡是自包含 HTML，外部渲染进程也无需访问本地页面。
+    source = src_html.read_text(encoding="utf-8")
+    if re.search(r"""(?:src\s*=\s*["']|url\(\s*["']?)(?!data:)""", source, re.I):
+        return render_panel(src_html, Path(output_png))
+    return render_panel(source, Path(output_png))
+
+
+def render_panel(source: Path | str, target_png: Path | None = None) -> tuple[int, int] | bytes:
+    """文件型帮助页保留相对路径，内联页面离线渲染。省略目标路径时直接返回 PNG 字节。"""
+    from playwright.sync_api import sync_playwright
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -413,7 +523,10 @@ def render_help_html_file_to_png(
                 device_scale_factor=2,
                 offline=True,
             )
-            page.goto(src_html.as_uri(), wait_until="networkidle")
+            if isinstance(source, Path):
+                page.goto(source.as_uri(), wait_until="networkidle")
+            else:
+                page.set_content(source, wait_until="load")
             page.evaluate("() => document.fonts.ready")
             page.evaluate(
                 """() => Promise.all(
@@ -439,6 +552,9 @@ def render_help_html_file_to_png(
             )
             page.set_viewport_size({"width": 900, "height": max(1200, int(measured_height) + 40)})
             page.wait_for_timeout(120)
+            if target_png is None:
+                # 含角色库或库存的信息只在内存中生成和传递，不写入公共图片缓存。
+                return page.locator("#card-root").screenshot(type="png")
             target_png.parent.mkdir(parents=True, exist_ok=True)
             with staging_file(target_png) as tmp_png:
                 page.locator("#card-root").screenshot(path=str(tmp_png))
@@ -464,7 +580,6 @@ def render_help_card_png(
     """使用 Playwright Chromium 渲染 2x 高清 Help 帮助卡片 PNG，返回 (文件路径, 是否命中缓存)。"""
     paths = runtime_paths or get_runtime_paths()
     paths.help_cache_dir.mkdir(parents=True, exist_ok=True)
-    paths.output_dir.mkdir(parents=True, exist_ok=True)
 
     html_str, cache_key = build_help_html(
         runtime_paths=paths,
@@ -485,14 +600,7 @@ def render_help_card_png(
         else:
             return target_png, True
 
-    tmp_html = paths.output_dir / f"_help_tmp_{os.getpid()}_{threading.get_ident()}.html"
-    tmp_html.write_text(html_str, encoding="utf-8")
-
-    try:
-        render_help_html_file_to_png(tmp_html, target_png)
-    finally:
-        tmp_html.unlink(missing_ok=True)
-
+    render_panel(html_str, target_png)
     _prune_help_cache(paths.help_cache_dir)
     return target_png, False
 

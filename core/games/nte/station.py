@@ -13,6 +13,7 @@ from urllib.parse import quote
 
 from ...aliases import safe_filename
 from ...dict_cache import is_retryable_http_error, load_cached_dict, save_cached_dict
+from ...material_steps import NTE_SKILLS, attach_steps
 from ...quality import detect_english_leak, has_cjk
 
 STATION = "https://www.ntestation.com"
@@ -42,7 +43,7 @@ def _pairs(table: str) -> list[tuple[str, str]]:
     return [(_plain(row[0]), _plain(row[1])) for row in _rows(table) if len(row) == 2]
 
 
-def _totals(table: str, kind: str) -> list[dict]:
+def _totals(table: str, kind: str, steps: dict) -> list[dict]:
     """按确切表头和完整阶段计数。常规技能表按一项列出，不能把被动、周本列混算。"""
     columns = _COSTS[kind]
     if tuple(map(_plain, re.findall(r"<th\b[^>]*>(.*?)</th>", table, re.S))) != columns:
@@ -54,6 +55,7 @@ def _totals(table: str, kind: str) -> list[dict]:
         return []
     items: dict[str, dict] = {}
     coins = 0
+    per_level = []
     for level, cells in zip(levels, rows):
         if len(cells) != len(columns) or _plain(cells[0]) != str(level):
             return []
@@ -63,6 +65,7 @@ def _totals(table: str, kind: str) -> list[dict]:
         if not re.fullmatch(r"[1-9]\d{0,7}", cost):
             return []
         coins += int(cost)
+        row = {"甲硬币": int(cost)}
         for col, raw in enumerate(cells[3:], start=3):
             text = _plain(raw)
             if text == "无" and col == len(cells) - 1 and (level <= 5 if skill else level == 20):
@@ -77,6 +80,11 @@ def _totals(table: str, kind: str) -> list[dict]:
             if item["icon_url"] != url:
                 return []
             item["count"] += int(match[2]) * (4 if skill else 1)
+            row[name] = row.get(name, 0) + int(match[2])
+        per_level.append(row)
+    # 原表对应一项常规技能。保留单项明细，整组仍按四项计。
+    slots = NTE_SKILLS.values() if skill else ("突破",)
+    steps[kind] = {slot: per_level for slot in slots}
     return [*items.values(), {
         "name": "甲硬币", "count": coins * (4 if skill else 1), "rarity": 3,
         "icon_url": STATION + "/images/b/b2/Item_Coin_Beetle.png",
@@ -118,6 +126,7 @@ def parse_station_profile(page: str, name: str) -> dict:
     version = re.match(r"\d+\.\d+", fields.get("实装版本", ""))
     role = re.split("[：:、]", fields.get("战斗定位", ""))
     group = [fields.get(k, "") for k in ("所属", "异能")]
+    steps = {}
     profile = {
         "name": name, "station": True, "en_name": en[1] if en else "",
         "version": version[0] if version else "",
@@ -173,7 +182,7 @@ def parse_station_profile(page: str, name: str) -> dict:
             profile["resonances" if resonance else "awakenings"] = _nodes(section, name, resonance=resonance)
         elif heading in ("角色突破材料", "常规技能"):
             kind = "ascension" if heading == "角色突破材料" else "skill_upgrade"
-            profile["materials"][kind] = _totals(section, kind)
+            profile["materials"][kind] = _totals(section, kind, steps)
     mats = profile["materials"]
     if mats.get("ascension"):
         mats["ascension_note"] = "1 至 6 阶突破合计，不含角色升级消耗"
@@ -181,6 +190,7 @@ def parse_station_profile(page: str, name: str) -> dict:
         mats.pop("skill_upgrade", None)
     if mats.get("skill_upgrade"):
         mats["skill_upgrade_note"] = "四项常规技能各从 1 级升至 10 级，不含被动"
+    attach_steps("nte", mats, steps)
     return profile if profile["skills"] or profile.get("awakenings") else {}
 
 

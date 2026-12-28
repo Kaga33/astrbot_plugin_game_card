@@ -1,0 +1,195 @@
+"""各游戏材料的计量口径。只有逐级明细与已保存的整组数量完全吻合才支持区间查询。"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+
+WW_SKILLS = ("常态攻击", "共鸣技能", "共鸣回路", "共鸣解放", "变奏技能")
+NTE_SKILLS = {"Basic Attack": "普通攻击", "Redirect Skill": "变轨技能",
+              "Ultimate": "极轨终结", "Support Skill": "援护技"}
+END_SKILLS = {"NormalAttack": "普通攻击", "NormalSkill": "战技",
+              "ComboSkill": "连携技", "UltimateSkill": "终结技"}
+Amounts = dict[str, int]
+Steps = dict[str, list[Amounts]]
+
+
+@dataclass(frozen=True)
+class Group:
+    key: str
+    title: str
+    description: str
+    # 等级区间表示从当前进度到目标进度，突破和专精从未突破（0）开始。
+    start: int = 0
+    end: int = 0
+    slots: tuple[str, ...] = ()
+    # 独立分组只统计整组，不参与技能等级区间。
+    extras: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class Portion:
+    """同一角色、同一材料组内的需求。整组包含额外项目，等级区间不包含。"""
+    slot: str = ""
+    interval: tuple[int, int] | None = None
+
+    @property
+    def whole(self) -> bool:
+        return not self.slot and self.interval is None
+
+
+def _runs(levels: set[int]):
+    """只合并相邻的升级步骤，保留区间之间未选择的空档。"""
+    for start in sorted(levels):
+        if start - 1 not in levels:
+            stop = start + 1
+            while stop in levels:
+                stop += 1
+            yield start, stop
+
+
+def distinct_portions(group: Group, requests: list[Portion]) -> list[Portion]:
+    """对已验证的目标取并集。同级的不同技能、专精和升级都独立计费。"""
+    if len(requests) == 1:
+        return requests
+    if any(part.whole for part in requests):
+        return [Portion()]
+    levels = {slot: set() for slot in group.slots}
+    extras = set()
+    for part in requests:
+        if part.slot in group.extras:
+            extras.add(part.slot)
+            continue
+        steps = range(*(part.interval or (group.start, group.end)))
+        for slot in (part.slot,) if part.slot else group.slots:
+            levels[slot].update(steps)
+    # 五项技能同时升级的区间仍显示为一行，单独加点只显示多出的部分。
+    common = set.intersection(*levels.values()) if levels else set()
+    result = [Portion(interval=span) for span in _runs(common)]
+    for slot, selected in levels.items():
+        result.extend(Portion(slot, span) for span in _runs(selected - common))
+    result.extend(Portion(slot) for slot in group.extras if slot in extras)
+    return result
+
+
+GROUPS = {
+    "wuthering_waves": (
+        Group("ascension_90", "突破", "六阶突破", 0, 6, ("突破",)),
+        Group("skill_upgrade", "技能", "五项技能满级及分支", 1, 10, WW_SKILLS, ("分支",)),
+    ),
+    "nte": (
+        Group("ascension", "突破", "六阶突破", 0, 6, ("突破",)),
+        Group("skill_upgrade", "技能", "四项常规技能满级，不含被动", 1, 10, tuple(NTE_SKILLS.values())),
+    ),
+    "endfield": (
+        Group("elite_materials", "精英化", "四阶精英化", 0, 4, ("精英化",)),
+        Group("skill_materials", "技能", "四项技能 1 到 9 级", 1, 9, tuple(END_SKILLS.values())),
+        Group("mastery_materials", "专精", "四项技能专精三", 0, 3, tuple(END_SKILLS.values())),
+    ),
+    "zzz": (
+        Group("ascension_60", "晋升", "五阶晋升", 0, 5, ("晋升",)),
+        Group("skill_upgrade", "技能", "核心技 F 和三项满级主动技能估算", extras=("核心技", "主动技能")),
+    ),
+}
+
+
+def valid_label(value: object) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= 64 and value == value.strip()
+            and value.isprintable() and not any(c in value for c in "<>{}=/\\")
+            and value not in {"未知", "暂无", "待补充", "undefined", "-", "?"})
+
+
+def valid_count(value: object) -> bool:
+    # 不接受 True、浮点数或上游的 1.6k 等展示用简写。
+    return type(value) is int and 0 < value <= 10**12
+
+
+def counts(items: object) -> Amounts:
+    """同一来源的合计行必须逐项可用且不重复。"""
+    if not isinstance(items, list):
+        return {}
+    result = {}
+    for item in items:
+        if not isinstance(item, dict):
+            return {}
+        name, n = item.get("name"), item.get("count")
+        if not valid_label(name) or not valid_count(n) or name in result:
+            return {}
+        result[name] = n
+    return result
+
+
+def checked_steps(group: Group, items: object, raw: object) -> Steps:
+    if not isinstance(raw, dict) or not raw or raw.keys() != set(group.slots + group.extras):
+        return {}
+    total = counts(items)
+    if not total:
+        return {}
+    combined: Counter[str] = Counter()
+    for slot, rows in raw.items():
+        expected = 1 if slot in group.extras else group.end - group.start
+        if not isinstance(rows, list) or len(rows) != expected:
+            return {}
+        for row in rows:
+            if not isinstance(row, dict) or not row or not row.keys() <= total.keys():
+                return {}
+            if not all(valid_count(n) for n in row.values()):
+                return {}
+            combined.update(row)
+    return raw if dict(combined) == total else {}
+
+
+def attach_steps(game_id: str, materials: dict, groups: dict[str, Steps]) -> None:
+    """可选字段不改变原攻略卡片的汇总组，残缺明细不写入新档案。"""
+    verified = {}
+    for group in GROUPS[game_id]:
+        rows = checked_steps(group, materials.get(group.key), groups.get(group.key))
+        if rows:
+            verified[group.key] = rows
+    if verified:
+        materials["steps"] = verified
+    else:
+        materials.pop("steps", None)
+
+
+def _reported_gaps(game_id: str, data: dict) -> set[str]:
+    """先保留来源明确报告的缺项，不能用逐阶表覆盖双语冲突等已知问题。"""
+    meta = data.get("meta") or {}
+    keys = {group.key for group in GROUPS.get(game_id, ())}
+    if not isinstance(meta, dict):
+        return keys
+    if game_id != "zzz":
+        return set()
+    partial = meta.get("hoyowiki_materials_partial", [])
+    if (meta.get("schema_version") in (1, 2) or meta.get("hoyowiki_materials_pending")
+            or not isinstance(partial, list) or any(not isinstance(k, str) or k not in keys for k in partial)):
+        return keys
+    result = set(partial)
+    if meta.get("hoyowiki_ascension_unverified"):
+        result.add("ascension_60")
+    return result
+
+
+def inspect_groups(game_id: str, data: dict) -> tuple[set[str], dict[str, Steps]]:
+    """同时复核整组完整性与可拆分区间，避免手工修改后沿用旧的核实状态。"""
+    mats = data.get("materials")
+    raw = mats.get("steps") if isinstance(mats, dict) else None
+    partial = _reported_gaps(game_id, data)
+    verified = {}
+    if isinstance(raw, dict):
+        for group in GROUPS.get(game_id, ()):
+            rows = checked_steps(group, mats.get(group.key), raw.get(group.key))
+            if rows and group.key not in partial:
+                verified[group.key] = rows
+    # v2.7.2 也写 schema 3。它把任意已录入的晋升行相加，没有独立的全量凭据。
+    # 未记录缺项不代表五阶齐全，保留已有数量作为下限，不影响独立的技能组。
+    if game_id == "zzz" and "ascension_60" not in verified:
+        partial.add("ascension_60")
+    return partial, verified
+
+
+def incomplete_groups(game_id: str, data: dict) -> set[str]:
+    return inspect_groups(game_id, data)[0]
+
+
+def verified_groups(game_id: str, data: dict) -> dict[str, Steps]:
+    return inspect_groups(game_id, data)[1]

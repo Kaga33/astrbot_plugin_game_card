@@ -340,6 +340,19 @@ class TestDomesticGuide(unittest.TestCase):
         md = (self.paths.kb_docs_dir / "妮夏.md").read_text(encoding="utf-8")
         return card, md
 
+    def test_quick_guide_and_team_filter_use_verified_lineups(self):
+        from core.quick_card import summarize
+        card, _ = self._sync(prydwen=False)
+        brief = summarize(self.game, card, "简").text()
+        self.assertIn("核验 2026-12-21", brief)
+        self.assertIn("恶魔之血", brief)
+        self.assertIn("黯星增伤队", brief)
+        alternative = summarize(self.game, card, "配队", "早雾").text()
+        self.assertIn("伊洛伊", alternative)
+        self.assertNotIn("黯星增伤队", alternative)
+        self.assertIn("暂无符合", summarize(self.game, card, "配队", "黑羽").text())
+        self.assertIn("请核对", summarize(self.game, card, "配队", "未知队员").text())
+
     def test_domestic_guide_without_prydwen_has_no_prydwen_attribution(self):
         card, _ = self._sync(prydwen=False)
         self.assertNotIn("PRYDWEN", card["meta"]["profile_sources"])

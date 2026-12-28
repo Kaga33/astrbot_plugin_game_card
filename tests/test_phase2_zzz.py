@@ -1939,7 +1939,7 @@ class TestPhase2Zzz(unittest.TestCase):
         card_json, _ = assemble_zzz_character(
             obc["agents"][0],
             same_detail,
-            _prydwen_rsc_payload() if "_prydwen_rsc_payload" in globals() else {},
+            {},
             {},
             dicts,
             load_i18n_terms(),

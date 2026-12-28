@@ -8,6 +8,8 @@
   python cli.py 光主 --refresh             # 使用本地 JSON 重新渲染最新卡片
   python cli.py --game endfield --probe    # 阶段一：纯 HTTP 轻量探测角色目录
   python cli.py --game zzz --sync --limit 2
+  python cli.py --game ww --materials 安娜 长离 突破 2-4
+  python cli.py --game ww --materials 安娜 长离 突破 2-4 3-5
   python cli.py --list --game zzz          # 列出指定游戏本地已生成的角色与卡片
   python cli.py --export-help-html help.html
   python cli.py --render-help-png          # 生成 1800px 宽暗色工业风 Help 卡片
@@ -16,10 +18,11 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from core.card_transaction import CardRecoveryError
 from core import (
     DEFAULT_GAME_ID,
     AliasResolver,
@@ -30,6 +33,10 @@ from core import (
     render_help_card_png,
     render_help_html_file_to_png,
 )
+from core.card_transaction import CardRecoveryError
+from core.games.base import CardDeliveryHeld
+from core.material_export import local_plan, plan_payload
+from core.materials import MaterialError, parse_query
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -45,6 +52,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--game",
         default=DEFAULT_GAME_ID,
         help="目标游戏 ID 或别名（默认 wuthering_waves，支持鸣潮/ww/mc、绝区零/zzz/绝、终末地/zmd/endfield、异环/yh/nte 等）",
+    )
+    parser.add_argument(
+        "--materials",
+        nargs="+",
+        metavar="条件",
+        help="按本地档案合计材料，最多四人。区间可共用或每人一个。例：--game ww --materials 安娜 长离 突破 2-4 3-5",
+    )
+    parser.add_argument(
+        "--json", action="store_true",
+        help="与 --materials 一起使用，输出所有材料和各角色分项的 JSON。",
     )
     parser.add_argument(
         "--probe",
@@ -89,8 +106,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--char",
-        nargs="*",
+        nargs="+",
         help="配合 --sync：仅处理指定角色名",
+    )
+    parser.add_argument(
+        "--exact-char",
+        help="配合 --sync 使用目录中的一个完整角色名，不允许别名、前缀或多义匹配",
     )
     parser.add_argument(
         "--limit",
@@ -143,10 +164,48 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _materials(args, paths) -> int:
+    try:
+        adapter = get_adapter(args.game)
+        query = parse_query(" ".join(args.materials), [adapter], game_id=adapter.game_id,
+                            allow_display=not args.json)
+        plan = local_plan(query, adapter, paths)
+        if args.json:
+            print(json.dumps(plan_payload(plan), ensure_ascii=False))
+            return 0
+        for page in range(1, plan.pages + 1):
+            print(replace(plan, query=replace(plan.query, page=page)).text(interactive=False))
+        return 0
+    except (MaterialError, CardDeliveryHeld, CardRecoveryError, OSError, ValueError, KeyError, RecursionError) as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 1
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     paths = get_runtime_paths(args.data_dir)
+
+    if args.json and not args.materials:
+        print("[ERROR] --json 仅与 --materials 一起使用。", file=sys.stderr)
+        return 1
+
+    if args.exact_char is not None:
+        if (not args.sync or not args.exact_char.strip() or args.name or args.char is not None or args.offline
+                or args.render_only or args.fix_missing or args.materials or args.list or args.probe
+                or args.refresh or args.render_cached is not None or args.render_help_png
+                or args.render_help_html_file or args.export_help_html or args.output):
+            print("[ERROR] 单人同步请使用 --sync --exact-char 角色全名，可以加 --force。", file=sys.stderr)
+            return 1
+        args.char = [args.exact_char]
+
+    if args.materials:
+        if (args.name or args.sync or args.probe or args.list or args.render_cached is not None
+                or args.export_help_html or args.render_help_png or args.render_help_html_file
+                or args.force or args.refresh or args.render_only or args.fix_missing or args.output or args.char is not None):
+            print("[ERROR] --materials 为独立离线查询，请勿与抓取、渲染或其他命令一起使用。", file=sys.stderr)
+            return 1
+        return _materials(args, paths)
 
     if args.export_help_html:
         out_html = export_help_html(args.export_help_html, runtime_paths=paths)
@@ -229,9 +288,13 @@ def main(argv: list[str] | None = None) -> int:
                 max_delay=args.max_delay,
                 data_dir=paths.data_dir,
                 proxy=args.proxy,
+                **({"exact_char": True} if args.exact_char is not None else {}),
             )
+            if args.exact_char is not None and (not isinstance(stats, dict) or stats.get("total") != 1):
+                print("[ERROR] 未确认唯一匹配的同步目标。", file=sys.stderr)
+                return 1
             return 1 if (isinstance(stats, dict) and int(stats.get("failed") or 0) > 0) else 0
-    except CardRecoveryError as exc:
+    except (CardRecoveryError, ValueError) as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
 

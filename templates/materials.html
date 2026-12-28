@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+body,h1,p{margin:0}
+body{font:500 23px/1.45 "Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:#f2f6fb;background:#111b27}
+#card-root{width:900px;background:#111b27;padding:34px 36px 30px;overflow-wrap:anywhere}
+header,.progress,.line,.bottom{display:flex;align-items:center;gap:18px}
+header img{width:86px;height:86px;border-radius:19px;object-fit:contain}
+.game{color:#abbed3;font-size:21px}
+h1{font-size:40px;line-height:1.38;font-weight:700}
+.progress{margin-left:auto;display:block;min-width:204px;text-align:right;color:#b6c9d9;font-size:21px}
+.progress b{font:600 34px monospace;color:#91e4c9;margin:0 5px}
+.bar{height:8px;border-radius:6px;background:#2b3d50;margin-top:10px;overflow:hidden}
+.bar span{display:block;height:100%;background:#89ddc2;border-radius:6px}
+.info{margin:26px 0 15px;display:flex;align-items:baseline;justify-content:space-between;gap:14px}
+.names{font-size:31px;font-weight:700;text-wrap:balance}
+.goals{display:flex;flex-wrap:wrap;gap:10px 20px;min-width:0}
+.goal{display:flex;align-items:baseline;gap:10px;min-width:0;font-size:28px;font-weight:700}
+.goal b{font-size:23px;color:#a2deed;white-space:nowrap;font-variant-numeric:tabular-nums}
+.purpose{flex-shrink:0;font-size:25px;color:#9bd9ee}
+.plans{display:grid;grid-template-columns:fit-content(210px) 1fr;gap:10px 20px;align-items:baseline;margin:24px 0 14px}
+.plans b{font-size:23px;color:#9bd9ee}
+.plans span{font-size:24px;font-weight:600;min-width:0}
+.note,footer{font-size:20px;color:#bccddd}
+.warn{margin-top:15px;font-size:20px;color:#f8cb8f;line-height:1.55}
+section{background:#192838;border-radius:16px;margin-top:22px;overflow:hidden}
+.line{display:grid;gap:12px;grid-template-columns:40px 1fr repeat(3,142px);padding:10px 21px}
+.head{min-height:54px;font-size:20px;color:#adc2d6;background:#233649}
+.index{font:500 21px monospace;color:#9ab2c9;font-variant-numeric:tabular-nums}
+article{min-height:77px}
+article:nth-child(odd){background:#1e2f41}
+.name{display:flex;align-items:center;gap:13px;font-weight:600;min-width:0;font-size:24px;line-height:1.34;text-wrap:balance}
+.art{width:56px;height:56px;flex:none;display:grid;place-items:center;border-radius:12px;
+background:radial-gradient(ellipse at 50% 100%,#426278,#293c52);color:#c1d3e4;font-size:27px}
+.art img{width:54px;height:54px;object-fit:contain}
+.value{text-align:right;font-variant-numeric:tabular-nums}
+article .value{font-family:Arial,"Liberation Sans","Noto Sans CJK SC",sans-serif;line-height:1.35;white-space:nowrap}
+.held{color:#bdcde0}
+.missing{color:#ffd093;font-weight:700}
+.ready{color:#91e4c9}
+.complete{text-align:center;font-size:26px;color:#91e4c9;padding:36px 12px}
+footer{margin-top:22px}
+.bottom{justify-content:space-between;margin-top:9px;font-size:21px}
+.cmd{color:#d9e9f9}
+.page{white-space:nowrap;color:#99b3cb}
+</style>
+{% macro amount(value, cls='') %}
+<span class="value {{ cls }}" style="font-size:{{ [25, 224 // (value|length)]|min }}px">{{ value }}</span>
+{% endmacro %}
+<main id="card-root">
+<header>
+<img src="{{ icon }}">
+<div><div class="game">{{ plan.game }} · {% if plan.combined %}{{ plan.label }}{% elif plan.saved_name %}计划「{{ plan.saved_name }}」{% else %}角色养成{% endif %}{% if plan.trial %} · 试算{% endif %}</div>
+<h1>{{ '材料缺口' if plan.query.deficit else '材料清单' }}</h1></div>
+<div class="progress">已备齐 <b>{{ plan.ready }}/{{ plan.items|length }}</b> 种
+<div class="bar"><span style="width:{{ 100 * plan.ready / (plan.items|length) }}%"></span></div></div>
+</header>
+{% if plan.combined %}
+<div class="plans">
+{% for title, target in plan.query.sources %}
+<b>{{ title }}</b><span>{{ target.describe() }}</span>
+{% endfor %}
+</div>
+{% else %}
+<div class="info">
+{% if plan.query.individual %}
+<div class="goals">
+{% for name, goal in plan.query.goals %}<div class="goal"><span>{{ name }}</span><b>{{ goal }}</b></div>{% endfor %}
+</div>
+{% else %}
+<div class="names">{{ plan.query.names|join('、') }}</div>
+{% endif %}
+<div class="purpose">{{ plan.label }}</div></div>
+{% endif %}
+<p class="note">{{ plan.note }}</p>
+{% if plan.warnings %}<p class="warn">{{ plan.warnings|join(' ') }}</p>{% endif %}
+<section>
+{% if rows %}
+<div class="line head"><span>编号</span><span>材料</span><span class="value">需求</span><span class="value">已有</span><span class="value">还缺</span></div>
+{% for row, avatar in rows %}
+<article class="line">
+<span class="index">{{ '%02d'|format(loop.index) }}</span>
+<div class="name"><span class="art">{% if avatar %}<img src="{{ avatar }}">{% else %}{{ row.name[:1] }}{% endif %}</span><span>{{ row.name }}</span></div>
+{{ amount(row.amount_text) }}
+{{ amount('{:,}'.format(row.held), 'held') }}
+{{ amount(row.balance, 'ready' if row.ready else 'missing') }}
+</article>
+{% endfor %}
+{% else %}
+<p class="complete">{{ '已知用量已满足，仍有资料待补。' if plan.warnings else '清单中的材料已全部备齐。' }}</p>
+{% endif %}
+</section>
+<footer>
+{% if plan.trial %}<p class="missing">{{ plan.trial_hint }}</p>{% endif %}
+{% if rows %}
+<p>2 分钟内按本页编号操作　<span class="cmd">{{ plan.registration }}　{{ plan.detail_command }}</span>{% if plan.ready_command %}　已持有可发 <span class="cmd">{{ plan.ready_command }}</span>{% endif %}</p>
+{% endif %}
+<div class="bottom">
+<span class="cmd">/card {{ '清单' if plan.query.deficit else '缺口' }}{% if plan.navigation %}　{{ plan.navigation }}{% endif %}{% if not plan.saved_name and not plan.combined %}　/card 保存计划 主队{% endif %}</span>
+<span class="page">第 {{ plan.query.page }} / {{ plan.pages }} 页</span>
+</div>
+</footer>
+</main></html>

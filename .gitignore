@@ -23,6 +23,9 @@ Thumbs.db
 cards/
 kb_docs/
 output/
+/rosters/
+/inventories/
+/material_plans/
 data/chars/
 data/plugin_data/
 data/sample_char.json

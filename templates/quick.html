@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<style>
+*{box-sizing:border-box}
+body{margin:0;font:500 30px/1.45 "Noto Sans CJK SC","Microsoft YaHei",sans-serif;color:#f0f3f6}
+#card-root{width:900px;background:#151e29;padding:44px;overflow-wrap:anywhere}
+header,footer,.row{display:flex;align-items:center;gap:24px}
+header{margin-bottom:34px}
+img{width:110px;border-radius:22px}
+small,footer{font-size:23px;color:#a6b8c9;letter-spacing:1px}
+h1{font-size:54px;margin:3px 0 0;line-height:1.2}
+aside{margin-left:auto;color:#e4c28a;font:600 22px monospace;letter-spacing:3px;white-space:nowrap}
+.row{padding:21px 24px;background:#202d3b;margin-top:5px}
+.term{display:inline-block;max-width:100%}
+.row>div{text-wrap:balance}
+.row:nth-child(even){background:#243342}
+b{flex:0 0 150px;color:#98ddd3;font-size:27px}
+footer{justify-content:space-between;margin-top:32px}
+</style>
+<main id="card-root">
+<header>{% if icon %}<img src="{{ icon }}">{% endif %}
+<div><small>{{ card.game }}　/　养成速查</small><h1>{{ card.name }}</h1></div>
+<aside>QUICK GUIDE</aside></header>
+<section>{% for label,value in card.rows %}<div class="row"><b>{{ label }}</b><div>{% for part in value.split(" / ") %}<span class="term">{{ part }}</span>{% if not loop.last %} / {% endif %}{% endfor %}</div></div>{% endfor %}</section>
+<footer><span>{{ card.state }}　{{ card.stamp }}</span><span>/card {{ card.game }} {{ card.name }}</span></footer>
+</main></html>

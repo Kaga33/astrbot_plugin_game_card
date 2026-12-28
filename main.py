@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -33,6 +34,20 @@ try:
     from .core.games.base import CardDeliveryHeld
     from .core.subscriptions import MAX_PUSH_FAILURES
     from .core.sync_result import SyncSnapshot
+    from .core.aliases import MatchResult
+    from .core.atlas import AtlasIndex, AtlasQuery, Entry, catalog_rows, selected_path
+    from .core.atlas_view import atlas_html
+    from .core.choices import CHOICE_TTL, Choice, Menu, Menus, Scope
+    from .core.help_card import render_panel
+    from .core.lineups import parse_view, plan
+    from .core.lineup_view import render_lineups
+    from .core.materials import MaterialError, MaterialQuery
+    from .core.material_service import MaterialService
+    from .core.material_steps import GROUPS, verified_groups
+    from .core.material_view import render_materials
+    from .core.team_materials import TeamMaterials
+    from .core.roster import RosterError, RosterStore, from_menu, resolve_changes, roster_text, save_changes
+    from .core.quick_card import parse_mode, quick_html, render_quick, summarize
     from .core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from .core import (
         DEFAULT_GAME_ID,
@@ -72,6 +87,20 @@ except ImportError:
     from core.games.base import CardDeliveryHeld
     from core.subscriptions import MAX_PUSH_FAILURES
     from core.sync_result import SyncSnapshot
+    from core.aliases import MatchResult
+    from core.atlas import AtlasIndex, AtlasQuery, Entry, catalog_rows, selected_path
+    from core.atlas_view import atlas_html
+    from core.choices import CHOICE_TTL, Choice, Menu, Menus, Scope
+    from core.help_card import render_panel
+    from core.lineups import parse_view, plan
+    from core.lineup_view import render_lineups
+    from core.materials import MaterialError, MaterialQuery
+    from core.material_service import MaterialService
+    from core.material_steps import GROUPS, verified_groups
+    from core.material_view import render_materials
+    from core.team_materials import TeamMaterials
+    from core.roster import RosterError, RosterStore, from_menu, resolve_changes, roster_text, save_changes
+    from core.quick_card import parse_mode, quick_html, render_quick, summarize
     from core.catalog import HIT_TTL, MISS_TTL, CatalogNames, catalog_names
     from core import (
         DEFAULT_GAME_ID,
@@ -358,7 +387,7 @@ def _handle_card_errors(handler):
         try:
             async for result in handler(self, event, *args, **kwargs):
                 yield result
-        except CardDeliveryHeld as exc:
+        except (CardDeliveryHeld, RosterError, MaterialError) as exc:
             event.stop_event()
             yield event.plain_result(str(exc))
         except CardRecoveryError as exc:
@@ -473,6 +502,18 @@ class GameCardPlugin(Star):
         self._help_subproc_timeout: float = 60.0
         self._on_demand_lock_wait: float = 3.0
         self._catalog_name_cache: dict[str, tuple[float, list[str], dict[str, str]]] = {}
+        self._atlas_catalog: dict[str, tuple[Entry, ...]] = {}
+        self._atlas_indices: dict[str, AtlasIndex] = {}
+        self._atlas_workers: dict[str, asyncio.Task[None]] = {}
+        self._avatar_slots = asyncio.Semaphore(4)
+        self._menus = Menus()
+        self._rosters = RosterStore(self.paths)
+        self._team_materials = TeamMaterials(self._rosters, self._atlas_indices, self._catalog_previews)
+        self._materials = MaterialService(
+            self.paths, self.multi_resolver, self.adapters, self._menus, self._catalog_previews, self._team_materials,
+        )
+        self._catalog_slots = asyncio.Semaphore(3)
+        self._catalog_query_timeout = 12.0
         self._catalog_probe_inflight: dict[str, asyncio.Task[CatalogNames]] = {}
         self._in_flight_chars: set[tuple[str, str]] = set()
 
@@ -552,13 +593,26 @@ class GameCardPlugin(Star):
         allow_prefix: bool = True,
         allow_substring: bool = False,
     ) -> tuple[str | None, list[str]]:
+        match = await self._catalog_match(
+            game_id, raw_or_canonical, allow_prefix=allow_prefix, allow_substring=allow_substring,
+        )
+        return (match.canonical, match.ambiguous) if match else (None, [])
+
+    async def _catalog_match(
+        self,
+        game_id: str,
+        raw_or_canonical: str,
+        *,
+        allow_prefix: bool = True,
+        allow_substring: bool = False,
+    ) -> MatchResult | None:
         """阶段一纯 HTTP 目录探测多级匹配官方标准角色名（带 600s 内存缓存与 60s 未命中冷却）。"""
         adapter = self._get_adapter(game_id)
         if adapter is None:
-            return None, []
+            return None
         query = (raw_or_canonical or "").strip()
         if not query:
-            return None, []
+            return None
 
         resolver = self.multi_resolver.get_resolver(game_id)
         now = time.monotonic()
@@ -573,19 +627,33 @@ class GameCardPlugin(Star):
                     allow_prefix=allow_prefix,
                     allow_substring=allow_substring,
                 )
-                if res.canonical:
-                    return res.canonical, []
-                if res.ambiguous:
-                    return None, res.ambiguous
-                if (now - fetched_at) < MISS_TTL:
-                    return None, []
+                if res.canonical or res.ambiguous or now - fetched_at < MISS_TTL:
+                    return res
+
+        fresh_names, fresh_en = await self._refresh_catalog(game_id)
+        res = resolver.match_candidates(
+            query,
+            fresh_names,
+            en_names=fresh_en,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )
+        return res if fresh_names else None
+
+    async def _refresh_catalog(self, game_id: str) -> CatalogNames:
+        """查名、选角与在线图鉴复用同一次纯 HTTP 目录请求。"""
+        adapter = self._get_adapter(game_id)
+        if adapter is None:
+            return [], {}
 
         async def fetch_names() -> CatalogNames:
             try:
-                entries = await asyncio.to_thread(
-                    adapter.probe_catalog_for_runtime, runtime_paths=self.paths, proxy=self.http_proxy or None,
-                )
+                async with self._catalog_slots:
+                    entries = await asyncio.to_thread(
+                        adapter.probe_catalog_for_runtime, runtime_paths=self.paths, proxy=self.http_proxy or None,
+                    )
                 names, english = catalog_names(entries)
+                self._atlas_catalog[game_id] = catalog_rows(entries)
                 if names:
                     self._catalog_name_cache[game_id] = (time.monotonic(), names, english)
                 else:
@@ -593,11 +661,12 @@ class GameCardPlugin(Star):
                 return names, english
             except (ValueError, RuntimeError) as exc:
                 self._catalog_name_cache.pop(game_id, None)
+                self._atlas_catalog.pop(game_id, None)
                 logger.warning(f"[game_card] {game_id} 本轮目录校验失败：{exc}")
                 return [], {}
             except Exception as exc:
                 logger.warning(f"[game_card] 阶段一目录探测 {game_id} 失败: {exc}")
-                return (cached[1], cached[2]) if cached is not None else ([], {})
+                return [], {}
             finally:
                 if self._catalog_probe_inflight.get(game_id) is asyncio.current_task():
                     self._catalog_probe_inflight.pop(game_id, None)
@@ -607,15 +676,7 @@ class GameCardPlugin(Star):
             probe = asyncio.create_task(fetch_names())
             self._catalog_probe_inflight[game_id] = probe
         # 任一提问者离开都不应取消同游戏其他会话共用的目录探测。
-        fresh_names, fresh_en = await asyncio.shield(probe)
-        res = resolver.match_candidates(
-            query,
-            fresh_names,
-            en_names=fresh_en,
-            allow_prefix=allow_prefix,
-            allow_substring=allow_substring,
-        )
-        return res.canonical, res.ambiguous
+        return await asyncio.shield(probe)
 
     async def _lookup_catalog_entry_name(self, game_id: str, canonical: str) -> str | None:
         """阶段一纯 HTTP 目录探测查找官方标准角色名（兼容旧签名）。"""
@@ -812,24 +873,30 @@ class GameCardPlugin(Star):
             except Exception:
                 pass
 
-    async def _sync_single_char_subprocess(self, game_id: str, char_name: str) -> tuple[bool, str]:
+    async def _sync_single_char_subprocess(
+        self, game_id: str, char_name: str, *, exact_refresh: bool = False,
+    ) -> tuple[bool, str]:
         """在外部 Playwright Python 子进程中同步并渲染指定单个角色。"""
         acquired = await self._acquire_sync_lock_with_timeout(self._on_demand_lock_wait)
         if not acquired:
             return False, _SYNC_BUSY
         try:
+            if exact_refresh:
+                return await self._run_card_subprocess(game_id, char_name, offline=False, exact_refresh=True)
             return await self._run_card_subprocess(game_id, char_name, offline=False)
         finally:
             await self._release_sync_lock()
 
     async def _run_card_subprocess(
-        self, game_id: str, char_name: str, *, offline: bool,
+        self, game_id: str, char_name: str, *, offline: bool, exact_refresh: bool = False,
     ) -> tuple[bool, str]:
         self.paths.ensure_dirs()
         py_exe = await asyncio.to_thread(_select_sync_python, self.sync_python_path)
         cmd = [py_exe, "cli.py", "--game", game_id]
         if offline:
             cmd.extend(["--offline", f"--render-cached={char_name}"])
+        elif exact_refresh:
+            cmd.extend(["--sync", "--force", f"--exact-char={char_name}"])
         else:
             cmd.extend(["--sync", "--char", char_name])
         if not offline and self.http_proxy:
@@ -910,9 +977,10 @@ class GameCardPlugin(Star):
             )
         if ambiguous:
             event.stop_event()
-            yield event.plain_result(
-                f"在《{gname}》中找到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。"
-            )
+            yield event.plain_result(self._choice_text(
+                event, raw_name, [], {game_id: ambiguous}, online=False,
+                heading=f"在《{gname}》中找到多个相似角色，请补充更完整的角色名或选择：",
+            ))
             return
 
         matched_name, cat_amb = catalog_name, []
@@ -992,9 +1060,10 @@ class GameCardPlugin(Star):
                 matched_name = None
             if cat_amb:
                 event.stop_event()
-                yield event.plain_result(
-                    f"在《{gname}》目录中找到多个相似角色：{'、'.join(cat_amb)}，请补充更完整的角色名。"
-                )
+                yield event.plain_result(self._choice_text(
+                    event, raw_name, [], {game_id: cat_amb}, online=True,
+                    heading=f"在《{gname}》目录中找到多个相似角色，请补充更完整的角色名或选择：",
+                ))
                 return
             if matched_name:
                 # 旧的内存目录命中也要服从其他进程刚记录的国服改期。
@@ -1324,9 +1393,10 @@ class GameCardPlugin(Star):
         gname = self._adapter_display_map().get(game_id, game_id)
         if ambiguous:
             event.stop_event()
-            yield event.plain_result(
-                f"在《{gname}》中找到多个相似角色：{'、'.join(ambiguous)}，请补充更完整的角色名。"
-            )
+            yield event.plain_result(self._choice_text(
+                event, raw_name, [], {game_id: ambiguous}, online=False,
+                heading=f"在《{gname}》中找到多个相似角色，请补充更完整的角色名或选择：",
+            ))
             return
 
         hint = (
@@ -1344,16 +1414,464 @@ class GameCardPlugin(Star):
         ):
             yield res
 
+    @staticmethod
+    def _menu_scope(event: AstrMessageEvent) -> Scope:
+        session = str(getattr(event, "unified_msg_origin", "") or "").strip()
+        sender = str(event.get_sender_id() or "").strip() if hasattr(event, "get_sender_id") else ""
+        return session, sender
+
+    def _catalog_previews(self, gid):
+        return {normalize_key(row.name) for row in self._atlas_catalog.get(gid, ()) if row.preview}
+
+    async def _render_personal(self, event, render, *args):
+        """个人信息只经内存传给当前会话，不走公共图片缓存或云端渲染。"""
+        if not hasattr(getattr(Comp, "Image", None), "fromBytes") or not hasattr(event, "chain_result"):
+            return None
+        try:
+            async with self._render_lock:
+                png = await asyncio.to_thread(render, *args)
+            return event.chain_result([Comp.Image.fromBytes(png)])
+        except Exception as exc:
+            logger.warning(f"[game_card] 个人图片渲染失败，返回文字：{type(exc).__name__}")
+            return None
+
+    async def _change_roster(self, scope, action, args, gid, rest, labels):
+        if action == "登记":
+            changes = from_menu(self._menus.get(scope), args)
+            action = "添加"
+        else:
+            if action == "清空角色":
+                if args not in ("全部", "all") and (not gid or rest):
+                    return "请指定要清空的游戏，例如 /card 清空角色 异环。清除当前会话全部登记请用 /card 清空角色 全部。"
+                games = [gid] if gid else []
+            else:
+                if not rest:
+                    return f"请提供角色名，例如 /card {action} 异环 妮夏 早雾"
+                games = [gid] if gid else (list(labels) if action == "删除" else list(self.enabled_games))
+            catalog = {g: list(names) for g, (stamp, names, _) in self._catalog_name_cache.items()
+                       if time.monotonic() - stamp < HIT_TTL}
+            changes = await asyncio.to_thread(
+                resolve_changes, self._rosters, scope, action, rest, games, self.multi_resolver,
+                self.paths, labels, catalog, online_games=self.enabled_games if self.enable_on_demand_sync else (),
+            )
+        if action == "添加":
+            for game, names in changes.items():
+                previews = self._catalog_previews(game)
+                for name in names:
+                    if normalize_key(name) in previews:
+                        raise RosterError("不能登记预告角色，本次未修改。")
+                    self._get_adapter(game).check_card_delivery(name, self.paths)
+        result = await asyncio.to_thread(save_changes, self._rosters, scope, action, changes, labels)
+        self._team_materials.pages.forget(scope)
+        if action == "清空角色":
+            self._menus.forget(scope)
+        return result
+
+    async def _personal_reply(self, event, action: str, args: str):
+        scope = self._menu_scope(event)
+        if not all(scope):
+            return event.plain_result("无法确认当前会话和发送者，未读取或修改角色库。")
+        picture, page = False, 1
+        marker = self._team_materials.begin(scope) if action in {"我的配队", "双队"} else None
+        if marker is not None:
+            try:
+                args, picture, page = parse_view(args)
+            except ValueError as exc:
+                return event.plain_result(str(exc))
+            if action == "双队" and page > 1:
+                return event.plain_result("双队只展示一组可同时使用的阵容，请用 /card 双队 <游戏>。")
+        parts = args.split(None, 1)
+        gid = resolve_game_id(parts[0], adapters=self.adapters) if parts else None
+        rest = (parts[1] if len(parts) == 2 else "") if gid else args
+        labels = self._adapter_display_map()
+        if action in {"登记", "添加", "删除", "清空角色"}:
+            return event.plain_result(await self._change_roster(scope, action, args, gid, rest, labels))
+        data = await asyncio.to_thread(self._rosters.read, scope)
+        if action == "我的角色":
+            if rest:
+                return event.plain_result("发送 /card 我的角色 查看全部，或在后面加游戏名。")
+            return event.plain_result(roster_text(data, labels, gid))
+        if action == "双队" and rest:
+            return event.plain_result("请指定游戏，例如 /card 双队 异环。")
+        owner = ""
+        if not gid and len(data) == 1:
+            gid = next(iter(data))
+        if not data:
+            return event.plain_result("请先登记角色，例如 /card 添加 异环 妮夏 达芙蒂尔 黑羽 伊洛伊")
+        if rest:
+            hits, amb = self.multi_resolver.resolve_any_game_detailed(
+                rest, self.paths, enabled_games=[gid] if gid else list(data),
+                include_json=True, allow_substring=True,
+            )
+            if amb or len(hits) > 1:
+                return event.plain_result(self._choice_text(
+                    event, rest, hits, amb, mode="我的配队", picture=picture, page=page,
+                ))
+            if not hits:
+                return event.plain_result(f"本地没有对应攻略，请先查完整卡：/card {args}")
+            gid, owner, _ = hits[0]
+        if not gid or gid not in labels or marker is None:
+            return event.plain_result(f"请指定游戏，例如 /card {action} 异环。")
+        return await self._team_result(event, data, gid, owner, marker, double=action == "双队",
+                                       picture=picture, page=page)
+
+    async def _team_result(self, event, data, gid, owner, marker, *, double=False, picture=False, page=1):
+        adapter = self._get_adapter(gid)
+        if not data.get(gid):
+            return event.plain_result(f"当前会话还没有登记《{adapter.display_name}》角色。请用 /card 添加 {adapter.display_name} <角色名>")
+        if owner:
+            adapter.check_card_delivery(owner, self.paths)
+        if gid not in self._atlas_indices:
+            self._atlas_indices[gid] = AtlasIndex(adapter, self.paths)
+        index = self._atlas_indices[gid]
+        teams, pending = await asyncio.to_thread(index.lineups, owner)
+        if pending:
+            if gid not in self._atlas_workers:
+                self._atlas_workers[gid] = asyncio.create_task(self._index_old_profiles(gid, index))
+            await asyncio.wait({self._atlas_workers[gid]}, timeout=2.0)
+            teams, pending = await asyncio.to_thread(index.lineups, owner)
+        previews = self._catalog_previews(gid)
+        teams = [row for row in teams if row.keys.isdisjoint(previews)]
+        result = plan(adapter.display_name, teams, data[gid], double=double, owner=owner, pending=pending, page=page)
+        image = None
+        if picture and result.choices:
+            image = await self._render_personal(event, render_lineups, index.gp, result)
+            current, _ = await asyncio.to_thread(index.lineups, owner)
+            previews = self._catalog_previews(gid)
+            if any(row not in current or not row.keys.isdisjoint(previews) for row, _ in result.choices):
+                return event.plain_result("攻略已更新，请重新查询。")
+        # 等待索引或图片时用户可能已删除角色，旧结果不能再发到群里。
+        scope = self._menu_scope(event)
+        latest = await asyncio.to_thread(self._rosters.read, scope)
+        if latest.get(gid) != data[gid]:
+            return event.plain_result("角色库已更新，请重新查询。")
+        self._team_materials.publish(scope, marker, gid, data[gid], result)
+        return image if image is not None else event.plain_result(result.text())
+
+    async def _material_reply(self, event, action: str, args: str, selected: MaterialQuery | None = None):
+        async def render(gp, plan):
+            return await self._render_personal(event, render_materials, gp, plan)
+
+        try:
+            result = await self._materials.reply(
+                self._menu_scope(event), action, args, self.enabled_games, render, selected,
+            )
+        except (OSError, ValueError, RecursionError):
+            return event.plain_result("材料、计划或库存读写失败，请联系管理员检查本地数据目录。")
+        return event.plain_result(result) if isinstance(result, str) else result
+
+    async def _select_result(self, event, args: str):
+        match = re.fullmatch(r"([0-9]{1,2})(?:\s+(简|配装|状态|配队|手法|文字|材料))?", args)
+        if not match:
+            yield event.plain_result("请使用 /card 选 1，也可以指定速查形式，例如 /card 选 1 简。")
+            return
+        menu = self._menus.get(self._menu_scope(event))
+        if not menu or not menu.choices:
+            yield event.plain_result("当前没有可选列表或已过期，请重新查名或打开图鉴。")
+            return
+        number = int(match[1])
+        if not 1 <= number <= len(menu.choices):
+            yield event.plain_result(f"请从当前列表中选择 1 到 {len(menu.choices)} 的编号。")
+            return
+        pick = menu.choices[number - 1]
+        gid, name = pick.game_id, pick.name
+        adapter = self._get_adapter(gid)
+        if adapter is None or safe_filename(name) != name:
+            yield event.plain_result("名单已变动，请重新查询。")
+            return
+        adapter.check_card_delivery(name, self.paths)
+        if pick.preview:
+            yield event.plain_result(f"「{name}」仍为预告，请在开放后重新查询。")
+            return
+        mode = match[2] or pick.mode
+        if mode == "材料":
+            target = pick.material or MaterialQuery(gid, (name,))
+            yield await self._material_reply(event, mode, "", target)
+            return
+        if mode == "我的配队":
+            try:
+                scope = self._menu_scope(event)
+                marker = self._team_materials.begin(scope)
+                data = await asyncio.to_thread(self._rosters.read, scope)
+                yield await self._team_result(event, data, gid, name, marker, picture=pick.picture, page=pick.page)
+            except (OSError, ValueError):
+                yield event.plain_result("暂时无法读取本地资料，请联系管理员检查。")
+            return
+        if mode:
+            yield await self._quick_result(event, gid, name, mode, pick.exclude if mode == "配队" else "")
+            return
+        path = await asyncio.to_thread(selected_path, self.paths.for_game(gid), name)
+        if not path:
+            if not (pick.online and self.enable_on_demand_sync and gid in self.enabled_games):
+                yield event.plain_result(f"「{name}」的本地资料已变动，请重新查询。")
+                return
+            try:
+                exact, _ = await asyncio.wait_for(self._lookup_catalog_entry_match(
+                    gid, name, allow_prefix=False, allow_substring=False,
+                ), self._catalog_query_timeout)
+            except asyncio.TimeoutError:
+                exact = None
+            if exact != name or any(r.preview and r.name == name for r in self._atlas_catalog.get(gid, ())):
+                yield event.plain_result(f"暂时无法确认「{name}」的目录记录，请重新查询。")
+                return
+        async for res in self._reply_card_with_on_demand(
+            event, gid, name, not_found_text=f"未找到「{name}」的可用卡片。",
+            hit=(name, str(path)) if path else None, catalog_name=None if path else name,
+        ):
+            yield res
+
+    async def _index_old_profiles(self, gid, index):
+        try:
+            while True:
+                await asyncio.sleep(.08)
+                if not await asyncio.to_thread(index.advance):
+                    break
+        except (OSError, ValueError, CardRecoveryError) as exc:
+            logger.warning(f"[game_card] {gid} 图鉴索引暂停：{type(exc).__name__}")
+        finally:
+            self._atlas_workers.pop(gid, None)
+
+    async def _atlas_rows(self, gid: str) -> tuple[tuple[Entry, ...], str]:
+        if gid not in self.enabled_games or not self.enable_on_demand_sync:
+            return (), "该游戏未启用或按需同步已关闭，仅展示本地资料。"
+        cached = self._catalog_name_cache.get(gid)
+        if not cached or time.monotonic() - cached[0] >= HIT_TTL or gid not in self._atlas_catalog:
+            try:
+                names, _ = await asyncio.wait_for(self._refresh_catalog(gid), self._catalog_query_timeout)
+            except asyncio.TimeoutError:
+                names = []
+            if not names:
+                return (), "在线目录暂时不可用，仅展示本地资料。"
+        return self._atlas_catalog[gid], ""
+
+    async def _atlas_reply(self, event, action: str, args: str):
+        scope = self._menu_scope(event)
+        if action in {"图鉴", "atlas"}:
+            parts = args.split()
+            gid = resolve_game_id(parts[0], adapters=self.adapters) if parts else None
+            if not gid:
+                games = "、".join(a.display_name for a in self.adapters)
+                return event.plain_result(
+                    f"角色图鉴｜{games}\n/card 图鉴 鸣潮\n/card 图鉴 鸣潮 在线 热熔 5星\n"
+                    "可加 文字 或 第2页，多个筛选条件用空格分开。"
+                )
+            try:
+                query = AtlasQuery.parse(gid, parts[1:])
+            except ValueError as exc:
+                return event.plain_result(str(exc))
+        else:
+            previous = self._menus.get(scope)
+            if not previous or not previous.atlas:
+                return event.plain_result("图鉴已过期或尚未打开，请发送 /card 图鉴 <游戏>。")
+            if args:
+                return event.plain_result(f"请直接发 /card {action}，或使用 /card 图鉴 <游戏> 第2页。")
+            number = previous.atlas.page + {"上一页": -1, "下一页": 1, "刷新": 0}[action]
+            if not 1 <= number <= previous.pages:
+                return event.plain_result("已经是第一页。" if number < 1 else "已经是最后一页。")
+            query = replace(previous.atlas, page=number)
+            gid = query.game_id
+
+        adapter = self._get_adapter(gid)
+        if gid not in self._atlas_indices:
+            self._atlas_indices[gid] = AtlasIndex(adapter, self.paths)
+        index = self._atlas_indices[gid]
+        owned = None
+        if query.registration:
+            if not all(scope):
+                return event.plain_result("无法确认当前会话和发送者，未读取角色库。")
+            try:
+                owned = (await asyncio.to_thread(self._rosters.read, scope)).get(gid, [])
+            except (OSError, ValueError):
+                return event.plain_result("暂时无法读取角色库，请联系管理员检查。")
+        catalog, warning = await self._atlas_rows(gid) if query.online else ((), "")
+        try:
+            page = await asyncio.to_thread(index.page, query, catalog, warning, owned)
+            if page.pending and gid not in self._atlas_workers:
+                self._atlas_workers[gid] = asyncio.create_task(self._index_old_profiles(gid, index))
+            if page.pending and query.filters:
+                # 旧库第一次使用筛选时给后台小批整理留出时间，避免把首屏当成完整结果。
+                await asyncio.wait({self._atlas_workers[gid]}, timeout=2.0)
+                page = await asyncio.to_thread(index.page, query, catalog, warning, owned)
+        except (OSError, ValueError):
+            return event.plain_result("暂时无法读取本地图鉴，请检查角色目录。")
+        if not page.entries and gid not in self.enabled_games and not page.total and not query.filters:
+            return event.plain_result(f"《{adapter.display_name}》未启用，且没有可展示的本地角色。")
+
+        interactive = all(scope)
+        image = None
+        if page.entries and not query.text:
+            try:
+                html = await atlas_html(page, self._avatar_slots, self.http_proxy, interactive=interactive)
+                if query.registration:
+                    image = await self._render_personal(event, render_panel, html)
+                else:
+                    async with self._render_lock:
+                        png = await asyncio.to_thread(render_quick, html, self.paths.help_cache_dir / "atlas")
+                    image = event.image_result(str(png)) if png else None
+            except Exception as exc:
+                logger.warning(f"[game_card] 图鉴渲染失败，返回文字：{type(exc).__name__}")
+        if query.registration:
+            try:
+                latest = (await asyncio.to_thread(self._rosters.read, scope)).get(gid, [])
+            except (OSError, ValueError):
+                return event.plain_result("暂时无法读取角色库，请联系管理员检查。")
+            if owned != latest:
+                self._menus.forget(scope)
+                return event.plain_result("角色库已更新，请重新打开图鉴。")
+        if not await asyncio.to_thread(index.current, page):
+            self._menus.forget(scope)
+            return event.plain_result("角色资料或开放时间已变化，请重新打开图鉴。")
+        picks = tuple(Choice(gid, r.name, online=r.online_only, preview=r.preview) for r in page.entries)
+        if picks or page.pending:
+            self._menus.put(scope, Menu(picks, query, page.pages))
+        else:
+            self._menus.forget(scope)
+        return image if image is not None else event.plain_result(page.text(interactive))
+
+    def _choice_text(self, event, query, hits, ambiguous,
+                     *, mode="", exclude="", heading="", online=False, picture=False, page=1) -> str:
+        names = self._adapter_display_map()
+        options = [(gid, name) for gid, name, *_ in hits]
+        options.extend((gid, name) for gid, group in ambiguous.items() for name in group)
+        title = "多个游戏中均有匹配" if len({g for g, _ in options}) > 1 else "匹配到多个相似角色"
+        lines = [heading or f"「{query}」{title}，请发送完整指令："]
+        suffix = f" {mode}" if mode else ""
+        prefix = ""
+        if mode == "我的配队":
+            prefix = "我的配队 "
+            suffix = (f" 第{page}页" if page > 1 else "") + (" 图片" if picture else "")
+        if exclude:
+            prefix, suffix = "配队 ", f" 缺{exclude}"
+        scope = self._menu_scope(event)
+        self._menus.forget(scope)
+        if options and all(scope):
+            picks = tuple(Choice(g, n, online, mode, exclude, picture=picture, page=page)
+                          for g, n in options[:8])
+            self._menus.put(scope, Menu(picks))
+        for i, (g, n) in enumerate(options[:8], 1):
+            lines.append(f"{i:02}  /card {prefix}{names.get(g, g)} {n}{suffix}")
+        if options and all(scope):
+            lines.append(f"{CHOICE_TTL} 秒内也可发送 /card 选 1。")
+        if len(options) > 8:
+            lines.append(f"共 {len(options)} 项，请补充更完整的角色名。")
+        return "\n".join(lines)
+
+    async def _search_catalogs(self, query: str):
+        games = [g for g in self.enabled_games if is_profile_query(query, self.multi_resolver.get_resolver(g))]
+
+        async def lookup(gid):
+            try:
+                return await asyncio.wait_for(
+                    self._catalog_match(gid, query, allow_substring=True), self._catalog_query_timeout,
+                )
+            except asyncio.TimeoutError:
+                return None
+
+        results = await asyncio.gather(*(lookup(g) for g in games))
+        unavailable = [g for g, result in zip(games, results) if result is None]
+        candidates = [(g, r) for g, r in zip(games, results) if r and (r.canonical or r.ambiguous)]
+        exact = [(g, r) for g, r in candidates if r.match_tier in ("L1", "L2")]
+        selected = exact or candidates
+        hits = [(g, r.canonical) for g, r in selected if r.canonical]
+        ambiguous = {g: r.ambiguous for g, r in selected if r.ambiguous}
+        return hits, ambiguous, unavailable
+
+    async def _quick_reply(self, event, mode: str, query: str):
+        """速查仅查本地，沿用完整卡的身份校验、延期门控和歧义规则。"""
+        event.stop_event()
+        exclude = ""
+        if mode == "配队" and " 缺" in query:
+            query, exclude = (v.strip() for v in query.rsplit(" 缺", 1))
+            if not exclude:
+                return event.plain_result("请写明缺少的队员，例如 /card 配队 妮夏 缺早雾")
+        parts = query.split(None, 1)
+        if not parts:
+            return event.plain_result("请提供角色名，例如 /card status 异环 妮夏 或 /card 妮夏 简")
+        gid = resolve_game_id(parts[0], adapters=self.adapters)
+        if gid and len(parts) == 1:
+            return event.plain_result("请在游戏名后填写角色名。")
+        name = parts[1] if gid else query
+        hits, amb = self.multi_resolver.resolve_any_game_detailed(
+            name, self.paths, enabled_games=[gid] if gid else self.enabled_games,
+            include_json=True, allow_substring=True,
+        )
+        if amb or len(hits) > 1:
+            return event.plain_result(self._choice_text(event, name, hits, amb, mode=mode, exclude=exclude))
+        if not hits:
+            if gid and gid not in self.enabled_games:
+                return event.plain_result("该游戏未启用，且没有本地资料。")
+            return event.plain_result(f"本地暂无资料，请先查完整卡：/card {query}")
+        gid, canonical, _ = hits[0]
+        return await self._quick_result(event, gid, canonical, mode, exclude)
+
+    async def _quick_result(self, event, gid: str, canonical: str, mode: str, exclude: str):
+        adapter = self._get_adapter(gid)
+        adapter.check_card_delivery(canonical, self.paths)
+        gp = self.paths.for_game(gid)
+        snapshot, data = await asyncio.to_thread(SyncSnapshot.read, gp, canonical)
+        retry = f"请先查完整卡：/card {adapter.display_name} {canonical}"
+        if not data:
+            return event.plain_result("本地档案缺失或身份不符，" + retry)
+        if exclude:
+            exclude = self.multi_resolver.resolve_name(gid, exclude)
+        try:
+            summary = summarize(adapter, data, mode, exclude)
+        except (AttributeError, KeyError, TypeError, ValueError, IndexError):
+            return event.plain_result("本地资料格式异常，" + retry)
+        png = None
+        if mode == "简" and summary.state not in ("仅有姓名索引", "待复核"):
+            try:
+                async with self._render_lock:
+                    html = quick_html(summary, gid)
+                    png = await asyncio.to_thread(render_quick, html, self.paths.help_cache_dir / "quick")
+            except Exception as exc:
+                logger.warning(f"[game_card] 速查图渲染失败，返回文字：{type(exc).__name__}")
+        if png and (await asyncio.to_thread(SyncSnapshot.read, gp, canonical))[0] != snapshot:
+            return event.plain_result("资料已更新，请重新查询速查卡。")
+        adapter.check_card_delivery(canonical, self.paths)
+        return event.image_result(str(png)) if png else event.plain_result(summary.text())
+
     @_handle_card_errors
     async def _handle_card_query(self, event: AstrMessageEvent, raw_query: str) -> Any:
         """统一处理 /card <游戏> <角色>、/card <角色> 与 /一图流 查图请求。"""
         query = str(raw_query or "").strip()
+        parts = query.split(None, 1)
+        action = parts[0].lower() if parts else ""
+        args = parts[1] if len(parts) == 2 else ""
+        if action in {"我的角色", "添加", "登记", "删除", "清空角色", "我的配队", "双队"}:
+            event.stop_event()
+            try:
+                yield await self._personal_reply(event, action, args)
+            except (OSError, ValueError):
+                yield event.plain_result("角色库读写失败，请联系管理员检查本地数据目录。")
+            return
+        if self._materials.handles(self._menu_scope(event), action):
+            event.stop_event()
+            yield await self._material_reply(event, action, args)
+            return
+        suffix = query.rsplit(None, 1)
+        if len(suffix) == 2 and suffix[1] == "材料" and action not in {"图鉴", "atlas", "选", "选择", "pick"}:
+            event.stop_event()
+            yield await self._material_reply(event, "材料", suffix[0])
+            return
+        if action in {"图鉴", "atlas", "上一页", "下一页", "刷新"}:
+            event.stop_event()
+            yield await self._atlas_reply(event, action, args)
+            return
+        if action in {"选", "选择", "pick"}:
+            event.stop_event()
+            async for result in self._select_result(event, args):
+                yield result
+            return
+        mode, short_query = parse_mode(query)
+        if mode:
+            yield await self._quick_reply(event, mode, short_query)
+            return
         if not query:
             async for res in self._reply_help(event, ""):
                 yield res
             return
 
-        parts = query.split(None, 1)
         # 兼容在明确指令中保留自然语言后缀，仅在完整匹配游戏和姓名时拆分。
         natural = self._multi_query_pattern.fullmatch(query)
         if natural:
@@ -1385,48 +1903,27 @@ class GameCardPlugin(Star):
             allow_prefix=True,
             allow_substring=True,
         )
-        if len(hits) == 1:
+        if len(hits) == 1 and not amb_by_game:
             gid, cname, hit_path = hits[0]
             async for res in self._reply_card_with_on_demand(
                 event, gid, query, not_found_text="", hit=(cname, str(hit_path)),
             ):
                 yield res
             return
-        if len(hits) > 1:
-            choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname, _ in hits)
+        if hits or amb_by_game:
             event.stop_event()
-            yield event.plain_result(
-                f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
-            )
-            return
-        if amb_by_game:
-            amb_parts = [
-                f"{names_map.get(gid, gid)}({'、'.join(cands)})"
-                for gid, cands in amb_by_game.items()
-            ]
-            event.stop_event()
-            yield event.plain_result(
-                f"「{query}」匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
-            )
+            yield event.plain_result(self._choice_text(event, query, hits, amb_by_game))
             return
 
         if self.enable_on_demand_sync:
-            catalog_hits: list[tuple[str, str]] = []
-            catalog_amb: dict[str, list[str]] = {}
-            for gid in self.enabled_games:
-                if not is_profile_query(query, self.multi_resolver.get_resolver(gid)):
-                    continue
-                matched, amb = await self._lookup_catalog_entry_match(
-                    gid,
-                    query,
-                    allow_prefix=True,
-                    allow_substring=True,
-                )
-                if matched:
-                    catalog_hits.append((gid, matched))
-                elif amb:
-                    catalog_amb[gid] = amb
-            if len(catalog_hits) == 1:
+            catalog_hits, catalog_amb, unavailable = await self._search_catalogs(query)
+            if unavailable:
+                event.stop_event()
+                games = self._format_games_label(unavailable)
+                hint = f"《{games}》目录暂时不可用，无法确认唯一结果，请指定游戏或稍后重试。"
+                yield event.plain_result(self._choice_text(event, query, catalog_hits, catalog_amb, heading=hint, online=True))
+                return
+            if len(catalog_hits) == 1 and not catalog_amb:
                 hit_gid, hit_name = catalog_hits[0]
                 gname = names_map.get(hit_gid, hit_gid)
                 async for res in self._reply_card_with_on_demand(
@@ -1438,22 +1935,9 @@ class GameCardPlugin(Star):
                 ):
                     yield res
                 return
-            if len(catalog_hits) > 1:
-                choices = "、".join(f"{names_map.get(gid, gid)}({cname})" for gid, cname in catalog_hits)
+            if catalog_hits or catalog_amb:
                 event.stop_event()
-                yield event.plain_result(
-                    f"「{query}」在多个游戏中均有匹配：{choices}。\n请补充游戏前缀，例如：/card 鸣潮 {query}"
-                )
-                return
-            if catalog_amb:
-                amb_parts = [
-                    f"{names_map.get(gid, gid)}({'、'.join(cands)})"
-                    for gid, cands in catalog_amb.items()
-                ]
-                event.stop_event()
-                yield event.plain_result(
-                    f"「{query}」在目录中匹配到多个相似角色：{'；'.join(amb_parts)}。\n请补充更完整的角色名。"
-                )
+                yield event.plain_result(self._choice_text(event, query, catalog_hits, catalog_amb, online=True))
                 return
 
         event.stop_event()
@@ -1770,6 +2254,20 @@ class GameCardPlugin(Star):
 
         tail = _extract_command_tail(event, _SYNC_PATTERNS)
         tokens = [t for t in re.split(r"[\s,，、]+", tail) if t]
+        if "单人" in tokens:
+            gid = resolve_game_id(tokens[0], adapters=self.adapters)
+            if (len(tokens) != 3 or tokens[1] != "单人" or not gid or not normalize_key(tokens[2])
+                    or safe_filename(tokens[2]) != tokens[2] or len(tokens[2]) > 80):
+                yield event.plain_result("请提供一款游戏和一个完整角色名，例如 /card sync 鸣潮 单人 长离。")
+                return
+            if gid not in self.enabled_games:
+                yield event.plain_result("该游戏未启用，未启动单人更新。")
+                return
+            self._sync_task = asyncio.create_task(
+                self._run_single_sync_background(event.unified_msg_origin, gid, tokens[2])
+            )
+            yield event.plain_result(f"正在核对《{self._adapter_display_map()[gid]}》目录，仅更新「{tokens[2]}」。")
+            return
         force = False
         fix_missing = False
         game_tokens: list[str] = []
@@ -1857,6 +2355,51 @@ class GameCardPlugin(Star):
             return stderr_clean[-250:]
         stdout_clean = (stdout_text or "").strip()
         return stdout_clean[-250:]
+
+    async def _single_sync_report(self, gid: str, requested: str) -> str:
+        """管理员主动请求时才更新指定角色。记录任务前后的版本，避免将旧档误报为新结果。"""
+        name, ambiguous = await asyncio.wait_for(self._lookup_catalog_entry_match(
+            gid, requested, allow_prefix=False, allow_substring=False,
+        ), timeout=self._catalog_query_timeout)
+        if not name or name != requested or ambiguous:
+            return "无法在目录中唯一核实该全名，未启动更新。请检查角色全名和目录状态。"
+        if normalize_key(name) in self._catalog_previews(gid):
+            return "角色仍为预告，未启动更新。"
+        adapter = self._get_adapter(gid)
+        adapter.check_card_delivery(name, self.paths)
+        key = (gid, name)
+        if key in self._in_flight_chars:
+            return "该角色正在同步，请稍后重试。"
+        gp = self.paths.for_game(gid)
+        self._in_flight_chars.add(key)
+        try:
+            before, _ = await asyncio.to_thread(SyncSnapshot.read, gp, name)
+            ok, detail = await self._sync_single_char_subprocess(gid, name, exact_refresh=True)
+            if not ok:
+                return _SYNC_BUSY if detail == _SYNC_BUSY else "单人同步未完成，请管理员检查日志。"
+            after, data = await asyncio.to_thread(SyncSnapshot.read, gp, name)
+            adapter.check_card_delivery(name, self.paths)
+            if (not after.refreshed(before) or not data or data["character"].get("name") != name
+                    or normalize_key(name) in self._catalog_previews(gid)):
+                return "未核实到该角色的新档案和图片，请检查来源和本地资料。"
+            groups = verified_groups(gid, data)
+            labels = [g.title for g in GROUPS.get(gid, ()) if g.key in groups]
+            return ("已更新档案和卡片。可核对的材料明细有 " + "、".join(labels) + "。" if labels else
+                    "已更新档案和卡片，来源暂未提供完整的可拆分材料明细。")
+        finally:
+            self._in_flight_chars.discard(key)
+
+    async def _run_single_sync_background(self, umo: str, gid: str, name: str) -> None:
+        try:
+            summary = await self._single_sync_report(gid, name)
+        except CardDeliveryHeld as exc:
+            summary = str(exc)
+        except asyncio.TimeoutError:
+            summary = "目录核验超时，未启动更新。"
+        except Exception as exc:
+            logger.exception(f"[game_card] 单人同步异常 ({gid}/{name}): {exc}")
+            summary = "单人更新未完成，请管理员检查日志。"
+        await self._send_sync_report(umo, f"《{self._adapter_display_map()[gid]}》{name}　{summary}")
 
     async def _run_multi_sync_background(
         self,
@@ -1952,19 +2495,26 @@ class GameCardPlugin(Star):
         finally:
             self._sync_proc = None
 
+        await self._send_sync_report(umo, report)
+
+    async def _send_sync_report(self, umo: str, report: str) -> None:
         try:
             await self.context.send_message(umo, MessageChain().message(report))
         except Exception as e:
             logger.error(f"[game_card] 发送同步结果消息失败: {e}")
 
     async def terminate(self) -> None:
-        repairs = [*self._profile_tasks.values(), *self._catalog_probe_inflight.values()]
+        self._menus.clear()
+        self._team_materials.pages.clear()
+        repairs = [*self._profile_tasks.values(), *self._catalog_probe_inflight.values(),
+                   *self._atlas_workers.values()]
         for task in repairs:
             task.cancel()
         if repairs:
             await asyncio.gather(*repairs, return_exceptions=True)
             self._profile_tasks.clear()
             self._catalog_probe_inflight.clear()
+            self._atlas_workers.clear()
         for task in (self._patrol_task, self._sync_task):
             if task and not task.done():
                 task.cancel()

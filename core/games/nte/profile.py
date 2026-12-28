@@ -13,6 +13,7 @@ from typing import Any
 from urllib.parse import quote
 
 from ...dict_cache import is_retryable_http_error, load_cached_dict, save_cached_dict
+from ...material_steps import NTE_SKILLS, attach_steps, counts
 from ...quality import detect_english_leak, has_cjk
 from .scaling import RULES, ScalingRule, station_rate
 
@@ -101,20 +102,33 @@ def _cost_totals(rows: list[dict], locale: dict, prefix: str) -> list[dict]:
 def _materials(char: dict, locale: dict, skills: dict[str, dict], asset_id: str) -> dict:
     """突破不含角色经验，技能只计四个可升级技能。缺阶段或等级时不展示部分和。"""
     mats: dict[str, Any] = {"ascension": [], "skill_upgrade": []}
+    steps = {}
     rows = [r for r in (char.get("growth") or {}).get("breakthroughs") or [] if r.get("stage") != 0]
-    if sorted(r.get("stage", -1) for r in rows) == list(range(1, 7)):
-        mats["ascension"] = _cost_totals(rows, locale, f"items/breakthrough/{asset_id}")
+    if (all(type(r.get("stage")) is int for r in rows)
+            and sorted(r["stage"] for r in rows) == list(range(1, 7))):
+        prefix = f"items/breakthrough/{asset_id}"
+        mats["ascension"] = _cost_totals(rows, locale, prefix)
         mats["ascension_note"] = "1 至 6 阶突破合计，不含角色升级消耗"
-    if len(skills) == len(SKILL_SLOTS):
-        costs = []
-        for skill in skills.values():
+        steps["ascension"] = {"突破": [counts(_cost_totals([row], locale, prefix))
+                                      for row in sorted(rows, key=lambda r: r["stage"])]}
+    if skills.keys() == NTE_SKILLS.keys():
+        costs, levels_by_slot = [], {}
+        prefix = f"items/skills/{asset_id}"
+        for slot, skill in skills.items():
             levels = skill.get("levelCosts") or []
-            pairs = sorted((r.get("fromLevel", -1), r.get("toLevel", -1)) for r in levels)
-            if pairs != [(i, i + 1) for i in range(1, 10)]:
-                return mats
+            pairs = [(r.get("fromLevel"), r.get("toLevel")) for r in levels]
+            if (not all(type(i) is int and type(j) is int for i, j in pairs)
+                    or sorted(pairs) != [(i, i + 1) for i in range(1, 10)]):
+                break
             costs.extend(levels)
-        mats["skill_upgrade"] = _cost_totals(costs, locale, f"items/skills/{asset_id}")
-        mats["skill_upgrade_note"] = "四项技能各从 1 级升至 10 级的总消耗"
+            levels_by_slot[NTE_SKILLS[slot]] = [
+                counts(_cost_totals([row], locale, prefix)) for row in sorted(levels, key=lambda r: r["toLevel"])
+            ]
+        else:
+            mats["skill_upgrade"] = _cost_totals(costs, locale, prefix)
+            mats["skill_upgrade_note"] = "四项技能各从 1 级升至 10 级的总消耗"
+            steps["skill_upgrade"] = levels_by_slot
+    attach_steps("nte", mats, steps)
     return mats
 
 

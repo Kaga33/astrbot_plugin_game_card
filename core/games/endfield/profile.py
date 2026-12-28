@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from ...dict_cache import is_retryable_http_error, load_cached_dict, save_cached_dict
+from ...material_steps import END_SKILLS, Steps
 from ...quality import has_cjk
 from .sources import _extract_rsc_payload_text, clean_html_text, http_get_text, profile_text
 
@@ -20,7 +21,7 @@ CEP_HOST = "https://end.canmoe.com"
 CEP_INDEX = f"{CEP_HOST}/zh-CN/wiki/characters"
 _OPERATOR_ID = r"chr_\d{4}_[a-z0-9_]+"
 _SLOTS = {"普通攻击": "Basic Attack", "战技": "Battle Skill", "连携技": "Combo Skill", "终结技": "Ultimate"}
-_SKILL_IDS = {"NormalAttack", "NormalSkill", "ComboSkill", "UltimateSkill"}
+_SKILL_IDS = set(END_SKILLS)
 _ENDMIN_VARIANTS = {"female": "chr_0003_endminf", "male": "chr_0002_endminm"}
 
 
@@ -123,7 +124,7 @@ def _records(node: Any, article: str = "") -> Iterator[tuple[str, dict[str, Any]
 
 def _materials(
     page: str, operator_id: str, icons: dict[str, str], rarities: dict[str, int],
-) -> dict[str, dict[str, int]]:
+) -> tuple[dict[str, dict[str, int]], dict[str, Steps]]:
     """从同一页读取物品字典、突破和技能逐级原始数值，排除天赋消耗和 1.6k 等简写。"""
     names: dict[str, str] = {}
     promotions: dict[str, list] = {}
@@ -163,8 +164,12 @@ def _materials(
             else:
                 skills[slot] = dict(zip(labels, costs))
     result: dict[str, dict[str, int]] = {}
+    steps: dict[str, Steps] = {}
     if len(promotions) == 4:
-        result["elite_materials"] = _total(list(promotions.values()), names)
+        stages = [promotions[str(i)] for i in range(1, 5)]
+        result["elite_materials"] = _total(stages, names)
+        if result["elite_materials"]:
+            steps["elite_materials"] = {"精英化": [_total([row], names) for row in stages]}
     if skills.keys() == _SKILL_IDS:
         for key, labels in (
             ("skill_materials", [f"Lv.{n}" for n in range(2, 10)]),
@@ -172,7 +177,12 @@ def _materials(
         ):
             rows = [group.get(label, []) for group in skills.values() for label in labels]
             result[key] = _total(rows, names)
-    return result
+            if result[key]:
+                steps[key] = {
+                    END_SKILLS[slot]: [_total([group[label]], names) for label in labels]
+                    for slot, group in skills.items()
+                }
+    return result, steps
 
 
 def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
@@ -233,14 +243,14 @@ def parse_cep_profile(page: str, name: str, operator_id: str) -> dict[str, Any]:
                 }
     if not skills and not potentials:
         return {}
-    materials = _materials(page, operator_id, item_icons, rarities)
+    materials, material_steps = _materials(page, operator_id, item_icons, rarities)
     return {
         "name": name, "operator_id": operator_id, "rarity": int(rarity[1]) if rarity else 0,
         "element": fields.get("元素", ""), "op_class": fields.get("职业", ""),
         "weapon_type": fields.get("武器类型", ""), "main_stat": fields.get("主能力", ""),
         "sub_stat": fields.get("副能力", ""), "skills_by_slot": skills, "combo_trigger": trigger,
         "tags": list(dict.fromkeys(tags)), "talents": list(talents.values()),
-        "potentials": list(potentials.values()), "material_counts": materials,
+        "potentials": list(potentials.values()), "material_counts": materials, "material_steps": material_steps,
         **({"cep_pending_potential": 5} if pending_fifth and potentials.keys() == {1, 2, 3, 4}
            and all(profile_text(p["summary"]) for p in potentials.values()) else {}),
         "material_rarities": rarities,

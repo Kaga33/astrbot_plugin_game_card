@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 
-from .card_transaction import guard_directory
+from .card_transaction import CardRecoveryError, game_for_directory, guard_directory
 from .paths import (
     ALIASES_PATH,
     DEFAULT_GAME_ID,
@@ -113,24 +115,50 @@ def _is_prefix_or_substr_eligible(query: str) -> bool:
     return len(norm_q) >= 3
 
 
-def _load_en_names_from_chars_dir(chars_dir: Path, stems: Sequence[str]) -> dict[str, str]:
-    """从本地 chars/*.json 轻量读取 character.en_name，用于英文名/slug 自动匹配。"""
-    if not chars_dir.is_dir():
-        return {}
-    out: dict[str, str] = {}
-    for stem in stems:
-        jp = chars_dir / f"{stem}.json"
-        if not _is_public_file(jp, ".json"):
-            continue
+_Revision = tuple[int, int, int, int]
+
+
+def _name_revision(path: Path) -> _Revision | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=4096)
+def _english_name(path: Path, revision: _Revision) -> str:
+    """只缓存单个文件版本的英文名，跨 HTTP 请求复用，损坏档案不影响其他候选。"""
+    from .quality import has_profile_mismatch
+
+    with guard_directory(path.parent):
+        if _name_revision(path) != revision:
+            raise CardRecoveryError("英文名索引更新期间档案已变动，请重试")
         try:
-            data = json.loads(jp.read_text(encoding="utf-8"))
-        except Exception:
-            continue
-        if isinstance(data, dict):
-            en_name = str(((data.get("character") or {}).get("en_name")) or "").strip()
-            if en_name:
-                out[stem] = en_name
-    return out
+            with path.open(encoding="utf-8") as stream:
+                data = json.load(stream)
+            gp = game_for_directory(path.parent)
+            if has_profile_mismatch(gp.game_id if gp else "", data, file_stem=path.stem):
+                return ""
+        except (ValueError, TypeError, RecursionError):
+            return ""
+    character = data.get("character")
+    if not isinstance(character, dict) or not isinstance(character.get("name"), str) or not character["name"].strip():
+        return ""
+    name = character.get("en_name")
+    return name.strip() if isinstance(name, str) else ""
+
+
+def _indexed_names(revisions: Mapping[Path, _Revision]) -> dict[str, str]:
+    names = {}
+    for path, revision in revisions.items():
+        # 暂时无法读取时禁止把原本精确命中的名字指向另一个前缀候选。
+        name = _english_name(path, revision)
+        if name:
+            names[path.stem] = name
+    return names
 
 
 def _is_public_file(path: Path, suffix: str) -> bool:
@@ -304,58 +332,66 @@ class AliasResolver:
         *,
         allow_prefix: bool = True,
         allow_substring: bool = False,
-        en_names: Mapping[str, str] | None = None,
         fallback_chars_dir: Path | None = None,
-    ) -> tuple[str, Path | None, list[str]]:
+    ) -> tuple[str, Path | None, list[str], str]:
         query = (raw_name or "").strip()
         if not query or any(ch in query for ch in ("/", "\\", "..")):
-            return query, None, []
+            return query, None, [], ""
 
         canonical = self.resolve_name(query)
         base_dir = Path(target_dir).resolve()
         safe_name = safe_filename(canonical)
         if not safe_name:
-            return canonical, None, []
+            return canonical, None, [], ""
 
         locations = [(base_dir, suffix)]
         if fallback_chars_dir is not None:
             locations.append((Path(fallback_chars_dir).resolve(), ".json"))
-        for directory, ext in locations:
-            candidate = directory / f"{safe_name}{ext}"
-            if _is_public_file(candidate, ext):
-                return canonical, candidate, []
+        revisions: dict[Path, _Revision] = {}
+        with guard_directory(target_dir):
+            for directory, ext in locations:
+                candidate = directory / f"{safe_name}{ext}"
+                if _is_public_file(candidate, ext):
+                    return canonical, candidate, [], "L1"
 
-        file_by_stem: dict[str, Path] = {}
-        for directory, ext in locations:
-            if not directory.is_dir():
-                continue
-            for p in sorted(directory.iterdir()):
-                if _is_public_file(p, ext):
-                    file_by_stem.setdefault(p.stem, p)
+            file_by_stem: dict[str, Path] = {}
+            for directory, ext in locations:
+                if not directory.is_dir():
+                    continue
+                for p in sorted(directory.iterdir()):
+                    if _is_public_file(p, ext):
+                        file_by_stem.setdefault(p.stem, p)
 
-        if not file_by_stem:
-            return canonical, None, []
+            if not file_by_stem:
+                return canonical, None, [], ""
 
-        stems = list(file_by_stem.keys())
-        resolved_en = en_names
-        if resolved_en is None and re.search(r"[A-Za-z]", query):
-            if suffix.lower() == ".json":
-                resolved_en = _load_en_names_from_chars_dir(base_dir, stems)
-            elif suffix.lower() == ".png" and fallback_chars_dir is not None:
-                resolved_en = _load_en_names_from_chars_dir(Path(fallback_chars_dir), stems)
-            elif suffix.lower() == ".png" and base_dir.name == "cards":
-                resolved_en = _load_en_names_from_chars_dir(base_dir.parent / "chars", stems)
+            # 同一份目录快照只取文件名和修订。英文名按变更逐份补索引，不长时间占用整库锁。
+            if re.search(r"[A-Za-z]", query):
+                chars = base_dir if suffix == ".json" else fallback_chars_dir
+                if chars is None and base_dir.name == "cards":
+                    chars = base_dir.parent / "chars"
+                if chars is not None:
+                    chars = Path(chars).absolute()
+                    for stem in file_by_stem:
+                        path = chars / f"{stem}.json"
+                        if rev := _name_revision(path):
+                            revisions[path] = rev
 
+        en_names = _indexed_names(revisions)
+        if revisions:
+            with guard_directory(target_dir):
+                if any(_name_revision(path) != rev for path, rev in revisions.items()):
+                    raise CardRecoveryError("英文名索引更新期间档案已变动，请重试")
         match_res = self.match_candidates(
             query,
-            stems,
-            en_names=resolved_en,
+            list(file_by_stem),
+            en_names=en_names,
             allow_prefix=allow_prefix,
             allow_substring=allow_substring,
         )
         if match_res.canonical and match_res.canonical in file_by_stem:
-            return match_res.canonical, file_by_stem[match_res.canonical], []
-        return canonical, None, match_res.ambiguous
+            return match_res.canonical, file_by_stem[match_res.canonical], [], match_res.match_tier
+        return canonical, None, match_res.ambiguous, match_res.match_tier
 
     def resolve_card_match(
         self,
@@ -368,15 +404,14 @@ class AliasResolver:
     ) -> tuple[str, Path | None, list[str]]:
         """默认只匹配 PNG。提供资料目录时合并候选，让同名 JSON 优先于模糊 PNG。"""
         target_dir = Path(cards_dir) if cards_dir is not None else get_runtime_paths().cards_dir
-        with guard_directory(target_dir):
-            return self._resolve_in_dir(
-                raw_name,
-                target_dir,
-                ".png",
-                fallback_chars_dir=fallback_chars_dir,
-                allow_prefix=allow_prefix,
-                allow_substring=allow_substring,
-            )
+        return self._resolve_in_dir(
+            raw_name,
+            target_dir,
+            ".png",
+            fallback_chars_dir=fallback_chars_dir,
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )[:3]
 
     def resolve_card_path(
         self,
@@ -397,14 +432,13 @@ class AliasResolver:
     ) -> tuple[str, Path | None, list[str]]:
         """定位已抓取本地角色 JSON，返回 (标准名, 文件路径或None, 歧义候选列表)。"""
         target_dir = Path(data_chars_dir) if data_chars_dir is not None else get_runtime_paths().chars_dir
-        with guard_directory(target_dir):
-            return self._resolve_in_dir(
-                raw_name,
-                target_dir,
-                ".json",
-                allow_prefix=allow_prefix,
-                allow_substring=allow_substring,
-            )
+        return self._resolve_in_dir(
+            raw_name,
+            target_dir,
+            ".json",
+            allow_prefix=allow_prefix,
+            allow_substring=allow_substring,
+        )[:3]
 
     def resolve_json_path(
         self,
@@ -432,6 +466,33 @@ class AliasResolver:
             return []
         with guard_directory(d):
             return sorted(p.stem for p in d.glob("*.json") if _is_public_file(p, ".json"))
+
+
+def select_sync_targets(catalog: list[dict], resolver: AliasResolver, chars: Sequence[str] | None,
+                        *, exact_char: bool = False) -> list[dict]:
+    """手动单人更新已由目录核名，子进程不再模糊匹配。普通同步保留原有别名和前缀。"""
+    if exact_char:
+        if not chars or len(chars) != 1 or not normalize_key(chars[0]):
+            raise ValueError("单人同步必须使用一个完整角色名")
+        name = chars[0]
+        matches = [row for row in catalog if normalize_key(row.get("name", "")) == normalize_key(name)]
+        if len(matches) != 1 or matches[0].get("name") != name:
+            raise ValueError("当前目录无法唯一确认目标角色，已取消单人同步")
+        return matches
+    if not chars:
+        return catalog
+    names = [str(row["name"]) for row in catalog if row.get("name")]
+    matched: set[str] = set()
+    for raw in chars:
+        if not raw or not raw.strip():
+            continue
+        result = resolver.match_candidates(raw, names, allow_prefix=True, allow_substring=False)
+        if result.canonical:
+            matched.add(normalize_key(result.canonical))
+        else:
+            matched.add(normalize_key(raw))
+            matched.add(normalize_key(resolver.resolve_name(raw)))
+    return [row for row in catalog if normalize_key(row.get("name", "")) in matched]
 
 
 class MultiGameAliasResolver:
@@ -514,40 +575,24 @@ class MultiGameAliasResolver:
         candidates = list(enabled_games) if enabled_games is not None else list(self._resolvers.keys())
         exact_hits: list[tuple[str, str, Path]] = []
         fuzzy_hits: list[tuple[str, str, Path]] = []
+        exact_amb: dict[str, list[str]] = {}
         ambiguous_by_game: dict[str, list[str]] = {}
 
         for gid in candidates:
-            canonical, exact_path, amb1 = self.resolve_card_match(
-                gid,
-                raw_name,
-                paths,
-                include_json=include_json,
-                allow_prefix=False,
-                allow_substring=False,
+            gp = paths.for_game(gid)
+            canonical, path, ambiguous, tier = self.get_resolver(gid)._resolve_in_dir(
+                raw_name, gp.cards_dir, ".png",
+                fallback_chars_dir=gp.chars_dir if include_json else None,
+                allow_prefix=allow_prefix, allow_substring=allow_substring,
             )
-            if exact_path is not None:
-                exact_hits.append((gid, canonical, exact_path))
-                continue
-            if amb1:
-                ambiguous_by_game[gid] = amb1
-                continue
+            exact = tier in ("L1", "L2")
+            if path is not None:
+                (exact_hits if exact else fuzzy_hits).append((gid, canonical, path))
+            elif ambiguous:
+                (exact_amb if exact else ambiguous_by_game)[gid] = ambiguous
 
-            if allow_prefix or allow_substring:
-                f_canon, f_path, f_amb = self.resolve_card_match(
-                    gid,
-                    raw_name,
-                    paths,
-                    include_json=include_json,
-                    allow_prefix=allow_prefix,
-                    allow_substring=allow_substring,
-                )
-                if f_path is not None:
-                    fuzzy_hits.append((gid, f_canon, f_path))
-                elif f_amb:
-                    ambiguous_by_game[gid] = f_amb
-
-        if exact_hits:
-            return exact_hits, {}
+        if exact_hits or exact_amb:
+            return exact_hits, exact_amb
         return fuzzy_hits, ambiguous_by_game
 
     def resolve_any_game(
@@ -560,11 +605,11 @@ class MultiGameAliasResolver:
         allow_substring: bool = False,
     ) -> list[tuple[str, str, Path]]:
         """在多个游戏作用域内搜索匹配卡片，返回 [(game_id, canonical_name, card_path)]。"""
-        hits, _ = self.resolve_any_game_detailed(
+        hits, ambiguous = self.resolve_any_game_detailed(
             raw_name,
             runtime_paths,
             enabled_games=enabled_games,
             allow_prefix=allow_prefix,
             allow_substring=allow_substring,
         )
-        return hits
+        return [] if ambiguous else hits

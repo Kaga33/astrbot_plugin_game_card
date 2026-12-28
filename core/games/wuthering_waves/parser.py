@@ -13,6 +13,7 @@ from html import unescape
 from pathlib import Path
 from typing import Any
 
+from ...material_steps import WW_SKILLS, attach_steps, counts
 from ...sync_result import read_local_profile
 from ...aliases import normalize_key
 from ...dict_cache import (
@@ -571,11 +572,86 @@ def parse_materials_from_html(html: str) -> list[dict[str, Any]]:
         flags=re.S,
     )
     plain = clean_html_text(marked)
-    pattern = re.compile(r"@@IMG:([^\s@]+)@@\s*([^\s@xX×\*]+)\s*[xX×\*]\s*(\d+)")
+    # 不截取小数、带单位的缩写或含分隔符数字的整数前缀。
+    pattern = re.compile(r"@@IMG:([^\s@]+)@@\s*([^\s@xX×\*]+)\s*[xX×\*]\s*([1-9][0-9]{0,11})(?=\s|$)")
     items = []
     for img_url, raw_name, count_str in pattern.findall(plain):
         items.append({"name": raw_name.strip(), "count": int(count_str), "icon_url": img_url})
     return items
+
+
+def _material_row(html: str) -> dict[str, int]:
+    parsed = parse_materials_from_html(html)
+    if len(parsed) != len(re.findall(r"<img\b", html, re.I)):
+        return {}
+    return counts(parsed)
+
+
+def _ascension_steps(tabs: list[dict]) -> dict:
+    """按明确的突破阶数与等级上限定位，不依赖标签页顺序。"""
+    by_stage = {}
+    levels = (20, 40, 50, 60, 70, 80, 90)
+    labels = [n + "阶突破" for n in "一二三四五六"]
+    for tab in tabs:
+        label = tab.get("title")
+        if label not in labels or label in by_stage:
+            return {}
+        i = labels.index(label)
+        html = tab.get("content") or ""
+        text = re.sub(r"\s+", "", clean_html_text(html))
+        if not text.startswith(f"所需等级{levels[i]}等级上限{levels[i+1]}突破素材"):
+            return {}
+        row = _material_row(html)
+        if not row or "贝币" not in row:
+            return {}
+        by_stage[label] = row
+    return {"突破": [by_stage[k] for k in labels]} if len(by_stage) == 6 else {}
+
+
+def _skill_steps(tabs: list[dict]) -> dict:
+    """等级表和分支消耗分开保留。识别不出九个连续等级时仅使用旧版总量。"""
+    result, branches = {}, {}
+    for tab in tabs:
+        title = tab.get("title")
+        if title not in WW_SKILLS or title in result:
+            return {}
+        html = tab.get("content") or ""
+        rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", html, re.S)
+        if len(rows) < 3 or not clean_html_text(html).startswith("分支强化材料消耗"):
+            return {}
+        headers, cells = [re.findall(r"<td\b[^>]*>(.*?)</td>", tr, re.S) for tr in rows[-2:]]
+        if ([clean_html_text(c).upper() for c in headers] != [f"LV.{n}" for n in range(2, 11)]
+                or len(cells) != 9 or clean_html_text(rows[-3]) != "等级"):
+            return {}
+        result[title] = [_material_row(cell) for cell in cells]
+        if any("贝币" not in row for row in result[title]):
+            return {}
+        branch = "".join(rows[:-3])
+        items = parse_materials_from_html(branch)
+        if not items or len(items) != len(re.findall(r"<img\b", branch, re.I)):
+            return {}
+        for entry in items:
+            name = entry["name"]
+            branches[name] = branches.get(name, 0) + entry["count"]
+    return {**result, "分支": [branches]} if len(result) == len(WW_SKILLS) else {}
+
+
+def _material_tables(tabs: list[dict], *, skill: bool) -> tuple[list[dict], dict]:
+    """分阶表缺少页签或含无法识别的材料时，不把剩余各行的和当作满级消耗。"""
+    if not tabs or not all(isinstance(t, dict) and isinstance(t.get("content"), str) for t in tabs):
+        return [], {}
+    steps = _skill_steps(tabs) if skill else _ascension_steps(tabs)
+    labels = WW_SKILLS if skill else tuple(n + "阶突破" for n in "一二三四五六")
+    if not steps and any(t.get("title") in labels for t in tabs):
+        return [], {}
+    items = []
+    for tab in tabs:
+        html = tab["content"]
+        parsed = parse_materials_from_html(html)
+        if not parsed or len(parsed) != len(re.findall(r"<img\b", html, re.I)):
+            return [], {}
+        items.extend(parsed)
+    return items, steps
 
 
 def aggregate_materials(
@@ -1210,15 +1286,11 @@ def parse_character_bundle(
 
     # 7. Materials
     asc_cp = find_component(detail_entry, title="角色突破材料") or {}
-    raw_asc = []
-    for tab in asc_cp.get("tabs") or []:
-        raw_asc.extend(parse_materials_from_html(tab.get("content") or ""))
+    raw_asc, asc_steps = _material_tables(asc_cp.get("tabs") or [], skill=False)
     ascension_90 = aggregate_materials(context, raw_asc, runtime_paths=paths)
 
     skill_mat_cp = find_component(detail_entry, title="技能突破材料") or {}
-    raw_skill_mats = []
-    for tab in skill_mat_cp.get("tabs") or []:
-        raw_skill_mats.extend(parse_materials_from_html(tab.get("content") or ""))
+    raw_skill_mats, skill_steps = _material_tables(skill_mat_cp.get("tabs") or [], skill=True)
     skill_upgrade = aggregate_materials(context, raw_skill_mats, runtime_paths=paths)
 
     char_json = {
@@ -1290,6 +1362,10 @@ def parse_character_bundle(
         },
     }
 
+    attach_steps("wuthering_waves", char_json["materials"], {
+        "ascension_90": asc_steps,
+        "skill_upgrade": skill_steps,
+    })
     if partial_echoes:
         char_json["meta"]["ww_echoes_partial"] = True
     char_json["meta"]["guide_pending"] = has_profile_gaps(char_json)

@@ -16,6 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .aliases import safe_filename
+from .material_steps import verified_groups
 from .legacy_guides import replaces_default_order
 from .storage import atomic_write_text, durable_write_text
 from .quality import evaluate_card_quality, has_profile_mismatch, nte_guide_gaps
@@ -347,6 +348,8 @@ def card_regressions(
     if gid == "nte" and old_meta.get("cn_guide"):
         for key in sorted(_nte_complete_icons(old_json) - _nte_complete_icons(new_json)):
             reasons.append(f"coverage_lost:icons:{key}")
+    for group in sorted(verified_groups(gid, old_json).keys() - verified_groups(gid, new_json).keys()):
+        reasons.append(f"coverage_lost:material_steps:{group}")
     old_rev, new_rev = old_meta.get("catalog_update_at"), new_meta.get("catalog_update_at")
     compare_counts = not (old_rev and new_rev and old_rev != new_rev)
     old_coverage = _profile_coverage(old_json, compare_counts=compare_counts)
