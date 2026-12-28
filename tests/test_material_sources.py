@@ -11,8 +11,10 @@ from core.games.nte.profile import parse_profile
 from core.games.nte.station import parse_station_profile
 from core.games.wuthering_waves import parser as ww
 from core.games.zzz import sources as zzz
+from core.inventory import ready_amounts
+from core.material_export import plan_payload
 from core.material_steps import WW_SKILLS, attach_steps, verified_groups
-from core.materials import MaterialError, build_plan, parse_query
+from core.materials import CombinedQuery, MaterialError, build_plan, parse_query
 from tests.test_endfield_profile import CID, _costs, _page as cep_page
 from tests.test_nte_domestic import _station
 from tests.test_nte_profile import _fixture
@@ -140,15 +142,25 @@ class MaterialSources(unittest.TestCase):
             "知更鸟", _module("晋升", "ascension", rows), _module("代理人技能", "agent_talent", talents),
         ))
 
+    def _zzz_card(self, data):
+        card, _ = zzz.assemble_zzz_character(
+            {"name": "知更鸟", "rarity_grade": "S", "element": "以太", "specialty": "防护"},
+            data, {}, {}, {}, zzz.load_i18n_terms(),
+        )
+        return card
+
     def test_zzz_uses_promotion_keys_and_counts_active_only_once(self):
         rows = [{"key": str(i * 10), "materials": [
             {"name": "丁尼", "amount": i * 1000}, {"name": "认证章", "amount": i},
         ]} for i in range(1, 6)]
         data = self._zzz(rows[::-1] + [{"key": "60", "materials": []}])
-        card, _ = zzz.assemble_zzz_character(
-            {"name": "知更鸟", "rarity_grade": "S", "element": "以太", "specialty": "防护"},
-            data, {}, {}, {}, zzz.load_i18n_terms(),
-        )
+        card = self._zzz_card(data)
+        q = parse_query("zzz 知更鸟 晋升", discover_adapters())
+        full = {"丁尼": 15000, "认证章": 15}
+        plan = build_plan(q, "绝区零", [card], full)
+        self.assertEqual(plan.ready, 2)
+        self.assertEqual(ready_amounts("本页", plan.rows), full)
+        self.assertFalse(plan.warnings)
         self.assertEqual(_costs_for(card, "晋升 2-4"), {"丁尼": 7000, "认证章": 7})
         self.assertEqual(_costs_for(card, "核心技"), {"丁尼": 405000})
         self.assertEqual(_costs_for(card, "主动技能"), {"丁尼": 1500000})
@@ -164,18 +176,65 @@ class MaterialSources(unittest.TestCase):
         self.assertFalse(data["ascension_steps"])
 
     def test_single_level_zzz_summary_can_be_displayed_but_not_confirmed_ready(self):
-        data = self._zzz([{"key": "50", "materials": [{"name": "丁尼", "amount": 400000}]}])
-        card, _ = zzz.assemble_zzz_character(
-            {"name": "知更鸟", "rarity_grade": "S", "element": "以太", "specialty": "防护"},
-            data, {}, {}, {}, zzz.load_i18n_terms(),
-        )
-        self.assertNotIn("hoyowiki_materials_partial", card["meta"])
-        self.assertTrue(card["meta"]["hoyowiki_ascension_unverified"])
         q = parse_query("zzz 知更鸟 晋升", discover_adapters())
-        result = build_plan(q, "绝区零", [card], {"丁尼": 900000})
-        self.assertEqual(result.items[0].balance, "待核")
-        self.assertEqual(result.ready, 0)
-        self.assertEqual(_costs_for(card, "主动技能"), {"丁尼": 1500000})
+        for stage in ({"key": "50"}, {"key": "60"}, {}):
+            with self.subTest(stage=stage):
+                data = self._zzz([{**stage, "materials": [{"name": "丁尼", "amount": 400000}]}])
+                card = self._zzz_card(data)
+                self.assertNotIn("hoyowiki_materials_partial", card["meta"])
+                self.assertTrue(card["meta"]["hoyowiki_ascension_unverified"])
+                result = build_plan(q, "绝区零", [card], {"丁尼": 900000})
+                self.assertEqual(result.items[0].balance, "待核")
+                self.assertEqual(result.ready, 0)
+                with self.assertRaises(MaterialError):
+                    ready_amounts("本页", result.rows)
+                self.assertEqual(_costs_for(card, "主动技能"), {"丁尼": 1500000})
+
+    def test_zzz_schema_three_upgrade_never_confirms_unproven_promotion_totals(self):
+        # v2.7.2 同一份单阶资料的落盘结构。schema 3 尚未保存晋升阶段或未核实标记。
+        old = {
+            "meta": {"game_id": "zzz", "schema_version": 3, "zzz_guide_version": 1,
+                     "profile_name": "知更鸟", "hoyowiki_id": "1229"},
+            "character": {"name": "知更鸟", "specialty": "防护"},
+            "materials": {
+                "ascension_60": [{"name": "丁尼", "count": 400000, "rarity": 0, "icon_local": ""}],
+                "skill_upgrade": [{"name": "丁尼", "count": 1905000, "rarity": 0, "icon_local": ""}],
+            },
+        }
+        q = parse_query("zzz 知更鸟 晋升", discover_adapters())
+        stock = {"丁尼": 900000}
+        plan = build_plan(q, "绝区零", [old], stock)
+        self.assertEqual(plan_payload(plan)["items"][0]["need"], 400000)
+        self.assertTrue(plan_payload(plan)["items"][0]["partial"])
+        for target in (q, parse_query("zzz 知更鸟 晋升 缺口", discover_adapters()),
+                       CombinedQuery((("主队", q), ("副队", q)), deficit=True)):
+            with self.subTest(target=target):
+                result = build_plan(target, "绝区零", [old], stock)
+                self.assertEqual(result.ready, 0)
+                self.assertEqual(len(result.rows), 1)
+                self.assertEqual(result.rows[0].amount_text, "≥400,000")
+                self.assertEqual(result.rows[0].balance, "待核")
+                with self.assertRaises(MaterialError):
+                    ready_amounts("本页", result.rows)
+        with self.assertRaisesRegex(MaterialError, "不能拆分"):
+            _costs_for(old, "晋升 0-1")
+        skills = parse_query("zzz 知更鸟 技能", discover_adapters())
+        self.assertFalse(build_plan(skills, "绝区零", [old]).warnings)
+
+    def test_zzz_totals_rechecked_after_manual_changes(self):
+        rows = [{"key": str(i * 10), "materials": [
+            {"name": "丁尼", "amount": i * 1000}, {"name": "认证章", "amount": i},
+        ]} for i in range(1, 6)]
+        card = self._zzz_card(self._zzz(rows))
+        self.assertNotIn("hoyowiki_ascension_unverified", card["meta"])
+        q = parse_query("zzz 知更鸟 晋升", discover_adapters())
+        for bad in (None, rows[:1], [{"丁尼": 3000, "认证章": 1}] * 5):
+            with self.subTest(steps=bad):
+                card["materials"]["steps"]["ascension_60"]["晋升"] = bad
+                result = build_plan(q, "绝区零", [card], {"丁尼": 15000, "认证章": 15})
+                self.assertTrue(all(r.partial for r in result.rows))
+                self.assertEqual(result.ready, 0)
+                self.assertEqual(_costs_for(card, "核心技"), {"丁尼": 405000})
 
     def test_manual_override_or_malformed_detail_blocks_only_affected_group(self):
         card = _card("nte", "妮夏", parse_station_profile(_station(), "妮夏")["materials"])

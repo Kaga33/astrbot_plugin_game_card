@@ -1080,7 +1080,6 @@ def _merge_bilingual_materials(zh: dict[str, Any], en: dict[str, Any]) -> None:
         zh["ascension_steps"] = []
     else:
         zh["ascension_steps"] = zh_stages or en_stages or []
-    zh["has_ascension_levels"] = bool(zh.get("has_ascension_levels") or en.get("has_ascension_levels"))
     zh["incomplete_material_groups"] = partial
     zh["ascension_materials"] = _sort_material_list(ascension)
     zh["skill_materials"] = _combine_skill_materials(zh["skill_material_groups"])
@@ -1321,7 +1320,6 @@ def parse_hoyowiki_agent_detail(
         "material_data_present": material_data_present,
         "incomplete_material_groups": incomplete,
         "ascension_materials": _sort_material_list(ascension_bucket),
-        "has_ascension_levels": bool(stages.keys() & set(required_stages)),
         "ascension_steps": [stages[key] for key in required_stages]
         if (stages.keys() == set(required_stages) and "ascension" not in incomplete
             and all("丁尼" in row and len(row) >= 2 for row in stages.values())) else [],
@@ -2829,9 +2827,8 @@ def assemble_zzz_character(
             "主动技能": [counts(list((groups.get("active") or {}).values()))],
         }
     attach_steps("zzz", card_json["materials"], steps)
-    # 有的页面只列一个等级和汇总量。保留原有补抓条件，但库存不能据此宣称已备齐。
-    if (asc_mats and hoyo_detail.get("has_ascension_levels")
-            and "ascension_60" not in card_json["materials"].get("steps", {})):
+    # 只有 60 级面板或没有等级标签的单行同样缺少五阶证据。保留原有补抓条件。
+    if asc_mats and "ascension_60" not in card_json["materials"].get("steps", {}):
         card_json["meta"]["hoyowiki_ascension_unverified"] = True
 
     if hoyo_detail.get("unnumbered_mindscapes") or (hoyo_detail.get("mindscapes") and not raw_ms):

@@ -13,6 +13,7 @@ from core.atlas import PAGE_SIZE, AtlasIndex, AtlasQuery, catalog_rows
 from core.atlas_view import _avatar, _online_avatar, _thumbnail, atlas_html
 from core.choices import Choice, Menu, Menus
 from core.paths import GAME_ICONS_DIR
+from core.storage import atomic_write_text
 from core.sync_result import SyncSnapshot
 from tests.test_phase4_scheduler import _FakeContext, _restore_modules
 from tests.test_phase7_reliability import _load_main_module, _StopTrackingEvent
@@ -22,8 +23,7 @@ def profile(paths, gid, name, **attrs):
     gp = paths.for_game(gid)
     gp.ensure_dirs()
     path = gp.chars_dir / f"{name}.json"
-    path.write_text(json.dumps({"character": {"name": name, **attrs}, "meta": {"game_id": gid}}),
-                    encoding="utf-8")
+    atomic_write_text(path, json.dumps({"character": {"name": name, **attrs}, "meta": {"game_id": gid}}))
     return path
 
 

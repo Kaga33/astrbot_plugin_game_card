@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 from .aliases import MultiGameAliasResolver, normalize_key
+from .card_transaction import card_guard
 from .choices import CHOICE_TTL, Choice, Menu, Menus, Scope
 from .inventory import (
     InventoryStore,
@@ -78,19 +80,37 @@ class MaterialService:
         if any(normalize_key(name) in previews for name in query.names):
             raise MaterialError("清单含预告角色，请在开放后重新查询。")
 
-    async def _validate(self, scope: Scope, sheet: MaterialMenu) -> None:
+    def _check_sources(self, scope: Scope, sheet: MaterialMenu) -> None:
         if isinstance(sheet.query, CombinedQuery):
-            sources = await asyncio.to_thread(self.plans.get_many, scope, sheet.query.titles)
+            sources = self.plans.get_many(scope, sheet.query.titles)
             if sources != sheet.query.sources:
                 raise MaterialError("参与合算的计划已更新，请重新合算。")
         elif sheet.saved_name:
-            current = await asyncio.to_thread(self.plans.get, scope, sheet.saved_name)
+            current = self.plans.get(scope, sheet.saved_name)
             if current != (sheet.original or sheet.query.target()):
                 raise MaterialError("计划目标已更新，请重新打开计划。")
         adapter = self.adapters[sheet.query.game_id]
-        if not await asyncio.to_thread(sheet.current, adapter, self.paths):
+        if not sheet.current(adapter, self.paths):
+            self._check_preview(sheet.query)
             raise MaterialError(_CHANGED)
+
+    async def _validate(self, scope: Scope, sheet: MaterialMenu) -> None:
+        await asyncio.to_thread(self._check_sources, scope, sheet)
         self._check_preview(sheet.query)
+
+    @contextmanager
+    def _write_guard(self, scope: Scope, menu: Menu) -> Iterator[None]:
+        """库存锁内按计划、档案的顺序复查并保护来源，直到本次库存提交结束。"""
+        sheet = menu.materials
+        if not sheet:
+            raise MaterialError(_EXPIRED)
+        saved = sheet.saved_name or isinstance(sheet.query, CombinedQuery)
+        with (self.plans.locked() if saved else nullcontext()), card_guard(self.paths.for_game(sheet.query.game_id)):
+            self._check_sources(scope, sheet)
+            self._check_preview(sheet.query)
+            if self.menus.get(scope) is not menu:
+                raise MaterialError(_CHANGED)
+            yield
 
     async def _manage_plans(self, scope: Scope, action: str, args: str) -> str:
         if not all(scope):
@@ -184,17 +204,15 @@ class MaterialService:
                     raise MaterialError(_CHANGED)
                 return replace(row, held=stock.get(gid, {}).get(key, 0)).detail_text(self.labels[gid])
             updates = ready_amounts(args, sheet.rows) if action == "备齐" else parse_updates(args, sheet.names)
-            await self._validate(scope, sheet)
-            if self.menus.get(scope) is not menu:
-                raise MaterialError(_CHANGED)
+            guard = self._write_guard(scope, menu)
             if action == "备齐":
-                changes = await asyncio.to_thread(self.inventory.mark_ready, scope, gid, updates)
+                changes = await asyncio.to_thread(self.inventory.mark_ready, scope, gid, updates, guard=guard)
                 if not changes:
                     return "库存已满足所选用量，本次未修改。发送 /card 缺口 重新查看。"
                 values = "、".join(f"{name} {before:,}→{after:,}" for name, (before, after) in changes.items())
                 return (f"《{self.labels[gid]}》已按需求登记 {len(changes)} 种材料。{values}\n"
                         "原有更高库存已保留。发送 /card 缺口 重新查看。")
-            changed = await asyncio.to_thread(self.inventory.set_amounts, scope, gid, updates)
+            changed = await asyncio.to_thread(self.inventory.set_amounts, scope, gid, updates, guard=guard)
             values = "、".join(f"{k}={v:,}" for k, v in updates.items())
             return (f"《{self.labels[gid]}》已更新 {changed} 种库存。{values}\n"
                     "发送 /card 缺口 查看还缺哪些，或 /card 清单 查看全部。")

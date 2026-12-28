@@ -16,7 +16,6 @@ from .materials import (
     select,
 )
 from .paths import RuntimePaths
-from .storage import file_lock
 from .user_records import UserRecords
 
 MAX_PLANS = 10
@@ -142,7 +141,7 @@ class PlanStore(UserRecords[Plans]):
         except (ValueError, TypeError) as exc:
             raise MaterialError("养成目标无效，未保存。") from exc
         path = self._path(scope)
-        with file_lock(self.folder / ".lock"):
+        with self.locked():
             plans = self._read(path)
             previous = _find(plans, name)
             if expected is not None and previous != expected:
@@ -164,7 +163,7 @@ class PlanStore(UserRecords[Plans]):
         check_title(name)
         path = self._path(scope)
         if path.exists():
-            with file_lock(self.folder / ".lock"):
+            with self.locked():
                 plans = self._read(path)
                 target = _find(plans, name)
                 if target:

@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 
 from .choices import Scope
 from .material_steps import Amounts, valid_count, valid_label
 from .materials import Material, MaterialError
 from .paths import RuntimePaths, checked_game_id
-from .storage import file_lock
 from .user_records import UserRecords
 
 Inventory = dict[str, Amounts]
@@ -27,15 +27,17 @@ class InventoryStore(UserRecords[Inventory]):
     def __init__(self, paths: RuntimePaths):
         super().__init__(paths.data_dir / "inventories", "材料库存", _decode, MaterialError)
 
-    def set_amounts(self, scope: Scope, game: str, amounts: Amounts) -> int:
-        return len(self._update(scope, game, amounts, minimum=False))
+    def set_amounts(self, scope: Scope, game: str, amounts: Amounts, *,
+                    guard: AbstractContextManager[None] | None = None) -> int:
+        return len(self._update(scope, game, amounts, minimum=False, guard=guard))
 
-    def mark_ready(self, scope: Scope, game: str, amounts: Amounts) -> dict[str, tuple[int, int]]:
+    def mark_ready(self, scope: Scope, game: str, amounts: Amounts, *,
+                   guard: AbstractContextManager[None] | None = None) -> dict[str, tuple[int, int]]:
         """只补到用户确认的用量。在写锁内复查最新持有量，保留超出的部分。"""
-        return self._update(scope, game, amounts, minimum=True)
+        return self._update(scope, game, amounts, minimum=True, guard=guard)
 
     def _update(self, scope: Scope, game: str, amounts: Amounts, *,
-                minimum: bool) -> dict[str, tuple[int, int]]:
+                minimum: bool, guard: AbstractContextManager[None] | None) -> dict[str, tuple[int, int]]:
         checked_game_id(game)
         if not amounts or not all(
             valid_label(name) and (valid_count(n) or (not minimum and type(n) is int and n == 0))
@@ -43,7 +45,7 @@ class InventoryStore(UserRecords[Inventory]):
         ):
             raise MaterialError("库存数据无效，本次未修改。")
         path = self._path(scope)
-        with file_lock(self.folder / ".lock"):
+        with self.locked():
             data = self._read(path)
             current = data.setdefault(game, {})
             changed = {}
@@ -56,10 +58,11 @@ class InventoryStore(UserRecords[Inventory]):
                     current[name] = n
                 else:
                     current.pop(name)
-            if changed:
-                if not current:
-                    data.pop(game)
-                self._save(path, data)
+            with guard if guard is not None else nullcontext():
+                if changed:
+                    if not current:
+                        data.pop(game)
+                    self._save(path, data)
             return changed
 
 
