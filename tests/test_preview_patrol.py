@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 from core import CatalogEntry, PushStateStore, RuntimePaths, SubscriptionStore, UpdateScheduler, get_adapter
+from tests.card_fixture import publish_card
 from tests.test_phase4_scheduler import _FakeAdapter
 
 
@@ -41,8 +42,7 @@ class TestPreviewPatrol(unittest.TestCase):
             rev = next(e.update_at for e in self.game.catalog if e.name == name)
             card = {"character": {"name": name}, "meta": {"catalog_update_at": rev,
                     "fetched_at": str(len(self.calls)), "guide_pending": self.pending}}
-            (gp.chars_dir / f"{name}.json").write_text(json.dumps(card), encoding="utf-8")
-            (gp.cards_dir / f"{name}.png").write_bytes(b"fixture")
+            publish_card(gp, name, card)
         return {"returncode": 0}
 
     def cycle(self, day, *entries):

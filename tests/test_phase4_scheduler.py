@@ -27,6 +27,7 @@ from core import (
 )
 from core.aliases import safe_filename
 from core.paths import ROOT_DIR
+from tests.card_fixture import publish_card
 
 
 class _FakeAdapter:
@@ -375,10 +376,7 @@ class TestPhase4Scheduler(unittest.TestCase):
                             "op_class": "突击",
                         }
                     }
-                    (gp.chars_dir / f"{sname}.json").write_text(
-                        json.dumps(char_payload, ensure_ascii=False), encoding="utf-8"
-                    )
-                    (gp.cards_dir / f"{sname}.png").write_bytes(b"PNG-DATA")
+                    publish_card(gp, sname, char_payload, b"PNG-DATA")
                 return {"updated": len(char_names)}
 
             t0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)

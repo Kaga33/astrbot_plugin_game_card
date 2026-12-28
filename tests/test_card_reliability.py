@@ -34,6 +34,7 @@ from core.scheduler import UpdateScheduler
 from core.storage import staging_file
 from core.subscriptions import PushStateStore, SubscriptionStore, parse_subscription_targets
 from core.sync_result import SyncSnapshot
+from tests.card_fixture import publish_card
 from core.syncer import main as legacy_main
 
 
@@ -58,8 +59,7 @@ class ReliabilityTests(unittest.TestCase):
         n = name or self.name
         data = {"meta": {"game_id": "zzz", "catalog_update_at": rev, "fetched_at": stamp},
                 "character": {"name": n, "element": "冰"}}
-        (self.gp.chars_dir / f"{n}.json").write_text(json.dumps(data), encoding="utf-8")
-        (self.gp.cards_dir / f"{n}.png").write_bytes(stamp.encode())
+        publish_card(self.gp, n, data, stamp.encode())
 
     def test_successful_exit_without_target_must_retry_even_after_offline_redraw(self):
         self.write_card("r1", "t1")

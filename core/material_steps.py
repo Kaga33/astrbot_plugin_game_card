@@ -166,8 +166,8 @@ def attach_steps(game_id: str, materials: dict, groups: dict[str, Steps]) -> Non
         materials.pop("steps", None)
 
 
-def incomplete_groups(game_id: str, data: dict) -> set[str]:
-    """绝区零旧档案未区分部分录入与完整清单，保留数值但不据此认定备齐。"""
+def _reported_gaps(game_id: str, data: dict) -> set[str]:
+    """先保留来源明确报告的缺项，不能用逐阶表覆盖双语冲突等已知问题。"""
     meta = data.get("meta") or {}
     keys = {group.key for group in GROUPS.get(game_id, ())}
     if not isinstance(meta, dict):
@@ -184,16 +184,27 @@ def incomplete_groups(game_id: str, data: dict) -> set[str]:
     return result
 
 
-def verified_groups(game_id: str, data: dict) -> dict[str, Steps]:
-    """覆盖文件或旧缓存可能修改了合计，使用前重新核对，部分资料不可做区间推算。"""
+def inspect_groups(game_id: str, data: dict) -> tuple[set[str], dict[str, Steps]]:
+    """同时复核整组完整性与可拆分区间，避免手工修改后沿用旧的核实状态。"""
     mats = data.get("materials")
     raw = mats.get("steps") if isinstance(mats, dict) else None
-    if not isinstance(raw, dict):
-        return {}
-    partial = incomplete_groups(game_id, data)
-    result = {}
-    for group in GROUPS.get(game_id, ()):
-        rows = checked_steps(group, mats.get(group.key), raw.get(group.key))
-        if rows and group.key not in partial:
-            result[group.key] = rows
-    return result
+    partial = _reported_gaps(game_id, data)
+    verified = {}
+    if isinstance(raw, dict):
+        for group in GROUPS.get(game_id, ()):
+            rows = checked_steps(group, mats.get(group.key), raw.get(group.key))
+            if rows and group.key not in partial:
+                verified[group.key] = rows
+    # v2.7.2 也写 schema 3。它把任意已录入的晋升行相加，没有独立的全量凭据。
+    # 未记录缺项不代表五阶齐全，保留已有数量作为下限，不影响独立的技能组。
+    if game_id == "zzz" and "ascension_60" not in verified:
+        partial.add("ascension_60")
+    return partial, verified
+
+
+def incomplete_groups(game_id: str, data: dict) -> set[str]:
+    return inspect_groups(game_id, data)[0]
+
+
+def verified_groups(game_id: str, data: dict) -> dict[str, Steps]:
+    return inspect_groups(game_id, data)[1]

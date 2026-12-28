@@ -1,6 +1,7 @@
 """短时选角。只接受明确的选择指令，不监听群内普通数字。"""
 from __future__ import annotations
 
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass
@@ -43,6 +44,8 @@ class Menus:
 
     def __init__(self, limit: int = 512):
         self._limit = limit
+        # 库存写入线程也需要复查当前页。只在内存映射操作期间持锁。
+        self._lock = threading.Lock()
         self._menus: OrderedDict[Scope, tuple[float, Menu]] = OrderedDict()
 
     def _expire(self, now: float) -> None:
@@ -52,21 +55,25 @@ class Menus:
     def put(self, scope: Scope, menu: Menu) -> None:
         if not all(scope):
             return
-        now = time.monotonic()
-        self._expire(now)
-        self._menus.pop(scope, None)
-        ttl = ATLAS_TTL if menu.atlas or menu.materials or menu.teams else CHOICE_TTL
-        self._menus[scope] = now + ttl, menu
-        if len(self._menus) > self._limit:
-            self._menus.popitem(last=False)
+        with self._lock:
+            now = time.monotonic()
+            self._expire(now)
+            self._menus.pop(scope, None)
+            ttl = ATLAS_TTL if menu.atlas or menu.materials or menu.teams else CHOICE_TTL
+            self._menus[scope] = now + ttl, menu
+            if len(self._menus) > self._limit:
+                self._menus.popitem(last=False)
 
     def get(self, scope: Scope) -> Menu | None:
-        self._expire(time.monotonic())
-        item = self._menus.get(scope)
-        return item[1] if item else None
+        with self._lock:
+            self._expire(time.monotonic())
+            item = self._menus.get(scope)
+            return item[1] if item else None
 
     def forget(self, scope: Scope) -> None:
-        self._menus.pop(scope, None)
+        with self._lock:
+            self._menus.pop(scope, None)
 
     def clear(self) -> None:
-        self._menus.clear()
+        with self._lock:
+            self._menus.clear()

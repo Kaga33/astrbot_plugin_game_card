@@ -18,7 +18,7 @@ from .material_steps import Amounts, valid_count, valid_label
 from .materials import Material, MaterialError
 from .paths import RuntimePaths, checked_game_id
 from .renderer import _file_revision
-from .storage import DurabilityError, file_lock
+from .storage import DurabilityError
 from .user_records import UserRecords
 
 Inventory = dict[str, Amounts]
@@ -110,10 +110,22 @@ class InventoryStore(UserRecords[Inventory]):
         self._event(self._event_key(scope, message_id), record=True)
 
     @contextmanager
+    def snapshot(self, scope: Scope) -> Iterator[Inventory]:
+        """与清单来源一起核对。未登记的用户只做存在性复查，不因查看清单创建记录。"""
+        path = self._path(scope)
+        if path.exists():
+            with self.locked():
+                yield self.read(scope)
+        else:
+            yield self.read(scope)
+            if path.exists():
+                raise MaterialError("库存已更新，请重新查询。")
+
+    @contextmanager
     def _mutation(self, scope: Scope, message_id: str) -> Iterator[tuple[Path, bytes]]:
         path = self._path(scope)
         key = self._event_key(scope, message_id)
-        with file_lock(self.folder / ".lock"):
+        with self.locked():
             now = time.monotonic()
             while self._last and next(iter(self._last.values())).expires <= now:
                 self._last.popitem(last=False)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Generic, TypeVar
@@ -56,11 +57,15 @@ class UserRecords(Generic[T]):
             sync_directory(path.parent)
             raise self._error(f"{self.label}损坏，原文件已备份。本次操作未执行，请联系管理员恢复。") from exc
 
+    def locked(self) -> AbstractContextManager[None]:
+        """同一线程可在锁内复查来源并提交关联记录。"""
+        return file_lock(self.folder / ".lock")
+
     def read(self, scope: Scope) -> T:
         path = self._path(scope)
         if not path.exists():
             return {}
-        with file_lock(self.folder / ".lock"):
+        with self.locked():
             return self._read(path)
 
     def _encode(self, current: T) -> dict:
@@ -81,9 +86,10 @@ class UserRecords(Generic[T]):
         path = self._path(scope)
         if game is not None:
             checked_game_id(game)
-        if not path.exists():
+        # 首次写入可能已持锁但还没有发布文件。清空须等待它完成后再判断。
+        if not self.folder.exists():
             return 0
-        with file_lock(self.folder / ".lock"):
+        with self.locked():
             data = self._read(path)
             if game is None:
                 count = sum(map(len, data.values()))

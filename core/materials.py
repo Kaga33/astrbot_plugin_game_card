@@ -17,16 +17,14 @@ from .material_steps import (
     Portion,
     Steps,
     distinct_portions,
-    incomplete_groups,
+    inspect_groups,
     portion_costs,
     valid_count,
     valid_label,
-    verified_groups,
 )
 from .paths import RuntimePaths, resolved_runtime_path
 from .quality import has_profile_mismatch
 from .registry import resolve_game_id
-from .renderer import _file_revision
 from .sync_result import SyncSnapshot
 
 if TYPE_CHECKING:
@@ -620,8 +618,7 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
         mats = card.get("materials")
         if not isinstance(mats, dict) or meta.get("hoyowiki_materials_pending"):
             raise MaterialError(f"「{owner}」暂无可确认的材料，未生成清单。请先查完整卡 /card {game} {owner}")
-        partial = incomplete_groups(query.game_id, card)
-        steps = verified_groups(query.game_id, card)
+        partial, steps = inspect_groups(query.game_id, card)
         gaps, has_rows = [], False
         groups = _group_requests(targets, owner)
         for group, requests in groups.items():
@@ -711,7 +708,7 @@ class MaterialMenu:
         with card_guard(gp):
             for name, snap in zip(self.query.names, self.snapshots, strict=True):
                 path = gp.chars_dir / (name + ".json")
-                if resolved_runtime_path(path) != path or _file_revision(path) != snap.json_revision:
+                if resolved_runtime_path(path) != path or not snap.matches_profile(path):
                     return False
         return all(adapter.allows_card_delivery(n, paths) for n in self.query.names)
 

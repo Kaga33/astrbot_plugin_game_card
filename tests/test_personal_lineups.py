@@ -13,6 +13,7 @@ from core.atlas import AtlasIndex, catalog_rows
 from core.lineup_view import lineup_html, render_lineups
 from core.lineups import Lineup, lineups_from_guide, plan
 from core.roster import RosterError, RosterStore
+from core.storage import atomic_write_text
 from tests.test_atlas import profile
 from tests.test_phase4_scheduler import _FakeContext, _restore_modules
 from tests.test_phase7_reliability import _load_main_module, _StopTrackingEvent
@@ -146,7 +147,7 @@ class LineupRules(unittest.TestCase):
             with patch.object(game, "allows_card_delivery", side_effect=lambda n, p: n != "佩丽卡"):
                 self.assertEqual(index.lineups()[0], [])
             data["character"]["name"] = "不符"
-            path.write_text(json.dumps(data))
+            atomic_write_text(path, json.dumps(data))
             self.assertFalse(index.lineups()[0])
             self.assertFalse(index.lineups("小刻")[0])
 

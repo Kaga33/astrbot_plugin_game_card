@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import asyncio
 import re
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 from .aliases import MultiGameAliasResolver, normalize_key
+from .card_transaction import card_guard
 from .choices import CHOICE_TTL, Choice, Menu, Menus, Scope
 from .inventory import (
     Changes,
@@ -93,19 +95,53 @@ class MaterialService:
         if any(normalize_key(name) in previews for name in query.names):
             raise MaterialError("清单含预告角色，请在开放后重新查询。")
 
-    async def _validate(self, scope: Scope, sheet: MaterialMenu) -> None:
+    def _check_sources(self, scope: Scope, sheet: MaterialMenu) -> None:
         if isinstance(sheet.query, CombinedQuery):
-            sources = await asyncio.to_thread(self.plans.get_many, scope, sheet.query.titles)
+            sources = self.plans.get_many(scope, sheet.query.titles)
             if sources != sheet.query.sources:
                 raise MaterialError("参与合算的计划已更新，请重新合算。")
         elif sheet.saved_name:
-            current = await asyncio.to_thread(self.plans.get, scope, sheet.saved_name)
+            current = self.plans.get(scope, sheet.saved_name)
             if current != (sheet.original or sheet.query.target()):
                 raise MaterialError("计划目标已更新，请重新打开计划。")
         adapter = self.adapters[sheet.query.game_id]
-        if not await asyncio.to_thread(sheet.current, adapter, self.paths):
+        if not sheet.current(adapter, self.paths):
+            self._check_preview(sheet.query)
             raise MaterialError(_CHANGED)
+
+    async def _validate(self, scope: Scope, sheet: MaterialMenu) -> None:
+        await asyncio.to_thread(self._check_sources, scope, sheet)
         self._check_preview(sheet.query)
+
+    @contextmanager
+    def _source_guard(self, scope: Scope, sheet: MaterialMenu) -> Iterator[None]:
+        """写入或回读库存后，按计划、档案的顺序核对同一份来源。"""
+        saved = sheet.saved_name or isinstance(sheet.query, CombinedQuery)
+        with (self.plans.locked() if saved else nullcontext()), card_guard(self.paths.for_game(sheet.query.game_id)):
+            self._check_sources(scope, sheet)
+            self._check_preview(sheet.query)
+            yield
+
+    @contextmanager
+    def _write_guard(self, scope: Scope, menu: Menu) -> Iterator[None]:
+        if not menu.materials:
+            raise MaterialError(_EXPIRED)
+        with self._source_guard(scope, menu.materials):
+            if self.menus.get(scope) is not menu:
+                raise MaterialError(_CHANGED)
+            yield
+
+    async def _final_stock(self, scope: Scope, sheet: MaterialMenu, menu: Menu) -> dict[str, int]:
+        def checked():
+            with self.inventory.snapshot(scope) as data, self._source_guard(scope, sheet):
+                return data.get(sheet.query.game_id, {})
+
+        stock = await asyncio.to_thread(checked)
+        # 等待库存和档案期间，事件循环也可能更新预告或切换本页编号。
+        self._check_preview(sheet.query)
+        if self.menus.get(scope) is not menu:
+            raise MaterialError(_CHANGED)
+        return stock
 
     async def _manage_plans(self, scope: Scope, action: str, args: str) -> str:
         if not all(scope):
@@ -203,24 +239,22 @@ class MaterialService:
                     raise MaterialError("请指定当前材料页上的编号或完整材料名，例如 /card 明细 1。")
                 row = sheet.rows[sheet.names.index(key)]
                 await self._validate(scope, sheet)
-                stock = await asyncio.to_thread(self.inventory.read, scope)
-                if self.menus.get(scope) is not menu:
-                    raise MaterialError(_CHANGED)
-                detail = replace(row, held=stock.get(gid, {}).get(key, 0)).detail_text(self.labels[gid])
+                stock = await self._final_stock(scope, sheet, menu)
+                detail = replace(row, held=stock.get(key, 0)).detail_text(self.labels[gid])
                 if sheet.progress:
                     detail += "\n按进度页的累计需求核算，登记后发 /card 刷新 重算进度。"
                 return detail
             updates = ready_amounts(args, sheet.rows) if action == "备齐" else parse_updates(args, sheet.names)
-            await self._validate(scope, sheet)
-            if self.menus.get(scope) is not menu:
-                raise MaterialError(_CHANGED)
+            guard = self._write_guard(scope, menu)
             if action == "备齐":
-                changes = await asyncio.to_thread(self.inventory.mark_ready, scope, gid, updates, message_id=message_id)
+                changes = await asyncio.to_thread(self.inventory.mark_ready, scope, gid, updates,
+                                                  message_id=message_id, guard=guard)
                 if not changes:
                     return f"库存已满足所选用量，本次未修改。发送 {follow} 重新查看。"
                 return (f"《{self.labels[gid]}》已按需求登记 {len(changes)} 种材料。{_changes_text(changes)}\n"
                         f"原有更高库存已保留。发送 {follow} 重新查看。{_undo_hint(changes)}")
-            changes = await asyncio.to_thread(self.inventory.edit, scope, gid, updates, message_id=message_id)
+            changes = await asyncio.to_thread(self.inventory.edit, scope, gid, updates,
+                                              message_id=message_id, guard=guard)
             if any(isinstance(n, Delta) for n in updates.values()):
                 values = _changes_text(changes)
             else:
@@ -338,10 +372,7 @@ class MaterialService:
         await self._validate(scope, sheet)
         if team:
             await self.teams.validate(scope, team)
-        # 校验档案、计划和队伍都可能让出事件循环，最后再对照一次库存。
-        if (await asyncio.to_thread(self.inventory.read, scope)).get(gid, {}) != stock:
+        if await self._final_stock(scope, sheet, previous) != stock:
             raise MaterialError("库存已更新，请重新查询。")
-        if self.menus.get(scope) is not previous:
-            raise MaterialError(_CHANGED)
         self.menus.put(scope, Menu((), pages=plan.pages, materials=sheet))
         return image if image is not None else plan.text()
