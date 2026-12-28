@@ -3,7 +3,7 @@
   "name": "妮夏",
   "notice": "https://yh.wanmei.com/news/gamebroad/20261216/265608.html",
   "version": "1.6",
-  "checked": "2026-12-21",
+  "checked": "2026-12-28",
   "element": "魂",
   "arc_class": "固态",
   "grade": "S",
@@ -36,7 +36,7 @@
     {"tag": "治疗续航队", "members": ["妮夏", "达芙蒂尔", "黑羽", "伊洛伊"], "roles": ["主力输出", "副输出", "副输出", "治疗"], "note": "用伊洛伊替换早雾，保留暗属性队友和黯星联动，换取治疗与更稳定的站场时间。"}
   ],
   "benchmark": {
-    "version": "2.33",
+    "version": "3.29",
     "team": ["妮夏", "达芙蒂尔", "黑羽", "早雾"],
     "level": 80,
     "arc_rank": 1,
