@@ -21,7 +21,7 @@ from uuid import uuid4
 
 from jinja2 import Environment, FileSystemLoader, TemplateSyntaxError, meta, select_autoescape
 
-from .aliases import AliasResolver, _is_public_file, safe_filename
+from .aliases import AliasResolver, _is_public_file, safe_filename, select_sync_targets
 from .card_transaction import card_guard, game_for_directory, guard_directory, pending_card
 from .storage import durable_write_text as atomic_write_text, file_lock
 from .dict_cache import are_same_portrait_assets, should_preserve_existing_card, trim_portrait_file_if_needed
@@ -404,6 +404,23 @@ def _check_latest_data(jp: Path, data: dict[str, Any], game_id: str) -> None:
 
 
 @contextmanager
+def _preview_guard(gp: GameRuntimePaths | None, name: str, adapter=None) -> Iterator[None]:
+    """调用方已持卡片锁。仅在本地读写时复查预告，不跨渲染或联网持锁。"""
+    if gp and adapter is None:
+        from .registry import get_adapter
+        with suppress(KeyError):
+            adapter = get_adapter(gp.game_id)
+    if not gp or not getattr(adapter, "tracks_previews", False):
+        yield
+        return
+    from .preview_state import preview_lock
+    paths = RuntimePaths.from_data_dir(gp.root_data_dir)
+    with preview_lock(paths, gp.game_id):
+        adapter.check_card_delivery(name, paths)
+        yield
+
+
+@contextmanager
 def _offline_render(
     jp: Path, png: Path, game_id: str, template_hash: str | None,
 ) -> Iterator[tuple[dict[str, Any], Path]]:
@@ -423,7 +440,7 @@ def _offline_render(
     def guard():
         return card_guard(gp) if gp else file_lock(png.parent / ".commit.lock")
 
-    with guard():
+    with guard(), _preview_guard(gp, jp.stem):
         revision = (_file_revision(jp), _file_revision(png))
         data = json.loads(jp.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
@@ -441,7 +458,7 @@ def _offline_render(
         if template_hash and (data.get("meta") or {}).get("template_hash") != template_hash:
             data.setdefault("meta", {})["template_hash"] = template_hash
             texts[jp] = json.dumps(data, ensure_ascii=False, indent=2)
-        with guard():
+        with guard(), _preview_guard(gp, jp.stem):
             if revision != (_file_revision(jp), _file_revision(png)):
                 raise RuntimeError("渲染期间角色数据已更新，保留新版本")
             if target_game:
@@ -513,7 +530,7 @@ def render_and_commit_character(
         )
         if not tmp_png.stat().st_size:
             raise ValueError("渲染结果为空")
-        with card_guard(gp):
+        with card_guard(gp), _preview_guard(gp, json_path.stem, adapter):
             _check_latest_data(json_path, char_json, game_id)
             with pending_card(gp, png_target, tmp_png, {md_path: kb_md, json_path: serialized}):
                 os.replace(tmp_png, png_target)
@@ -611,6 +628,8 @@ def render_local_cards(
     template_name: str | None = None,
 ) -> dict[str, int]:
     """跳过网络爬取，离线重渲染本地已同步的角色卡片 PNG。"""
+    from .games.base import CardDeliveryHeld
+
     root_paths = get_runtime_paths(data_dir)
     game_paths = root_paths.for_game(game_id)
     game_paths.cards_dir.mkdir(parents=True, exist_ok=True)
@@ -622,14 +641,25 @@ def render_local_cards(
 
     with card_guard(game_paths):
         json_files = sorted(p for p in game_paths.chars_dir.glob("*.json") if _is_public_file(p, ".json"))
-    if char_names:
-        wanted = {safe_filename(resolver.resolve_name(c)) for c in char_names if c and c.strip()}
-        wanted |= {safe_filename(c) for c in char_names if c and c.strip()}
-        json_files = [p for p in json_files if p.stem in wanted]
-    if limit > 0:
-        json_files = json_files[:limit]
-
-    stats = {"total": len(json_files), "updated": 0, "skipped": 0, "failed": 0}
+    if getattr(adapter, "tracks_previews", False):
+        rows = [{"name": p.stem, "path": p} for p in json_files]
+        targets = select_sync_targets(rows, resolver, char_names)
+        try:
+            targets, stats = adapter.filter_sync_targets(
+                targets, root_paths, explicit=bool(char_names), limit=limit,
+            )
+        except CardDeliveryHeld as exc:
+            print(f"[SKIP] {exc}")
+            return {"total": 1, "updated": 0, "skipped": 0, "failed": 1}
+        json_files = [row["path"] for row in targets]
+    else:
+        if char_names:
+            wanted = {safe_filename(resolver.resolve_name(c)) for c in char_names if c and c.strip()}
+            wanted |= {safe_filename(c) for c in char_names if c and c.strip()}
+            json_files = [p for p in json_files if p.stem in wanted]
+        if limit > 0:
+            json_files = json_files[:limit]
+        stats = {"total": len(json_files), "updated": 0, "skipped": 0, "failed": 0}
     if not json_files:
         return stats
 
@@ -655,6 +685,9 @@ def render_local_cards(
                         )
                     print(f"[{idx}/{len(json_files)}] [RENDER] {jp.stem} -> {png_path.name} ({pw}x{ph})")
                     stats["updated"] += 1
+                except CardDeliveryHeld as exc:
+                    print(f"[{idx}/{len(json_files)}] [SKIP] {exc}")
+                    stats["failed" if char_names else "skipped"] += 1
                 except Exception as e:
                     print(f"[{idx}/{len(json_files)}] [ERROR] {jp.stem}: {e}")
                     stats["failed"] += 1

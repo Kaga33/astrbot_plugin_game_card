@@ -8,8 +8,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 
 from .aliases import MultiGameAliasResolver, normalize_key
-from .card_transaction import card_guard
 from .choices import CHOICE_TTL, Choice, Menu, Menus, Scope
+from .games.base import CardDeliveryHeld
 from .inventory import (
     Changes,
     Delta,
@@ -94,6 +94,12 @@ class MaterialService:
         previews = self.previews(query.game_id)
         if any(normalize_key(name) in previews for name in query.names):
             raise MaterialError("清单含预告角色，请在开放后重新查询。")
+        adapter = self.adapters[query.game_id]
+        if adapter.tracks_previews:
+            # 损坏修复时未核实的姓名不会出现在已知预告名单里，仍须逐人核对。
+            for name in query.names:
+                if hold := adapter.catalog_hold(name, self.paths):
+                    raise MaterialError(hold.message(name))
 
     def _check_sources(self, scope: Scope, sheet: MaterialMenu) -> None:
         if isinstance(sheet.query, CombinedQuery):
@@ -117,7 +123,11 @@ class MaterialService:
     def _source_guard(self, scope: Scope, sheet: MaterialMenu) -> Iterator[None]:
         """写入或回读库存后，按计划、档案的顺序核对同一份来源。"""
         saved = sheet.saved_name or isinstance(sheet.query, CombinedQuery)
-        with (self.plans.locked() if saved else nullcontext()), card_guard(self.paths.for_game(sheet.query.game_id)):
+        gid = sheet.query.game_id
+        with (
+            self.plans.locked() if saved else nullcontext(),
+            self.adapters[gid].delivery_guard(self.paths),
+        ):
             self._check_sources(scope, sheet)
             self._check_preview(sheet.query)
             yield
@@ -297,7 +307,7 @@ class MaterialService:
         if action in _INVENTORY:
             try:
                 return await self._inventory(scope, action, args, message_id)
-            except MaterialError:
+            except (MaterialError, CardDeliveryHeld):
                 # 旧编号、失效页面等可能在进入库存锁前已被拒绝。只记写指令，读写故障仍可重试。
                 if action in {"清空库存", "撤销库存", "备齐"} or (action == "库存" and ("=" in args or "＝" in args)):
                     self.inventory.reject(scope, message_id)
@@ -332,7 +342,7 @@ class MaterialService:
             query = parse_query(args, list(self.adapters.values()))
             try:
                 query = await asyncio.to_thread(
-                    resolve_query, query, self.resolver, self.paths, enabled_games, self.labels,
+                    resolve_query, query, self.resolver, self.paths, enabled_games, self.adapters,
                 )
             except MaterialAmbiguity as exc:
                 if self.menus.get(scope) is not previous:

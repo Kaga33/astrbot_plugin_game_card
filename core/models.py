@@ -43,6 +43,9 @@ def unique_catalog_entries(entries: Sequence[CatalogEntry]) -> list[CatalogEntry
         if ((eid in by_id and normalize_key(by_id[eid].name) != name)
                 or (name in by_name and by_name[name] != eid)):
             raise ValueError(f"目录存在冲突的角色名或 ID：{entry.name}")
+        previous = by_id.get(eid)
+        if previous and (previous.is_preview != entry.is_preview or previous.review_after != entry.review_after):
+            raise ValueError(f"目录中同一角色的预告状态冲突：{entry.name}")
         by_id[eid] = entry
         by_name[name] = eid
     return list(by_id.values())

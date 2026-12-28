@@ -9,6 +9,7 @@ import math
 import re
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime
@@ -414,13 +415,29 @@ def parse_obc_catalog(payload: dict[str, Any]) -> dict[str, list[dict[str, Any]]
 
 
 def fetch_obc_catalog(*, proxy: str | None = None, timeout: float = 15.0) -> dict[str, list[dict[str, Any]]]:
-    """拉取米游社观测枢绝区零全量目录。"""
-    payload = http_get_json(
-        OBC_CATALOG_URL,
-        headers={"Referer": "https://baike.mihoyo.com/"},
-        proxy=proxy,
-        timeout=timeout,
-    )
+    """临时网关故障只在原超时预算内重试一次，不从失败响应更新预告。"""
+    def fetch(seconds: float) -> dict[str, Any]:
+        return http_get_json(OBC_CATALOG_URL, headers={"Referer": "https://baike.mihoyo.com/"},
+                             proxy=proxy, timeout=seconds)
+
+    deadline = time.monotonic() + timeout
+    try:
+        payload = fetch(timeout)
+    except urllib.error.HTTPError as exc:
+        retry_after = (exc.headers or {}).get("Retry-After")
+        if exc.code not in {502, 503, 504} or retry_after not in {None, "0", "1", "2"}:
+            raise
+        delay = float(retry_after) if retry_after else 0.5
+        if deadline - time.monotonic() <= delay:
+            raise
+        exc.close()
+        time.sleep(delay)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise
+        payload = fetch(remaining)
+    if payload.get("retcode", 0) != 0:
+        raise RuntimeError("米游社观测枢代理人目录返回错误状态，未更新本地记录")
     return parse_obc_catalog(payload)
 
 

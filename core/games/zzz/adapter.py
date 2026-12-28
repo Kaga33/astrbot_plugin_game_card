@@ -12,8 +12,9 @@ from ...card_transaction import recover_game
 from ...sync_result import read_local_profile
 from ...aliases import safe_filename, select_sync_targets
 from ...dict_cache import card_regressions, load_url_manifest, save_url_manifest
-from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
+from ...models import CatalogEntry, ReadinessResult, apply_char_overrides, unique_catalog_entries
 from ...paths import TEMPLATES_DIR, GameRuntimePaths, get_runtime_paths
+from ...preview_state import PreviewCheck
 from ...quality import detect_english_leak, evaluate_card_quality, has_profile_mismatch
 from ...renderer import (
     create_jinja_env,
@@ -21,7 +22,7 @@ from ...renderer import (
     render_and_commit_character,
     render_local_cards,
 )
-from ..base import BaseGameAdapter
+from ..base import BaseGameAdapter, CardDeliveryHeld
 from .sources import (
     SCHEMA_VERSION,
     _resolve_prydwen_slug,
@@ -138,6 +139,7 @@ class ZzzAdapter(BaseGameAdapter):
     """基于米游社 OBC + HoYoWiki + Prydwen 零 Token 混合管线的《绝区零》适配器。"""
 
     game_id: ClassVar[str] = "zzz"
+    tracks_previews: ClassVar[bool] = True
     display_name: ClassVar[str] = "绝区零"
     aliases: ClassVar[tuple[str, ...]] = ("绝区零", "zzz", "绝")
     template_name: ClassVar[str] = "card_zzz.html"
@@ -221,7 +223,10 @@ class ZzzAdapter(BaseGameAdapter):
         timeout: float = 15.0,
     ) -> list[CatalogEntry]:
         """阶段一：纯 HTTP 请求米游社观测枢绝区零目录接口，无需启动浏览器。"""
-        catalog = fetch_obc_catalog(proxy=proxy, timeout=timeout)
+        return self._catalog_entries(fetch_obc_catalog(proxy=proxy, timeout=timeout))
+
+    @staticmethod
+    def _catalog_entries(catalog: dict[str, list[dict[str, Any]]]) -> list[CatalogEntry]:
         entries: list[CatalogEntry] = []
         for agent in catalog.get("agents", []):
             entries.append(
@@ -238,6 +243,7 @@ class ZzzAdapter(BaseGameAdapter):
                     ),
                 )
             )
+        entries = unique_catalog_entries(entries)
         if not entries:
             raise RuntimeError("米游社观测枢绝区零代理人目录返回为空，中止本轮探测")
         return entries
@@ -298,12 +304,28 @@ class ZzzAdapter(BaseGameAdapter):
             )
             return stats
 
-        terms = load_i18n_terms()
         print("[INIT] Fetching miHoYo OBC ZZZ catalog...")
+        check = PreviewCheck(root_paths, self.game_id)
         obc_catalog = fetch_obc_catalog(proxy=proxy)
-        agents = obc_catalog.get("agents") or []
+        entries = self._review_catalog(check, self._catalog_entries(obc_catalog))
+        agents = [entry.raw for entry in entries]
         print(f"[INIT] Discovered {len(agents)} ZZZ agents in OBC catalog.")
 
+        resolver = self.get_resolver(runtime_paths=root_paths)
+        targets = select_sync_targets(agents, resolver, chars, exact_char=exact_char)
+
+        def missing(name: str) -> bool:
+            return is_zzz_char_missing_data(game_paths.chars_dir / f"{safe_filename(name)}.json", template_hash)
+
+        targets, stats = self.filter_sync_targets(
+            targets, root_paths, explicit=bool(chars), limit=limit, missing=missing if fix_missing else None,
+        )
+        if fix_missing:
+            print(f"[INIT] --fix-missing matched {len(targets)} ZZZ agents.")
+        if not targets:
+            return stats
+
+        terms = load_i18n_terms()
         print("[INIT] Fetching HoYoWiki EN/ZH dictionaries...")
         hoyo_lists = fetch_hoyowiki_dictionaries(
             proxy=proxy,
@@ -319,25 +341,6 @@ class ZzzAdapter(BaseGameAdapter):
             print(f"[INIT] Discovered {len(prydwen_slugs)} Prydwen slugs.")
         except Exception as e:
             print(f"[WARN] Prydwen catalog fetch failed (fallback active): {e}")
-
-        resolver = self.get_resolver(runtime_paths=root_paths)
-        targets = select_sync_targets(agents, resolver, chars, exact_char=exact_char)
-        if fix_missing:
-            targets = [
-                a
-                for a in targets
-                if is_zzz_char_missing_data(
-                    game_paths.chars_dir / f"{safe_filename(a.get('name', ''))}.json",
-                    template_hash,
-                )
-            ]
-            print(f"[INIT] --fix-missing matched {len(targets)} ZZZ agents.")
-        if limit > 0:
-            targets = targets[:limit]
-
-        stats = {"total": len(targets), "updated": 0, "skipped": 0, "failed": 0}
-        if not targets:
-            return stats
 
         jinja_env = create_jinja_env(TEMPLATES_DIR)
         launch_kwargs: dict[str, Any] = {"headless": True}
@@ -377,6 +380,7 @@ class ZzzAdapter(BaseGameAdapter):
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (obc_id={agent.get('content_id')})...")
                     try:
+                        self.check_card_delivery(name, root_paths)
                         zh_to_ep = dicts.get("agents_zh_to_ep") or {}
                         hoyo_ep = zh_to_ep.get(name) or zh_to_ep.get(norm_token(name)) or ""
                         hoyo_detail: dict[str, Any] = {}
@@ -449,6 +453,7 @@ class ZzzAdapter(BaseGameAdapter):
                                 f"新资料存在缺项 ({', '.join(regressions)})，已保留旧卡{hoyo_hint}"
                             )
 
+                        self.check_card_delivery(name, root_paths)
                         pw, ph = render_and_commit_character(
                             render_page,
                             jinja_env,
@@ -464,6 +469,9 @@ class ZzzAdapter(BaseGameAdapter):
                         )
                         print(f"  -> OK: {json_path.name} | {md_path.name} | {png_path.name} ({pw}x{ph})")
                         stats["updated"] += 1
+                    except CardDeliveryHeld as exc:
+                        print(f"  -> [SKIP] {exc}")
+                        stats["failed" if chars else "skipped"] += 1
                     except Exception as e:
                         print(f"  -> [ERROR] {name}: {e}")
                         stats["failed"] += 1

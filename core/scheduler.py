@@ -15,6 +15,7 @@ from .card_transaction import card_guard
 from .games.base import BaseGameAdapter
 from .models import CatalogEntry, unique_catalog_entries
 from .paths import RuntimePaths, get_runtime_paths
+from .preview_state import PreviewCheck, pending_reviews
 from .quality import has_profile_mismatch
 from .registry import discover_adapters
 from .storage import atomic_write_text
@@ -284,13 +285,19 @@ class UpdateScheduler:
 
     def _review_previews(
         self, adapter: BaseGameAdapter, entries: list[CatalogEntry], *,
-        now: datetime, proxy: str | None, revision: int,
+        now: datetime, proxy: str | None, revision: int, previews: PreviewCheck | None = None,
     ) -> tuple[list[CatalogEntry], list[str], bool]:
         """只有已明确核验的候选才能解除预告，未核验条目按顺序等待。"""
         review = getattr(adapter, "probe_previews", None)
         if not review:
             return entries, [], True
         candidates, held = self.push_state.preview_candidates(adapter.game_id, entries, preview_revision=revision)
+        if previews:
+            observed = previews.observed_ids(entries)
+            held |= observed
+            checked = {e.entry_id for e in candidates}
+            # 只有真实目录字段才能补充证据。缺字段的既有排期由 publish 保留，不能当作解除。
+            candidates.extend(e for e in entries if e.raw and e.entry_id in observed and e.entry_id not in checked)
         if not candidates:
             return entries, [], True
         ids = [e.entry_id for e in candidates]
@@ -301,9 +308,7 @@ class UpdateScheduler:
             return entries, ids, False
         if isinstance(states, set):  # 兼容返回全部已核实预告 ID 的旧适配器
             states = {eid: eid in states for eid in ids}
-        # 超出预算的条目下轮优先，其次复查本轮核对失败的条目。
-        pending = [eid for eid in ids if eid not in states]
-        pending.extend(eid for eid in ids if eid in states and states[eid] is None)
+        pending = pending_reviews(candidates, states, held, getattr(adapter, "unrelated_preview_marker", None))
         checked = set(ids)
         entries = [replace(e, is_preview=states.get(e.entry_id)) if e.entry_id in checked else e
                    for e in entries]
@@ -326,6 +331,9 @@ class UpdateScheduler:
         ts = _now_iso(dt_now)
 
         # 阶段一：纯 HTTP 轻量探测
+        schedule = getattr(adapter, "review_schedule", None)
+        previews = (PreviewCheck(self.paths, adapter.game_id, review_schedule=schedule)
+                    if getattr(adapter, "tracks_previews", False) else None)
         entries = unique_catalog_entries(adapter.probe_catalog_for_runtime(runtime_paths=self.paths, proxy=proxy))
         if not entries:
             return GameCheckReport(
@@ -338,8 +346,11 @@ class UpdateScheduler:
             _update_catalog_cache(self.paths.catalog_cache_path, adapter.game_id, entries, ts=ts)
         preview_revision = getattr(adapter, "preview_revision", 0)
         entries, pending_previews, preview_reviewed = self._review_previews(
-            adapter, entries, now=dt_now, proxy=proxy, revision=preview_revision,
+            adapter, entries, now=dt_now, proxy=proxy, revision=preview_revision, previews=previews,
         )
+        if previews:
+            entries = previews.publish(entries, dt_now, query=False,
+                                       pending=pending_previews if preview_reviewed else ())
         diff = self.push_state.diff_catalog(
             adapter.game_id,
             entries,
@@ -349,7 +360,7 @@ class UpdateScheduler:
             preview_reviewed=preview_reviewed,
             pending_previews=pending_previews,
             preview_revision=preview_revision,
-            review_schedule=getattr(adapter, "review_schedule", None),
+            review_schedule=schedule,
         )
 
         # 首次初始化：基线静默完成，绝不启动阶段二或推送老角色
@@ -364,6 +375,11 @@ class UpdateScheduler:
         push_candidates = list(diff.new_entries) + list(diff.watching_entries)
         raw_silent_updates = list(diff.updated_entries) if sync_existing_updates else []
 
+        def can_refresh(entry: CatalogEntry) -> bool:
+            # 已建基线或推送过的角色保留原状态。后补预告和改期不能占用静默名额，也不推进修订。
+            return (not entry.is_preview and entry.entry_id not in diff.waiting_preview_ids
+                    and (previews is None or adapter.allows_card_delivery(entry.name, self.paths)))
+
         push_targets: list[CatalogEntry] = []
         silent_targets: list[CatalogEntry] = []
         seen_names: set[str] = set()
@@ -376,7 +392,7 @@ class UpdateScheduler:
         if max_new_per_cycle > 0:
             push_targets = push_targets[:max(0, max_new_per_cycle - diff.current_ready_count)]
         for e in raw_silent_updates:
-            if e.name and e.name not in seen_names:
+            if e.name and e.name not in seen_names and can_refresh(e):
                 seen_names.add(e.name)
                 silent_targets.append(e)
         # 仅处理查询实际命中的旧资料。复核单个文件和目录身份，沿用老角色静默配额。
@@ -384,8 +400,7 @@ class UpdateScheduler:
         if stem and sync_existing_updates:
             self.deferred_profile_repairs.discard(adapter.game_id)
             matches = [e for e in entries if e.name and safe_filename(e.name).casefold() == stem.casefold()]
-            if (len(matches) == 1 and matches[0] not in push_candidates
-                    and matches[0].entry_id not in diff.waiting_preview_ids):
+            if len(matches) == 1 and matches[0] not in push_candidates and can_refresh(matches[0]):
                 if max_silent_updates_per_cycle > 0 and len(silent_targets) >= max_silent_updates_per_cycle:
                     if matches[0] not in silent_targets[:max_silent_updates_per_cycle]:
                         self.deferred_profile_repairs.add(adapter.game_id)

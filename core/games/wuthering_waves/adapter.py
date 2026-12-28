@@ -7,29 +7,32 @@ import random
 import time
 import urllib.request
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 from pathlib import Path
 from typing import Any, ClassVar
 
-from ...card_transaction import recover_game
-from ...sync_result import read_local_profile
 from ...aliases import normalize_key, safe_filename, select_sync_targets
+from ...card_transaction import recover_game
 from ...dict_cache import card_regressions
-from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
+from ...models import CatalogEntry, ReadinessResult, apply_char_overrides, unique_catalog_entries
 from ...paths import (
     DEFAULT_GAME_ID,
     TEMPLATES_DIR,
     GameRuntimePaths,
+    RuntimePaths,
     get_runtime_paths,
 )
+from ...preview_state import Hold, PreviewCheck, scheduled_identity
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
     render_and_commit_character,
     render_local_cards,
 )
-from ..base import BaseGameAdapter
+from ...sync_result import read_local_profile
+from ..base import BaseGameAdapter, CardDeliveryHeld
 from .parser import (
     CATALOGUE_API_URL,
     HOME_URL,
@@ -63,6 +66,7 @@ _WIKI_HEADERS = {
 }
 _CN_TIME = timezone(timedelta(hours=8))
 _PREVIEW_ERRORS = (OSError, HTTPException, AttributeError, KeyError, TypeError, ValueError)
+_PREVIEW_API = "https://api.kurobbs.com/wiki/core/catalogue/"
 
 
 def _wiki_opener(proxy: str | None):
@@ -71,21 +75,35 @@ def _wiki_opener(proxy: str | None):
     return urllib.request.build_opener()
 
 
+def _other_marker(entry: CatalogEntry) -> bool:
+    """库街区类型 3 也用于已实装角色。它本身既不能确认前瞻，也不能解除前瞻。"""
+    content = entry.raw.get("content") if isinstance(entry.raw, dict) else None
+    if not isinstance(content, dict) or content.get("showTeaserIcon") is not True:
+        return False
+    link = content.get("linkConfig")
+    return (content.get("showTeaserIconNum") == 3 and not entry.raw.get("invalid")
+            and str(entry.raw.get("entryId")) == entry.entry_id and content.get("title") == entry.name
+            and isinstance(link, dict) and str(link.get("entryId")) == entry.entry_id)
+
+
 def _active_teaser(entry: CatalogEntry, now_cn: datetime, *, held: bool) -> bool | None:
-    """True 需核对专题，False 无预告或已过期。已知预告缺字段时保留未知。"""
+    """True 需核对专题。已知预告不能只因角标过期、关闭或换成其他类型而解除。"""
     try:
         raw = entry.raw
         content = raw.get("content") or {}
-        no_marker = content.get("showTeaserIcon") is None and not content.get("teaserDateRange")
-        if no_marker and not held:
-            return False
-        if (raw.get("invalid") or str(raw.get("entryId")) != entry.entry_id
+        dates = content.get("teaserDateRange")
+        no_marker = content.get("showTeaserIcon") is None and (not dates or dates == ["", ""])
+        if (raw.get("invalid") or ("entryId" in raw and str(raw["entryId"]) != entry.entry_id)
                 or (content.get("title") and content["title"] != entry.name)
                 or (content.get("linkConfig") and str(content["linkConfig"]["entryId"]) != entry.entry_id)):
             return None
+        if no_marker and not held:
+            return False
+        if "entryId" not in raw:
+            return None
         if (held and (not content.get("linkConfig") or content.get("title") != entry.name)):
             return None
-        if no_marker:
+        if no_marker or (held and (_other_marker(entry) or content.get("showTeaserIcon") is False)):
             # 旧预告在正式上线后可能直接移除角标，仅由同名正式专题解锁。
             return True
         if content.get("showTeaserIcon") is False:
@@ -99,9 +117,48 @@ def _active_teaser(entry: CatalogEntry, now_cn: datetime, *, held: bool) -> bool
                       for t in content["teaserDateRange"])
         if start >= end or now_cn < start:
             return None
-        return now_cn < end
+        return held or now_cn < end
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
+
+
+def _topic_names(tree: dict[str, Any]) -> frozenset[str]:
+    guides, = [
+        section["children"] for group in tree["children"] for section in group.get("children") or []
+        if section.get("name") == "角色攻略"
+    ]
+    names = frozenset(normalize_key(row["name"]) for row in guides if row.get("id"))
+    # 沿用阶段二共鸣者目录的最低规模，避免将空树、截断或异常重复当作缺专题。
+    if len(names) < 50 or len(names) != len(guides) or "" in names:
+        raise ValueError("角色攻略目录不完整")
+    return names
+
+
+def _preview_data(payload: dict[str, Any]) -> dict[str, Any]:
+    if not _success(payload) or payload.get("success") is not True:
+        raise ValueError("库街区预告核对失败")
+    return payload["data"]
+
+
+@dataclass
+class _SyncReview:
+    """阶段二沿用当前页面的攻略树与请求会话，已核实的正式详情交给资料解析复用。"""
+    topics: frozenset[str]
+    target_ids: set[str]
+    request: Any
+    cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def detail(self, eid: str) -> dict[str, Any]:
+        from playwright.sync_api import Error
+
+        try:
+            response = self.request.post(_PREVIEW_API + "item/getEntryDetail", data=f"id={eid}",
+                                         headers=_WIKI_HEADERS, timeout=5000)
+            if not response.ok:
+                raise ValueError("库街区角色详情不可用")
+            return _preview_data(response.json())
+        except Error as exc:
+            raise ValueError("库街区角色详情不可用") from exc
 
 
 class WutheringWavesAdapter(BaseGameAdapter):
@@ -116,11 +173,27 @@ class WutheringWavesAdapter(BaseGameAdapter):
     schema_version: ClassVar[int] = SCHEMA_VERSION
     # v2.7.0 曾将因预算跳过的前瞻当作已解除。仅升级后复核一次未终结的旧记录。
     preview_revision: ClassVar[int] = 2
+    tracks_previews: ClassVar[bool] = True
+    unrelated_preview_marker = staticmethod(_other_marker)
     # 国服首期唤取计划只约束最早复查时间。复刻不录入，改期时保留原始身份。
     review_schedule: ClassVar[dict[tuple[str, str], str]] = {
         # https://www.taptap.cn/moment/883417318233736070 第四张图，第二阶段角色活动唤取。
         ("1575575456906248192", "露希尔"): "2027-01-14T10:00:00+08:00",
     }
+
+    def catalog_hold(self, name: str, runtime_paths: RuntimePaths) -> Hold | None:
+        state = self._preview_state(runtime_paths)
+        key = normalize_key(name)
+        hold = state.hold(key) if state else None
+        released = state.opened.get(key) if state else None
+        # 只对同 ID、同全名的历史记录应用官方排期。冷启动时即使已到计划时间也要有解除证据。
+        for (eid, full_name), after in self.review_schedule.items():
+            if name != full_name or released == after:
+                continue
+            if ((hold and hold.after == after) or (state and state.origins.get(key) == (eid, full_name))
+                    or scheduled_identity(runtime_paths, self.game_id, eid, name)):
+                return (hold or Hold())._replace(after=after)
+        return hold
 
     def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
         return needs_recommendation_review(char_json)
@@ -148,6 +221,16 @@ class WutheringWavesAdapter(BaseGameAdapter):
     def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
         return super().block_incomplete_push(char_json) or bool(guide_gaps(char_json))
 
+    def _catalog_entry(self, rec: dict[str, Any]) -> CatalogEntry:
+        eid = str(rec.get("entryId") or "").strip()
+        name = str(rec.get("name") or "").strip()
+        rc = rec.get("content") or {}
+        return CatalogEntry(
+            entry_id=eid, name=name, update_at=str(rc.get("updateAt") or ""),
+            rarity=parse_rarity(rc.get("star")), element=SKILL_ATTR_MAP.get(str(rc.get("skillAttr") or ""), ""),
+            icon_url=str(rc.get("contentUrl") or ""), raw=rec, review_after=self.review_schedule.get((eid, name), ""),
+        )
+
     def probe_catalog(
         self,
         *,
@@ -159,7 +242,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
         opener = _wiki_opener(proxy)
 
         entries: list[CatalogEntry] = []
-        seen_ids: dict[str, str] = {}
+        seen_ids: dict[str, dict[str, Any]] = {}
         seen_names: dict[str, str] = {}
         total = 0
         page_num = 1
@@ -187,26 +270,17 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 name = str(rec.get("name") or "").strip()
                 if not eid or not name:
                     continue
-                if seen_ids.get(eid, name) != name or seen_names.get(name, eid) != eid:
+                if seen_names.get(name, eid) != eid:
                     raise RuntimeError("库街区角色目录包含冲突的名称或 ID")
                 if eid in seen_ids:
+                    # 角标和预告起止时间在原始记录中，不能在核对前按 ID 丢弃不同版本。
+                    if seen_ids[eid] != rec:
+                        raise RuntimeError("库街区角色目录中同一 ID 的记录不一致")
                     continue
-                seen_ids[eid] = name
+                seen_ids[eid] = rec
                 seen_names[name] = eid
                 added_this_page += 1
-                rc = rec.get("content") or {}
-                entries.append(
-                    CatalogEntry(
-                        entry_id=eid,
-                        name=name,
-                        update_at=str(rc.get("updateAt") or ""),
-                        rarity=parse_rarity(rc.get("star")),
-                        element=SKILL_ATTR_MAP.get(str(rc.get("skillAttr") or ""), ""),
-                        icon_url=str(rc.get("contentUrl") or ""),
-                        raw=rec,
-                        review_after=self.review_schedule.get((eid, name), ""),
-                    )
-                )
+                entries.append(self._catalog_entry(rec))
 
             if len(entries) >= total:
                 break
@@ -220,7 +294,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
     def probe_previews(
         self, entries: Sequence[CatalogEntry], *, now: datetime, proxy: str | None = None,
-        held: frozenset[str] = frozenset(),
+        held: frozenset[str] = frozenset(), sync: _SyncReview | None = None,
     ) -> dict[str, bool | None]:
         """逐角色核对预告。None 表示无法核实，未返回的 ID 超出本轮两份详情预算。"""
         now_cn = now.astimezone(_CN_TIME)
@@ -236,27 +310,19 @@ class WutheringWavesAdapter(BaseGameAdapter):
             return results
 
         def read(endpoint: str, data: bytes = b"") -> dict[str, Any]:
-            req = urllib.request.Request(
-                f"https://api.kurobbs.com/wiki/core/catalogue/{endpoint}", data=data, headers=_WIKI_HEADERS,
-            )
+            req = urllib.request.Request(_PREVIEW_API + endpoint, data=data, headers=_WIKI_HEADERS)
             with opener.open(req, timeout=5) as resp:
-                payload = json.load(resp)
-            if not _success(payload) or payload.get("success") is not True:
-                raise ValueError("库街区预告核对失败")
-            return payload["data"]
+                return _preview_data(json.load(resp))
 
-        try:
-            opener = _wiki_opener(proxy)
-            tree = read("config/getTree")
-            guides, = [
-                section["children"] for group in tree["children"] for section in group.get("children") or []
-                if section.get("name") == "角色攻略"
-            ]
-            names = {normalize_key(row["name"]) for row in guides if row.get("id")}
-            # 沿用阶段二共鸣者目录的最低规模，避免将空树、截断或异常重复当作缺专题。
-            if len(names) < 50 or len(names) != len(guides) or "" in names:
-                raise ValueError("角色攻略目录不完整")
-        except _PREVIEW_ERRORS:
+        if sync is not None:
+            names = sync.topics
+        else:
+            try:
+                opener = _wiki_opener(proxy)
+                names = _topic_names(read("config/getTree"))
+            except _PREVIEW_ERRORS:
+                names = frozenset()
+        if not names:
             results.update((entry.entry_id, None) for entry in candidates)
             return results
 
@@ -265,22 +331,28 @@ class WutheringWavesAdapter(BaseGameAdapter):
             if normalize_key(entry.name) in names:
                 results[entry.entry_id] = False
                 continue
-            if entry.raw["content"].get("showTeaserIcon") is None:
+            if ((sync is not None and entry.entry_id not in sync.target_ids)
+                    or entry.raw["content"].get("showTeaserIcon") is not True or _other_marker(entry)):
                 results[entry.entry_id] = None
                 continue
             if not remaining:
                 continue
             remaining -= 1
             try:
-                detail = read("item/getEntryDetail", f"id={entry.entry_id}".encode("ascii"))
+                detail = (sync.detail(entry.entry_id) if sync is not None else
+                          read("item/getEntryDetail", f"id={entry.entry_id}".encode("ascii")))
                 _check_character_entry(detail, entry.entry_id, entry.name)
                 group = detail["orgFullName"].split(">")[-1].strip()
-                if not group:
-                    raise ValueError("角色档案缺少栏目")
-                results[entry.entry_id] = (
-                    group == "共鸣者前瞻"
-                    and not find_topic_id(None, detail, entry.name, entry.entry_id, {})
-                )
+                if group == "共鸣者":
+                    results[entry.entry_id] = False
+                    if sync is not None:
+                        sync.cache[entry.entry_id] = detail
+                elif group == "共鸣者前瞻":
+                    # 已知预告不能仅凭前瞻正文中一个未核实目标身份的链接解除。
+                    results[entry.entry_id] = (sync is not None or entry.entry_id in held or
+                                               not find_topic_id(None, detail, entry.name, entry.entry_id, {}))
+                else:
+                    results[entry.entry_id] = None
             except _PREVIEW_ERRORS:
                 results[entry.entry_id] = None
         return results
@@ -326,6 +398,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
             )
             return stats
 
+        check = PreviewCheck(root_paths, self.game_id, review_schedule=self.review_schedule)
         jinja_env = create_jinja_env(TEMPLATES_DIR)
         resolver = self.get_resolver(runtime_paths=root_paths)
 
@@ -383,26 +456,39 @@ class WutheringWavesAdapter(BaseGameAdapter):
                     raise RuntimeError("库街区目录含同名角色或缺名条目，无法唯一核对身份")
                 print(f"[INIT] Discovered {len(resonator_records)} resonators.")
 
+                topics: frozenset[str] = frozenset()
+                try:
+                    tree, = home_resps.get("catalogue/config/getTree") or []
+                    if _success(tree) and tree.get("success") is True:
+                        topics = _topic_names(tree["data"])
+                except _PREVIEW_ERRORS:
+                    pass  # 无法核实的专题不能作为解除证据，保留原预告。
+                entries = unique_catalog_entries([self._catalog_entry(rec) for rec in resonator_records])
+
+                review = _SyncReview(topics, set(), context.request)
+                try:
+                    targets = select_sync_targets(resonator_records, resolver, chars, exact_char=exact_char)
+                    review.target_ids = {str(r["entryId"]) for r in targets}
+                finally:
+                    # 即使单人目标已从目录消失，也要先保存本批其余角色的新限制。
+                    self._review_catalog(check, entries, sync=review)
+
+                def missing(name: str) -> bool:
+                    return is_char_missing_data(game_paths.chars_dir / f"{safe_filename(name)}.json", template_hash)
+
+                targets, stats = self.filter_sync_targets(
+                    targets, root_paths, explicit=bool(chars), limit=limit, missing=missing if fix_missing else None,
+                )
+                if fix_missing:
+                    print(f"[INIT] --fix-missing matched {len(targets)} characters with missing data.")
+                if not targets:
+                    return stats
+
                 print(f"[INIT] Fetching weapon catalog (fid={fid}, sid={weapon_sid})...")
                 weapon_records = fetch_catalogue_records(fetch_page, fid, weapon_sid, min_expected=50)
                 weapon_by_id = {str(w["entryId"]): w for w in weapon_records if w.get("entryId")}
                 weapon_by_name = {w["name"]: w for w in weapon_records if w.get("name")}
                 print(f"[INIT] Cached {len(weapon_records)} weapons.")
-
-                targets = select_sync_targets(resonator_records, resolver, chars, exact_char=exact_char)
-                if fix_missing:
-                    targets = [
-                        r for r in targets
-                        if is_char_missing_data(
-                            game_paths.chars_dir / f"{safe_filename(r.get('name', ''))}.json", template_hash,
-                        )
-                    ]
-                    print(f"[INIT] --fix-missing matched {len(targets)} characters with missing data.")
-                if limit > 0:
-                    targets = targets[:limit]
-
-                entry_cache: dict[str, dict[str, Any]] = {}
-                stats = {"total": len(targets), "updated": 0, "skipped": 0, "failed": 0}
 
                 for idx, rec in enumerate(targets):
                     name = rec.get("name", "")
@@ -422,6 +508,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (entryId={rec.get('entryId')})...")
                     try:
+                        self.check_card_delivery(name, root_paths)
                         char_json, kb_md = parse_character_bundle(
                             context,
                             fetch_page,
@@ -430,7 +517,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                             weapon_by_name,
                             resonator_by_name,
                             guide_cat_map,
-                            entry_cache,
+                            review.cache,
                             template_hash,
                             runtime_paths=game_paths,
                         )
@@ -453,6 +540,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                                 f"新资料存在缺项 ({', '.join(regressions)})，已保留旧卡"
                             )
 
+                        self.check_card_delivery(name, root_paths)
                         pw, ph = render_and_commit_character(
                             render_page,
                             jinja_env,
@@ -468,6 +556,9 @@ class WutheringWavesAdapter(BaseGameAdapter):
                         )
                         print(f"  -> OK: {json_path.name} | {md_path.name} | {png_path.name} ({pw}x{ph})")
                         stats["updated"] += 1
+                    except CardDeliveryHeld as exc:
+                        print(f"  -> [SKIP] {exc}")
+                        stats["failed" if chars else "skipped"] += 1
                     except Exception as e:
                         print(f"  -> [ERROR] {name}: {e}")
                         stats["failed"] += 1

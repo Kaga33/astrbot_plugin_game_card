@@ -294,6 +294,44 @@ async def _test():
         assert isinstance(reply, Image)
         await assert_original_image(reply)
 
+    async def preview_queries():
+        core = import_module(f"data.plugins.{NAME}.core")
+        adapter = plugin._get_adapter("zzz")
+        row = core.CatalogEntry("2296", "卡芙卡", is_preview=True)
+        with patch.object(plugin, "enable_on_demand_sync", True), \
+                patch.object(adapter, "probe_catalog", return_value=[row]) as probe, \
+                patch.object(plugin, "_sync_single_char_subprocess") as sync:
+            query = await command("a", "/card 绝区零 卡妈", "on_card_direct_query")
+            assert isinstance(query, Plain) and "预告" in query.text, query
+            atlas = await command("a", "/card 图鉴 绝区零 在线 预告 文字", "on_card_direct_query")
+            assert isinstance(atlas, Plain) and "卡芙卡" in atlas.text, atlas
+            for cmd in ("选 1", "材料 绝区零 卡妈", "绝区零 卡妈 状态", "添加 绝区零 卡妈"):
+                reply = await command("a", f"/card {cmd}", "on_card_direct_query")
+                assert isinstance(reply, Plain) and "预告" in reply.text, reply
+            probe.assert_called_once()
+            sync.assert_not_called()
+
+    async def after_preview_reload():
+        core = import_module(f"data.plugins.{NAME}.core")
+        adapter = plugin._get_adapter("zzz")
+        released = core.CatalogEntry("2296", "卡芙卡", is_preview=False)
+        # 跨会话、重载且关闭联网后仍应遵守旧记录。复核解除后可原样读取旧图。
+        with patch.object(adapter, "probe_catalog", return_value=[released]) as probe, \
+                patch.object(plugin, "_sync_single_char_subprocess") as sync:
+            with patch.object(plugin, "enable_on_demand_sync", False):
+                denied = await command("b", "/card 绝区零 卡妈", "on_card_direct_query")
+                assert isinstance(denied, Plain) and "预告" in denied.text
+                probe.assert_not_called()
+            with patch.object(plugin, "enable_on_demand_sync", True):
+                atlas = await command("a", "/card 图鉴 绝区零 在线 文字", "on_card_direct_query")
+                assert isinstance(atlas, Plain) and "卡芙卡" in atlas.text and "预告" not in atlas.text
+            with patch.object(plugin, "enable_on_demand_sync", False):
+                reply = await command("b", "/card 绝区零 卡妈", "on_card_direct_query")
+                assert isinstance(reply, Image)
+                assert Path(await reply.convert_to_file_path()).read_bytes() == expected
+            probe.assert_called_once()
+            sync.assert_not_called()
+
     async def patrol():
         # 重载后从插件包重新取类，避免跨版本混用目录和调度器。
         core = import_module(f"data.plugins.{NAME}.core")
@@ -341,6 +379,10 @@ async def _test():
         assert await patrol() == 1
         assert "已发送 1" in await subscriptions("a")
         assert "待发送 1" in await subscriptions("b", "/card   subs")
+        await preview_queries()
+        gp = plugin.paths.for_game("zzz")
+        gp.ensure_dirs()
+        (gp.cards_dir / "卡芙卡.png").write_bytes(expected)
         task = plugin._patrol_task
         ok, error = await pm.reload(NAME)
         assert ok, error
@@ -348,6 +390,7 @@ async def _test():
         assert plugin is not meta.star_cls and task.done()
         plugin = meta.star_cls
         assert plugin._patrol_task is not None
+        await after_preview_reload()
         await subscribe("c", "/card  sub 鸣潮")
         saved = await command("a", "/一图流 我的角色 鸣潮", "cmd_yituliu_alias")
         assert isinstance(saved, Plain) and SAMPLE in saved.text

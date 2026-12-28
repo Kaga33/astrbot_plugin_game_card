@@ -28,6 +28,7 @@ from .registry import resolve_game_id
 from .sync_result import SyncSnapshot
 
 if TYPE_CHECKING:
+    from .games.base import BaseGameAdapter
     from .upgrade_progress import Progress
 
 PAGE_SIZE = 12
@@ -209,7 +210,7 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
 
 
 def resolve_query(query: MaterialQuery, resolver: MultiGameAliasResolver, paths: RuntimePaths,
-                  enabled_games: Sequence[str], labels: Mapping[str, str]) -> MaterialQuery:
+                  enabled_games: Sequence[str], adapters: Mapping[str, BaseGameAdapter]) -> MaterialQuery:
     game = query.game_id
     names: list[str] = []
     for raw in query.names:
@@ -224,9 +225,13 @@ def resolve_query(query: MaterialQuery, resolver: MultiGameAliasResolver, paths:
                 raise MaterialAmbiguity(raw, options)
             raise MaterialError(f"「{raw}」匹配多个角色，请指定游戏并使用全名。未合并本次清单。")
         if not hits:
-            if game and game not in enabled_games:
-                raise MaterialError(f"《{labels[game]}》未启用，且没有「{raw}」的本地资料。")
-            lookup = " ".join(filter(None, ("/card", labels.get(game), raw)))
+            label = ""
+            if game:
+                label = adapters[game].display_name
+                if game not in enabled_games:
+                    raise MaterialError(f"《{label}》未启用，且没有「{raw}」的本地资料。")
+                adapters[game].check_card_delivery(resolver.resolve_name(game, raw), paths)
+            lookup = " ".join(filter(None, ("/card", label, raw)))
             raise MaterialNotFound(f"本地没有「{raw}」的明确匹配。请先查完整卡 {lookup}")
         game, name, _ = hits[0]
         if normalize_key(name) in {normalize_key(n) for n in names}:

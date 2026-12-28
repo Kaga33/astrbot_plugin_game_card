@@ -20,6 +20,7 @@ PAGE_SIZE = 12
 UNKNOWN = "整理中"
 _MISSING = "未收录"
 _PREVIEW = "预告"
+_UNVERIFIED = "待核实"
 _REGISTRATION = {"已登记", "未登记"}
 _WORDS = {
     "五星": "5星", "四星": "4星", "六星": "6星", "三星": "3星",
@@ -103,11 +104,11 @@ class Entry:
 
     @property
     def online_only(self) -> bool:
-        return self.status in {_MISSING, _PREVIEW}
+        return self.status == _MISSING or self.preview
 
     @property
     def preview(self) -> bool:
-        return self.status == _PREVIEW
+        return self.status in {_PREVIEW, _UNVERIFIED}
 
     @property
     def details(self) -> str:
@@ -115,6 +116,8 @@ class Entry:
 
     def matches(self, filters: tuple[str, ...]) -> bool:
         tags = {_key(v) for v in (self.element, self.rank, self.status, *self.traits) if v}
+        if self.preview:
+            tags.add(_key(_PREVIEW))
         return all(_key(word) in tags for word in filters)
 
 
@@ -318,14 +321,21 @@ class AtlasIndex:
             pending = self._step(profiles, PAGE_SIZE, 0 if query.filters else start)
             local = dict(self._items)
         remote = {r.name: r for r in catalog} if query.online else {}
+        holds = self.adapter.catalog_holds(self.paths) if remote else None
         rows, facets = [], set()
         for name in sorted(profiles.keys() | pictures | remote.keys()):
             if registration and (normalize_key(name) in registered) != (registration == "已登记"):
                 continue
-            if not self.adapter.allows_card_delivery(name, self.paths):
-                continue
             other = remote.get(name)
-            if name in local:
+            if other and other.preview and holds is not None and normalize_key(name) not in holds:
+                # 巡检可能比图鉴的姓名缓存更新。
+                other = replace(other, status=_MISSING)
+            if not self.adapter.allows_card_delivery(name, self.paths):
+                # 预告只显示公开目录字段，不混用旧图、配队或本地档案数据。
+                if not other or not (hold := self.adapter.catalog_hold(name, self.paths)):
+                    continue
+                row = replace(other, status=_UNVERIFIED if hold.unverified else _PREVIEW, revision=profiles.get(name))
+            elif name in local:
                 row = local[name][1]
                 if row is None:
                     continue
@@ -337,7 +347,7 @@ class AtlasIndex:
                 row = other
             if row is None:
                 continue
-            if other and row is not other:
+            if other and row is not other and not row.preview:
                 row = replace(row, element=row.element or other.element, rank=row.rank or other.rank,
                               traits=row.traits or other.traits, remote=other.remote,
                               status=_PREVIEW if other.preview else row.status)
@@ -384,7 +394,14 @@ class AtlasIndex:
                     png = self.gp.cards_dir / (row.name + ".png")
                     if png.is_symlink() or not png.is_file():
                         return False
-        return all(self.adapter.allows_card_delivery(r.name, self.paths) for r in page.entries)
+        for row in page.entries:
+            if row.preview and self.adapter.tracks_previews:
+                hold = self.adapter.catalog_hold(row.name, self.paths)
+                if not hold or hold.unverified != (row.status == _UNVERIFIED):
+                    return False
+            elif not self.adapter.allows_card_delivery(row.name, self.paths):
+                return False
+        return True
 
 
 def selected_path(gp: GameRuntimePaths, name: str) -> Path | None:

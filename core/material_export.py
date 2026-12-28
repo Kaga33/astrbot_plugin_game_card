@@ -28,7 +28,7 @@ def local_plan(query: MaterialQuery, adapter, paths: RuntimePaths) -> MaterialPl
         raise MaterialError("只支持单款游戏的完整材料需求。")
     select(query)
     resolver = MultiGameAliasResolver.from_adapters([adapter], runtime_paths=paths)
-    target = resolve_query(query, resolver, paths, [gid], {gid: adapter.display_name})
+    target = resolve_query(query, resolver, paths, [gid], {gid: adapter})
     try:
         plan, sheet = read_plan(target, adapter, paths)
     except MaterialNotFound:

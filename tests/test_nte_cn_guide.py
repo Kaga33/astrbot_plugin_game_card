@@ -87,7 +87,7 @@ class TestDomesticGuide(unittest.TestCase):
         self.terms = sources.load_i18n_terms()
         self.profile = _profile()
         clock = patch.object(cn_guide, "datetime")
-        clock.start().now.return_value = datetime(2026, 12, 21, 12, tzinfo=CN_TIME)
+        clock.start().now.return_value = datetime(2026, 12, 28, 12, tzinfo=CN_TIME)
         self.addCleanup(clock.stop)
 
     def enrich(self, client):
@@ -344,7 +344,7 @@ class TestDomesticGuide(unittest.TestCase):
         from core.quick_card import summarize
         card, _ = self._sync(prydwen=False)
         brief = summarize(self.game, card, "简").text()
-        self.assertIn("核验 2026-12-21", brief)
+        self.assertIn("核验 2026-12-28", brief)
         self.assertIn("恶魔之血", brief)
         self.assertIn("黯星增伤队", brief)
         alternative = summarize(self.game, card, "配队", "早雾").text()
@@ -399,6 +399,10 @@ class TestDomesticGuide(unittest.TestCase):
         self.assertNotIn("profile_checked_at", card["meta"])
         self.assertEqual(card["meta"]["quality_issues"], [])
         self.assertEqual(card["meta"]["cn_guide_revision"], cn_guide.revision("妮夏"))
+        benchmark = card["meta"]["cn_guide"]["benchmark"]
+        self.assertEqual((benchmark["version"], benchmark["baseline"]), ("3.29", 143771.11))
+        self.assertEqual([node["dps"] for node in benchmark["nodes"]],
+                         [155614.49, 144282.27, 150189.86, 151844.07, 143771.11, 149159.87])
         self.assertEqual([x["gain_badge"] for x in card["character"]["awakenings"]],
                          ["+8.24%", "+0.36%", "+4.46%", "+5.62%", "持平", "+3.75%"])
         self.assertEqual([r["rank"] for r in card["skills"]["priority"]], [1, 2, 3, 4])
@@ -419,6 +423,26 @@ class TestDomesticGuide(unittest.TestCase):
             self.assertNotIn("999%", text)
         self.assertIn("抗打断、回血、增防", page)
         self.assertEqual(len(list(self.paths.chars_dir.glob("*.json"))), 1)
+
+    def test_rechecked_simulator_refreshes_a_complete_guide_once_without_changing_gains(self):
+        previous = deepcopy(self.plan)
+        previous["checked"] = "2026-12-21"
+        previous["benchmark"]["version"] = "2.33"
+        with patch.object(cn_guide, "_bundled", return_value=json.dumps(previous, ensure_ascii=False).encode()):
+            old, _ = self._sync()
+            self.assertTrue(self.game.check_guide_readiness(old).ready)
+            self.assertFalse(self.game.needs_profile_update(old))
+        self.assertTrue(self.game.needs_profile_update(old))
+        current, md = self._sync(on_query=True)
+        self.assertEqual(current["meta"]["cn_guide"]["checked"], "2026-12-28")
+        self.assertIn("异环战力云 V3.29", md)
+        self.assertNotIn("异环战力云 V2.33", md)
+        self.assertEqual(current["character"]["awakenings"], old["character"]["awakenings"])
+        self.assertFalse(self.game.needs_profile_update(current))
+        with patch.object(self.game, "probe_catalog") as probe, patch.object(self.game, "sync_all") as sync:
+            self.game.ensure_character_card("妮夏", data_dir=self.root.data_dir)
+            probe.assert_not_called()
+            sync.assert_not_called()
 
     def test_new_bundle_bypasses_pending_cooldown_without_template_change_then_reuses_png(self):
         p = self.paths.cards_dir / "妮夏.png"

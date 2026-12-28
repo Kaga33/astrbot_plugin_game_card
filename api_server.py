@@ -57,10 +57,11 @@ from core.materials import (
 
 _CATALOG_CACHE = CatalogCache()
 _SYNC_COOLDOWN_LOCK = threading.Lock()
-_LAST_ONLINE_SYNC_AT: dict[tuple[Path, str, str], float] = {}
+_SyncKey = tuple[Path, str, str]
+_LAST_ONLINE_SYNC_AT: dict[_SyncKey, float] = {}
 
 
-def _reserve_online_sync(key: tuple[Path, str, str], cooldown: float) -> int:
+def _reserve_online_sync(key: _SyncKey, cooldown: float, reserved: dict[_SyncKey, float] | None = None) -> int:
     """所有联网入口按同一角色计时。返回需等待的秒数，0 表示已取得本次名额。"""
     with _SYNC_COOLDOWN_LOCK:
         now = time.monotonic()
@@ -70,6 +71,8 @@ def _reserve_online_sync(key: tuple[Path, str, str], cooldown: float) -> int:
         if last_ts is not None and (remaining := cooldown - (now - last_ts)) > 0:
             return math.ceil(remaining)
         _LAST_ONLINE_SYNC_AT[key] = now
+        if reserved is not None:
+            reserved[key] = now
         return 0
 
 
@@ -254,11 +257,12 @@ def dispatch_api_request(
 
         force_render = (qs.get("refresh") or ["0"])[0].lower() in ("1", "true", "yes")
         force_sync = (qs.get("sync") or ["0"])[0].lower() in ("1", "true", "yes")
+        reserved: dict[_SyncKey, float] = {}
 
         def reserve(stem: str) -> int:
             # 只有需要联网的已消歧角色占用名额。前缀、英文标识和所有外号使用同一个键。
             key = (paths.data_dir, adapter.game_id, normalize_key(stem) or stem)
-            return _reserve_online_sync(key, sync_cooldown_seconds)
+            return _reserve_online_sync(key, sync_cooldown_seconds, reserved)
 
         try:
             kwargs: dict[str, Any] = {
@@ -276,6 +280,11 @@ def dispatch_api_request(
             canonical, card_path = adapter.ensure_character_card(raw_name, **kwargs)
             png_bytes = adapter.load_card_image(paths.for_game(adapter.game_id), card_path)
         except CardDeliveryHeld as exc:
+            # 阶段二才确认的预告也不占冷却。旧请求不能撤回其他请求新取得的名额。
+            with _SYNC_COOLDOWN_LOCK:
+                for key, stamp in reserved.items():
+                    if _LAST_ONLINE_SYNC_AT.get(key) == stamp:
+                        _LAST_ONLINE_SYNC_AT.pop(key)
             return HTTPStatus.CONFLICT, "application/json; charset=utf-8", _json_bytes({"error": str(exc)}), {}
         except CardRecoveryError:
             return _recovery_unavailable()

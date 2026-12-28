@@ -1,11 +1,12 @@
 """发出文字、图片、进度和明细前，最后的库存回读也可能遇到来源变动。"""
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from unittest.mock import patch
 
 from core import CatalogEntry
-from core.atlas import catalog_rows
 from core.choices import Menu
+from core.preview_state import PreviewCheck
 from core.saved_plans import PlanStore
 from tests.test_materials import WW, profile, query, store_card
 from tests.test_personal_lineups import PersonalCommandCase
@@ -22,7 +23,9 @@ class LastInventoryRead(PersonalCommandCase):
         store_card(self.plugin.paths, profile())
 
     def hold(self):
-        self.plugin._atlas_catalog[WW] = catalog_rows([CatalogEntry("1", "长离", is_preview=True)])
+        PreviewCheck(self.plugin.paths, WW).publish(
+            [CatalogEntry("1", "长离", is_preview=True)], datetime.now(timezone.utc), query=True,
+        )
 
     async def changed_during_read(self, command, change, *, at=2):
         read = self.service.inventory.read
@@ -57,6 +60,24 @@ class LastInventoryRead(PersonalCommandCase):
     async def test_preview_suppresses_detail_on_already_open_page(self):
         self.assertIn("贝币", await self.cmd("计划 主队"))
         self.assertIn("预告", await self.changed_during_read("明细 1", self.hold, at=1))
+
+    async def test_partial_repair_does_not_release_an_unverified_member_or_old_page(self):
+        def damaged():
+            self.hold()
+            previous = PreviewCheck(self.plugin.paths, WW)
+            previous.path.write_text("{", encoding="utf-8")
+            PreviewCheck(self.plugin.paths, WW).publish(
+                [CatalogEntry("2", "安娜", is_preview=False)], datetime.now(timezone.utc), query=True,
+            )
+
+        self.assertIn("贝币", await self.cmd("计划 主队"))
+        self.assertIn("待核实", await self.changed_during_read("明细 1", damaged, at=1))
+        self.assertIn("待核实", await self.cmd("库存 1+=2", message_id="queued"))
+        PreviewCheck(self.plugin.paths, WW).publish(
+            [CatalogEntry("1", "长离", is_preview=False)], datetime.now(timezone.utc), query=True,
+        )
+        self.assertIn("重复投递", await self.cmd("库存 1+=2", message_id="queued"))
+        self.assertEqual(self.service.inventory.read(self.scope)[WW], {"贝币": 1})
 
     async def test_plan_replacement_during_read_discards_rendered_image(self):
         def replace_plan():
