@@ -20,6 +20,10 @@ _locks_guard = threading.Lock()
 _held = threading.local()
 
 
+class DurabilityError(OSError):
+    """文件已原子替换或删除，随后同步目录失败。已执行的增量不能重做。"""
+
+
 @contextmanager
 def file_lock(path: Path) -> Iterator[None]:
     """同一路径的短临界区跨进程互斥，同一线程可重入。不得跨网络请求或 await 持有。"""
@@ -86,8 +90,9 @@ def staging_file(target: Path) -> Iterator[Path]:
     try:
         yield tmp
         os.replace(tmp, target)
-    finally:
+    except BaseException:
         tmp.unlink(missing_ok=True)
+        raise
 
 
 def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
@@ -103,4 +108,7 @@ def durable_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> 
             stream.write(content.encode(encoding))
             stream.flush()
             os.fsync(stream.fileno())
-    sync_directory(path.parent)
+    try:
+        sync_directory(path.parent)
+    except OSError as exc:
+        raise DurabilityError(*exc.args) from exc

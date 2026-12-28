@@ -95,7 +95,7 @@ class InventoryPageGuard(PersonalCommandCase):
         for action in ("计划 主队", "合算 主队 副队"):
             with self.subTest(action=action):
                 self.assertIn("贝币", await self.cmd(action))
-                async with self.waiting("库存 1=22 2=8", "set_amounts") as work:
+                async with self.waiting("库存 1=22 2=8", "edit") as work:
                     self.other.save(self.scope, "主队", query("ww 长离 技能"), overwrite=True)
                 self.assertIn("已更新", await work)
                 self.assertEqual({}, self.inventory.read(self.scope))

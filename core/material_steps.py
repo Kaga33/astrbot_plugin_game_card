@@ -37,6 +37,21 @@ class Portion:
         return not self.slot and self.interval is None
 
 
+def portion_costs(group: Group, steps: dict[str, Steps], part: Portion) -> Amounts:
+    """取单项或区间的已核实用量。整组汇总由档案直接提供，可能还包括额外项目。"""
+    if part.whole:
+        raise ValueError("整组用量请使用档案汇总")
+    totals: Counter[str] = Counter()
+    for key in (part.slot,) if part.slot else group.slots:
+        rows = steps[group.key][key]
+        if part.interval:
+            start, end = part.interval
+            rows = rows[start - group.start:end - group.start]
+        for row in rows:
+            totals.update(row)
+    return dict(totals)
+
+
 def _runs(levels: set[int]):
     """只合并相邻的升级步骤，保留区间之间未选择的空档。"""
     for start in sorted(levels):

@@ -11,7 +11,7 @@ from typing import Generic, TypeVar
 
 from .choices import Scope
 from .paths import checked_game_id, resolved_runtime_path
-from .storage import durable_write_text, file_lock, sync_directory
+from .storage import DurabilityError, durable_write_text, file_lock, sync_directory
 
 T = TypeVar("T", bound=dict)
 
@@ -77,7 +77,10 @@ class UserRecords(Generic[T]):
             durable_write_text(path, json.dumps({"format": 1, "games": self._encode(current)}, ensure_ascii=False))
         else:
             path.unlink(missing_ok=True)
-            sync_directory(path.parent)
+            try:
+                sync_directory(path.parent)
+            except OSError as exc:
+                raise DurabilityError(*exc.args) from exc
 
     def clear(self, scope: Scope, game: str | None) -> int:
         path = self._path(scope)

@@ -16,9 +16,11 @@ from core.help_card import (
     render_help_card_png,
     render_help_html_file_to_png,
 )
+from core.material_steps import WW_SKILLS
 from core.material_view import material_html, render_materials
 from core.materials import CombinedQuery, MaterialQuery, build_plan, read_plan
 from core.renderer import render_single_json
+from core.upgrade_progress import build_progress
 
 
 def check(paths: RuntimePaths) -> None:
@@ -74,13 +76,30 @@ def check(paths: RuntimePaths) -> None:
     combined = build_plan(CombinedQuery(tuple(("长计划名" * 4 + str(i), team_query.target())
                                             for i in range(4))), "鸣潮", cards)
     assert combined.items[0].duplicate == 3 * combined.items[0].need
+    progress = build_progress(team_query, "鸣潮", cards, {"贝币": 999_999_999_999})
+    shared = build_progress(combined.query, "鸣潮", cards, {})
+    # 最长技能区间，四个计划共八名角色。另验单人全部达标时没有下一步。
+    skill = MaterialQuery(game, (name,), "技能", interval=(1, 10))
+    owners = tuple("技能样本·" * 6 + str(i) for i in range(8))
+    skills = CombinedQuery(tuple((f"第{i + 1}队", replace(skill, names=owners[i * 2:i * 2 + 2])) for i in range(4)))
+    skill_cards = [
+        {"character": {"name": owner}, "meta": {"game_id": game}, "materials": {
+            "skill_upgrade": [{"name": "贝币", "count": 50}],
+            "steps": {"skill_upgrade": {slot: [{"贝币": 1}] * 9 for slot in WW_SKILLS} | {"分支": [{"贝币": 5}]}},
+        }} for owner in owners
+    ]
+    full_team = build_progress(skills, "鸣潮", skill_cards, {"贝币": 320})
+    done = build_progress(replace(skill, names=owners[:1]), "鸣潮", skill_cards[:1], {"贝币": 45})
+    assert full_team.progress.completed == 64 and full_team.rows[0].missing == 40
+    assert done.progress.completed == done.progress.total == 9 and not done.rows
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
             page = browser.new_page(viewport={"width": 900, "height": 1200}, offline=True)
             requests = []
             page.on("request", lambda req: requests.append(req.url[:80]))
-            for case in (plan, replace(plan, query=replace(query, page=2)), deficit, partial, complete, team, combined):
+            for case in (plan, replace(plan, query=replace(query, page=2)), deficit, partial, complete, team, combined,
+                         progress, shared, full_team, done):
                 page.set_content(material_html(gp, case), wait_until="load")
                 page.evaluate("() => document.fonts.ready")
                 checked = page.evaluate("""() => {
@@ -98,11 +117,23 @@ def check(paths: RuntimePaths) -> None:
                               i.offsetHeight <= parseFloat(getComputedStyle(i).lineHeight) + 1 &&
                               parseFloat(getComputedStyle(i).fontSize) >= 11)];
                 }""")
-                goals = 0 if case.combined else len(case.query.individual)
+                goals = 0 if case.combined or case.progress else len(case.query.individual)
                 assert checked == [900, len(case.rows), True, goals, True, True], checked
-                if case.combined:
+                if case.progress:
+                    members = case.progress.members
+                    assert page.locator(".track strong").all_text_contents() == [m.name for m in members]
+                    assert page.locator(".levels .paid").count() == case.progress.completed
+                    assert page.locator(".levels .next").count() == sum(m.reached < m.end for m in members)
+                    assert page.locator(".levels span:not(.from)").count() == case.progress.total
+                    assert page.locator(".complete").count() == int(not case.rows)
+                    assert "保存计划" not in page.locator("footer").inner_text()
+                    if case.combined:
+                        assert "、".join(case.query.titles) in page.locator(".game").text_content()
+                elif case.combined:
                     assert page.locator(".plans b").all_text_contents() == list(case.query.titles)
                     assert "保存计划" not in page.locator("footer").inner_text()
+                if case.progress_hint:
+                    assert case.progress_hint in page.locator("footer").text_content()
                 if case.saved_name:
                     assert case.saved_name in page.locator(".game").inner_text()
                 if case.trial:
@@ -130,7 +161,7 @@ def check(paths: RuntimePaths) -> None:
     size = render_help_html_file_to_png(html, exported)
     assert size[0] == 1800 and exported.read_bytes() == help_png.read_bytes()
     print("帮助卡", size)
-    print("离线渲染、翻页、长数字、坏图保护和帮助卡校验通过")
+    print("离线渲染、翻页、长数字、升级进度、坏图保护和帮助卡校验通过")
 
 
 if __name__ == "__main__":

@@ -201,7 +201,7 @@ async def _test():
     queue = asyncio.Queue()
     astrbot_config["provider_settings"]["enable"] = False
     astrbot_config["admins_id"] = ["bot-admin"]
-    astrbot_config["platform_settings"]["rate_limit"]["count"] = 90
+    astrbot_config["platform_settings"]["rate_limit"]["count"] = 120
     providers = SimpleNamespace(llm_tools=FunctionToolManager(), get_using_provider=lambda **kw: None,
                                 get_using_provider_async=AsyncMock(return_value=None))
     ctx = Context(queue, astrbot_config, db_helper, providers,
@@ -218,12 +218,12 @@ async def _test():
     commands = 0
     single_replies = 0
 
-    async def command(sid, cmd, expected_handler, *, sender="operator"):
+    async def command(sid, cmd, expected_handler, *, sender="operator", message_id=None):
         nonlocal commands, single_replies
         commands += 1
         msg = AstrBotMessage()
         msg.type = MessageType.GROUP_MESSAGE
-        msg.self_id, msg.message_id = "bot", str(commands)
+        msg.self_id, msg.message_id = "bot", message_id or str(commands)
         msg.sender = MessageMember(sender, "管理员")
         msg.message_str, msg.message = cmd, [Plain(cmd)]
         msg.session_id = msg.group_id = sid
@@ -355,6 +355,8 @@ async def _test():
         assert isinstance(expired, Plain) and "过期" in expired.text
         stored = await command("a", "/一图流 库存 鸣潮", "cmd_yituliu_alias")
         assert isinstance(stored, Plain) and "30,000" in stored.text
+        no_undo = await command("a", "/card 撤销库存", "on_card_direct_query")
+        assert isinstance(no_undo, Plain) and "没有可撤销" in no_undo.text
         targets = await command("a", "/一图流 我的计划 鸣潮", "cmd_yituliu_alias")
         assert isinstance(targets, Plain) and "主队" in targets.text and SAMPLE in targets.text
         reopened = await command("a", "/card 计划 主队 缺口", "on_card_direct_query")
@@ -432,6 +434,18 @@ async def _test():
         assert isinstance(combined, Plain) and "需 90,000　有 30,000　缺 60,000" in combined.text
         detail = await command("a", "/card 明细 1", "on_card_direct_query")
         assert isinstance(detail, Plain) and "重叠部分已扣除 20,000" in detail.text
+        progress = await command("a", "/card 进度", "on_card_direct_query")
+        assert isinstance(progress, Plain) and "同步可升 0/4 步" in progress.text and "缺 40,000" in progress.text
+        stock = await command("a", "/card 库存 1+=4万", "on_card_direct_query", message_id="delivery-1")
+        assert isinstance(stock, Plain) and "30,000→70,000" in stock.text
+        retry = await command("a", "/card 库存 1+=4万", "on_card_direct_query", message_id="delivery-1")
+        assert isinstance(retry, Plain) and "重复投递" in retry.text
+        refreshed = await command("a", "/一图流 刷新", "cmd_yituliu_alias")
+        assert isinstance(refreshed, Plain) and "同步可升 3/4 步" in refreshed.text and "缺 20,000" in refreshed.text
+        undone = await command("a", "/一图流 撤销库存", "cmd_yituliu_alias")
+        assert isinstance(undone, Plain) and "70,000→30,000" in undone.text
+        goal = await command("a", "/card 清单", "on_card_direct_query")
+        assert isinstance(goal, Plain) and "需 90,000　有 30,000　缺 60,000" in goal.text
         ready = await command("a", "/card 备齐 本页", "on_card_direct_query")
         assert isinstance(ready, Plain) and "贝币 30,000→90,000" in ready.text
         again = await command("a", "/一图流 备齐 1", "cmd_yituliu_alias")
