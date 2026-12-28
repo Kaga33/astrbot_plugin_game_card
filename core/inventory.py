@@ -2,23 +2,32 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
+import threading
 import time
 from collections import OrderedDict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 from .choices import ATLAS_TTL, Scope
+from .inventory_revisions import EmptyRevisions
 from .material_steps import Amounts, valid_count, valid_label
 from .materials import Material, MaterialError
 from .paths import RuntimePaths, checked_game_id
 from .renderer import _file_revision
-from .storage import file_lock
+from .storage import DurabilityError, file_lock
 from .user_records import UserRecords
 
 Inventory = dict[str, Amounts]
-Changes = dict[str, tuple[int, int]]
+
+
+class Changes(dict[str, tuple[int, int]]):
+    """回报实际变动。只有在成功保留可核验的修订后才能提示用户撤销。"""
+
+    can_undo = False
 
 
 @dataclass(frozen=True)
@@ -31,14 +40,14 @@ class _Undo:
     expires: float
     game: str
     changes: tuple[tuple[str, int, int], ...]
-    revision: tuple[int, int, int] | None
+    revision: tuple[int, int, int] | bytes
 
 
 def _apply(current: Amounts, updates: Mapping[str, int | Delta], minimum: bool) -> Changes:
     """不落盘也不修改传入值。整批通过后才交给写入逻辑。"""
     if not updates:
         raise MaterialError("库存数据为空，本次未修改。")
-    changes = {}
+    changes = Changes()
     for name, entry in updates.items():
         if not valid_label(name):
             raise MaterialError("材料名无效，本次未修改。")
@@ -71,30 +80,73 @@ class InventoryStore(UserRecords[Inventory]):
     def __init__(self, paths: RuntimePaths):
         super().__init__(paths.data_dir / "inventories", "材料库存", _decode, MaterialError)
 
-        # 与库存文件共用写锁。只在本实例中短时保留，不写聊天标识、消息或历史库存到磁盘。
+        # 撤销记录与库存文件共用写锁。服务层可在取得文件锁前拒绝指令，消息去重另用短锁。
         self._last: OrderedDict[Path, _Undo] = OrderedDict()
+        self._empty = EmptyRevisions(self.folder)
         self._seen: OrderedDict[bytes, float] = OrderedDict()
+        self._seen_lock = threading.Lock()
 
-    def _check_event(self, path: Path, message_id: str) -> bytes:
-        now = time.monotonic()
-        while self._last and next(iter(self._last.values())).expires <= now:
-            self._last.popitem(last=False)
-        while self._seen and next(iter(self._seen.values())) <= now:
-            self._seen.popitem(last=False)
-        if not message_id:
+    @staticmethod
+    def _event_key(scope: Scope, message_id: str) -> bytes:
+        if (not isinstance(message_id, str) or message_id.strip() in ("", "0") or not isinstance(scope, tuple)
+                or len(scope) != 2 or not all(isinstance(s, str) and s.strip() for s in scope)):
             return b""
-        key = hashlib.sha256((path.stem + ":" + message_id).encode("utf-8")).digest()
-        if key in self._seen:
-            raise MaterialError("这条库存指令已处理，重复投递未再次修改。")
-        return key
+        return hashlib.sha256(json.dumps((*scope, message_id.strip()), ensure_ascii=True).encode("ascii")).digest()
 
-    def _record_event(self, key: bytes) -> None:
-        if key:
-            self._seen[key] = time.monotonic() + ATLAS_TTL
+    def _event(self, key: bytes, *, record: bool) -> None:
+        with self._seen_lock:
+            now = time.monotonic()
+            while self._seen and next(iter(self._seen.values())) <= now:
+                self._seen.popitem(last=False)
+            if not record and key in self._seen:
+                raise MaterialError("这条库存指令已处理，重复投递未再次修改。")
+            if record and key:
+                self._seen.setdefault(key, now + ATLAS_TTL)
             if len(self._seen) > 4096:
                 self._seen.popitem(last=False)
 
-    def _commit(self, path: Path, data: Inventory, game: str, changes: Changes) -> None:
+    def reject(self, scope: Scope, message_id: str) -> None:
+        """只标记已明确拒绝的指令，不访问文件，也不续期已经处理过的消息。"""
+        self._event(self._event_key(scope, message_id), record=True)
+
+    @contextmanager
+    def _mutation(self, scope: Scope, message_id: str) -> Iterator[tuple[Path, bytes]]:
+        path = self._path(scope)
+        key = self._event_key(scope, message_id)
+        with file_lock(self.folder / ".lock"):
+            now = time.monotonic()
+            while self._last and next(iter(self._last.values())).expires <= now:
+                self._last.popitem(last=False)
+            self._empty.sweep(now)
+            self._event(key, record=False)
+            try:
+                yield path, key
+            except MaterialError:
+                # 余额不足、无可撤销记录等拒绝不能在重投时作用于新库存。
+                self._event(key, record=True)
+                raise
+
+    def _persist(self, path: Path, data: Inventory, key: bytes, *, unchanged: bool = False) -> None:
+        # 等待计划和档案锁时，同一条消息可能已被入口层判定为过期。
+        if key:
+            self._event(key, record=False)
+        if not data:
+            # 所有删除路径都要先撤销旧的空库存标记，包括清空已不存在的文件。
+            self._empty.discard(path)
+        # 清空未登记的游戏时内容相同，靠替换产生的新修订使旧撤销失效。
+        try:
+            if not unchanged or data:
+                self._save(path, data)
+        except DurabilityError as exc:
+            # 已执行的替换由存储层明确标记。替换前的共享冲突即使无法回读也能重试。
+            self._last.pop(path, None)
+            raise MaterialError("库存变更已写入，但无法确认持久化。请用 /card 库存 核对，不要重复登记。") from exc
+        # 先确认消息，后续读取修订或登记撤销失败也不能再次累计。
+        self._event(key, record=True)
+        self._last.pop(path, None)
+
+    def _commit(self, path: Path, data: Inventory, game: str, changes: Changes, key: bytes) -> None:
+        has_marker = not data and self._empty.exists(path)
         current = data.setdefault(game, {})
         for name, (_, n) in changes.items():
             if n:
@@ -103,66 +155,79 @@ class InventoryStore(UserRecords[Inventory]):
                 current.pop(name, None)
         if not current:
             data.pop(game)
-        self._save(path, data)
+        self._persist(path, data, key)
+        if has_marker:
+            # 写入失败时原撤销仍然有效，只有确认写入成功后才清除空库存修订。
+            try:
+                self._empty.discard(path)
+            except OSError as exc:
+                raise MaterialError("库存变更已写入，但未能清理旧撤销标记。请联系管理员检查。") from exc
 
-    def set_amounts(self, scope: Scope, game: str, amounts: Amounts) -> int:
-        return len(self.edit(scope, game, amounts))
+    def set_amounts(self, scope: Scope, game: str, amounts: Amounts, *,
+                    guard: AbstractContextManager[None] | None = None) -> int:
+        return len(self.edit(scope, game, amounts, guard=guard))
 
-    def mark_ready(self, scope: Scope, game: str, amounts: Amounts, *, message_id: str = "") -> Changes:
+    def mark_ready(self, scope: Scope, game: str, amounts: Amounts, *, message_id: str = "",
+                   guard: AbstractContextManager[None] | None = None) -> Changes:
         """只补到用户确认的用量。在写锁内复查最新持有量，保留超出的部分。"""
-        return self.edit(scope, game, amounts, minimum=True, message_id=message_id)
+        return self.edit(scope, game, amounts, minimum=True, message_id=message_id, guard=guard)
 
     def edit(self, scope: Scope, game: str, updates: Mapping[str, int | Delta], *,
-             minimum: bool = False, message_id: str = "") -> Changes:
+             minimum: bool = False, message_id: str = "", guard: AbstractContextManager[None] | None = None) -> Changes:
         checked_game_id(game)
-        path = self._path(scope)
-        with file_lock(self.folder / ".lock"):
-            event = self._check_event(path, message_id)
+        with self._mutation(scope, message_id) as (path, key):
             data = self._read(path)
             changes = _apply(data.get(game, {}), updates, minimum)
-            if changes:
-                self._commit(path, data, game, changes)
-                self._last.pop(path, None)
-                entries = tuple((name, old, new) for name, (old, new) in changes.items())
-                self._last[path] = _Undo(time.monotonic() + ATLAS_TTL, game, entries, _file_revision(path))
-                if len(self._last) > 512:
-                    self._last.popitem(last=False)
-            self._record_event(event)
+            with guard if guard is not None else nullcontext():
+                if not changes:
+                    self._event(key, record=True)
+                    return changes
+                self._commit(path, data, game, changes, key)
+            try:
+                revision = _file_revision(path) if data else self._empty.issue(path)
+            except OSError:
+                return changes
+            if revision is None:
+                return changes
+            entries = tuple((name, old, new) for name, (old, new) in changes.items())
+            self._last[path] = _Undo(time.monotonic() + ATLAS_TTL, game, entries, revision)
+            if len(self._last) > 512:
+                self._last.popitem(last=False)
+            changes.can_undo = True
             return changes
 
     def undo(self, scope: Scope, *, message_id: str = "") -> tuple[str, Changes]:
-        path = self._path(scope)
         expired = "当前会话没有可撤销的库存登记。只可在 2 分钟内撤销最近一次实际修改。"
-        if not self.folder.exists():
-            raise MaterialError(expired)
-        with file_lock(self.folder / ".lock"):
-            event = self._check_event(path, message_id)
+        with self._mutation(scope, message_id) as (path, key):
             previous = self._last.get(path)
             if not previous:
                 raise MaterialError(expired)
             data = self._read(path)
             current = data.get(previous.game, {})
-            if (_file_revision(path) != previous.revision
-                    or any(current.get(name, 0) != new for name, _, new in previous.changes)):
+            revision = _file_revision(path)
+            if isinstance(previous.revision, bytes):
+                valid = revision is None and self._empty.matches(path, previous.revision)
+            else:
+                valid = revision == previous.revision
+            if not valid or any(current.get(name, 0) != new for name, _, new in previous.changes):
                 self._last.pop(path, None)
                 raise MaterialError("库存已变动，未撤销。请用 /card 库存 核对最新记录。")
-            changes = {name: (new, old) for name, old, new in previous.changes}
-            self._commit(path, data, previous.game, changes)
-            self._last.pop(path)
-            self._record_event(event)
+            changes = Changes((name, (new, old)) for name, old, new in previous.changes)
+            self._commit(path, data, previous.game, changes, key)
             return previous.game, changes
 
     def clear(self, scope: Scope, game: str | None, *, message_id: str = "") -> int:
-        path = self._path(scope)
+        if game is not None:
+            checked_game_id(game)
         # 即使首次清空没有库存，也要记住消息，重投时不能删掉随后登记的库存。
-        if not message_id and not self.folder.exists():
-            return super().clear(scope, game)
-        with file_lock(self.folder / ".lock"):
-            event = self._check_event(path, message_id)
-            removed = super().clear(scope, game)
-            # 主动清空后即使文件已经不存在，也不能从上次归零操作中恢复旧值。
-            self._last.pop(path, None)
-            self._record_event(event)
+        with self._mutation(scope, message_id) as (path, key):
+            data = self._read(path)
+            if game is None:
+                removed = sum(map(len, data.values()))
+                data.clear()
+            else:
+                removed = len(data.pop(game, {}))
+            self._persist(path, data, key, unchanged=not removed)
             return removed
 
 

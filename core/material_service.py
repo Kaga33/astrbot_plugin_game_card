@@ -41,7 +41,14 @@ _INVENTORY = {"库存", "清空库存", "明细", "备齐", "撤销库存"}
 _EXPIRED = "材料清单未打开或已过期，请重新查询，例如 /card 材料 异环 妮夏。"
 _CHANGED = "材料清单已变动，请重新查询。"
 _SCOPE = "无法确认当前会话和发送者，未读取或修改库存。"
-_UNDO_HINT = "2 分钟内可发 /card 撤销库存。"
+
+
+def _undo_hint(changes: Changes) -> str:
+    if not changes:
+        return ""
+    if not changes.can_undo:
+        return "本次变更已保存，未能保留撤销记录。"
+    return "2 分钟内可发 /card 撤销库存。"
 
 
 def _changes_text(changes: Changes) -> str:
@@ -212,14 +219,14 @@ class MaterialService:
                 if not changes:
                     return f"库存已满足所选用量，本次未修改。发送 {follow} 重新查看。"
                 return (f"《{self.labels[gid]}》已按需求登记 {len(changes)} 种材料。{_changes_text(changes)}\n"
-                        f"原有更高库存已保留。发送 {follow} 重新查看。{_UNDO_HINT}")
+                        f"原有更高库存已保留。发送 {follow} 重新查看。{_undo_hint(changes)}")
             changes = await asyncio.to_thread(self.inventory.edit, scope, gid, updates, message_id=message_id)
             if any(isinstance(n, Delta) for n in updates.values()):
                 values = _changes_text(changes)
             else:
                 values = "、".join(f"{k}={v:,}" for k, v in updates.items())
             return (f"《{self.labels[gid]}》已更新 {len(changes)} 种库存。{values}\n"
-                    f"发送 {follow} 查看还缺哪些，或 /card 清单 查看全部。" + (_UNDO_HINT if changes else ""))
+                    f"发送 {follow} 查看还缺哪些，或 /card 清单 查看全部。{_undo_hint(changes)}")
         parts = args.split()
         game = resolve_game_id(parts[0], adapters=list(self.adapters.values())) if parts else None
         if action == "清空库存":
@@ -254,7 +261,13 @@ class MaterialService:
                     render: Callable[[GameRuntimePaths, MaterialPlan], Awaitable[object]],
                     selected: MaterialQuery | None = None, *, message_id: str = "") -> object:
         if action in _INVENTORY:
-            return await self._inventory(scope, action, args, message_id)
+            try:
+                return await self._inventory(scope, action, args, message_id)
+            except MaterialError:
+                # 旧编号、失效页面等可能在进入库存锁前已被拒绝。只记写指令，读写故障仍可重试。
+                if action in {"清空库存", "撤销库存", "备齐"} or (action == "库存" and ("=" in args or "＝" in args)):
+                    self.inventory.reject(scope, message_id)
+                raise
         if action in _MANAGE:
             return await self._manage_plans(scope, action, args)
         previous = self.menus.get(scope)
