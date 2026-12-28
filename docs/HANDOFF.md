@@ -1,5 +1,13 @@
 # 多游戏角色卡交接
 
+## v3.4.5 正式版 · 递卡猫图标
+
+2026-12-28（北京时间）。[正式版及安装包](https://github.com/Kaga33/astrbot_plugin_game_card/releases/tag/v3.4.5)基于 v3.4.4。保留插件数据目录，更新并重载即可。依赖和配置不变，帮助卡缓存自动更新，无需清缓存、重新订阅或同步角色。
+
+- **使用位置**。插件市场和 README 使用[橙底递卡猫](../logo.png)，帮助卡使用[透明金边版](../assets/logo.png)。[帮助卡表头](../templates/help.html)保留 74px 图标位，去掉方底、外框和光晕。[帮助卡加载器](../core/help_card.py)优先读取资源目录的 PNG、SVG，缺图时内嵌透明矢量猫。角色攻略长图和各游戏图标保持原样。见[设计规范](../DESIGN.md)和[帮助卡预览](preview_help.jpg)。
+- **离线验证**。Ubuntu 独立源码副本 677 项单测全部通过。Windows 通过 672 项，另 5 项符号链接用例在 Ubuntu 通过。Chromium 验证正常图、缺图回退、缓存更新及再次命中。导出的 HTML 重渲染结果与直接生成的 1800×4496 PNG 一致，表头以下像素与改动前一致。四款游戏角色模板摘要未变，长离本地副本重绘的 1800×6702 PNG 与改动前逐字节相同。
+- **安装包**。从[发布提交](https://github.com/Kaga33/astrbot_plugin_game_card/tree/v3.4.5)导出 `astrbot_plugin_game_card-v3.4.5.zip`，顶层为 `astrbot_plugin_game_card/`，可用同版 `SHA256SUMS.txt` 核对。未在真实插件市场和聊天客户端验收。
+
 ## v3.4.4 正式版 · 角色图鉴、配队与养成进度
 
 2026-12-28（北京时间）。[正式版及安装包](https://github.com/Kaga33/astrbot_plugin_game_card/releases/tag/v3.4.4)汇总自 v2.7.2 以来的改动。[#1](https://github.com/Kaga33/astrbot_plugin_game_card/pull/1)、[#2](https://github.com/Kaga33/astrbot_plugin_game_card/pull/2)、[#3](https://github.com/Kaga33/astrbot_plugin_game_card/pull/3) 已依次合入 main，合入提交为 `f25ac4f`、`903c99d` 和 `4c5686e`。发布提交仅更新版本号、[更新日志](../CHANGELOG.md)和本交接。下方 v2.8.0 至 v3.4.3 为各阶段的开发与验证记录。

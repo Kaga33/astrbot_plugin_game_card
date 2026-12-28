@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import json
 import sys
@@ -10,6 +11,7 @@ import unittest
 from http import HTTPStatus
 from pathlib import Path
 from unittest import mock
+from xml.etree import ElementTree
 
 from api_server import dispatch_api_request
 from cli import main as cli_main
@@ -26,7 +28,7 @@ from core import (
     load_game_icon_data_uri,
     load_logo_data_uri,
 )
-from core.paths import ROOT_DIR
+from core.paths import LOGO_PATH, ROOT_DIR, ROOT_LOGO_PATH
 from tests.test_phase4_scheduler import (
     _FakeEvent,
     _ImmediateLock,
@@ -46,6 +48,40 @@ class _FakeContext:
 
 
 class TestPhase5HelpAndInterfaces(unittest.TestCase):
+    def test_market_and_help_logos_are_distinct(self) -> None:
+        from PIL import Image
+
+        with Image.open(ROOT_LOGO_PATH) as market:
+            self.assertEqual((market.format, market.size, market.mode), ("PNG", (512, 512), "RGB"))
+            market.load()
+        with Image.open(LOGO_PATH) as help_logo:
+            self.assertEqual((help_logo.format, help_logo.size, help_logo.mode), ("PNG", (256, 256), "RGBA"))
+            self.assertEqual(help_logo.getextrema()[3], (0, 255))
+            for x in (0, help_logo.width - 1):
+                for y in (0, help_logo.height - 1):
+                    self.assertEqual(help_logo.getpixel((x, y))[3], 0)
+        self.assertEqual(base64.b64decode(load_logo_data_uri().split(",", 1)[1]), LOGO_PATH.read_bytes())
+
+    def test_help_logo_falls_back_to_cat_without_market_tile(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            assets = Path(tmp) / "assets"
+            assets.mkdir()
+            paths = RuntimePaths.from_data_dir(tmp)
+            ctx = build_help_context(runtime_paths=paths, adapters=[])
+            with mock.patch("core.help_card.BUNDLED_ASSETS_DIR", assets):
+                fallback = build_help_context(runtime_paths=paths, adapters=[])
+            self.assertNotEqual(compute_help_cache_key(ctx), compute_help_cache_key(fallback))
+            prefix, payload = fallback["logo_uri"].split(",", 1)
+            self.assertEqual(prefix, "data:image/svg+xml;base64")
+            svg = ElementTree.fromstring(base64.b64decode(payload))
+            self.assertEqual(svg.findtext("{http://www.w3.org/2000/svg}title"), "递卡猫")
+
+            (assets / "logo.png").touch()
+            self.assertEqual(load_logo_data_uri(assets), fallback["logo_uri"])
+            custom = b'<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>'
+            (assets / "logo.svg").write_bytes(custom)
+            self.assertEqual(base64.b64decode(load_logo_data_uri(assets).split(",", 1)[1]), custom)
+
     def test_help_assets_html_cache_hash_and_text_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             paths = RuntimePaths.from_data_dir(tmp)

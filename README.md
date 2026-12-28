@@ -1,5 +1,5 @@
 <div align="center">
-  <img src="logo.png" alt="astrbot_plugin_game_card Logo" width="128" />
+  <img src="logo.png" alt="多游戏角色一图流 · 递卡猫" width="128" />
   <h1>多游戏角色高清一图流 (astrbot_plugin_game_card)</h1>
   <p>支持 <b>《鸣潮》</b> · <b>《绝区零》</b> · <b>《明日方舟：终末地》</b> · <b>《异环》</b> 的插件化全角色高清一图流攻略工具</p>
   <p>三层零 LLM Token 混合管线 · 两阶段自动巡检 · 会话订阅就绪推送 · 暗色工业风 Help 卡片</p>
@@ -122,7 +122,7 @@ astrbot_plugin_game_card/
 │       ├── endfield/             # 明日方舟：终末地适配器与三层混合管线
 │       └── nte/                  # 异环适配器与三层混合管线
 ├── templates/                    # 共享 base.html 与分游戏/Help 模板
-├── assets/                       # 静态只读资产（logo.png、game_icons/、weapon_types/）
+├── assets/                       # 帮助卡透明图标 logo.png、game_icons/、weapon_types/
 ├── data/                         # 默认别名 aliases.json 和已核对的 guides/
 ├── tools/                        # 维护者用的原帖核对工具
 ├── docs/                         # 公开数据源实测规范与预览图
@@ -132,7 +132,7 @@ astrbot_plugin_game_card/
 ├── cli.py                        # 独立命令行入口
 ├── api_server.py                 # 轻量 HTTP 服务入口
 ├── sync_wiki.py                  # 旧版同步脚本兼容入口
-├── logo.png                      # 插件市场标准 Logo
+├── logo.png                      # 插件市场和项目首页的橙底递卡猫
 ├── metadata.yaml
 └── requirements.txt
 ```

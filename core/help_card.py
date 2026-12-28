@@ -20,7 +20,6 @@ from .paths import (
     GAME_ICONS_DIR,
     PLUGIN_NAME,
     ROOT_DIR,
-    ROOT_LOGO_PATH,
     TEMPLATES_DIR,
     RuntimePaths,
     get_runtime_paths,
@@ -37,20 +36,28 @@ _SAMPLE_CHARACTER_BY_GAME: dict[str, str] = {
     "nte": "异环 娜娜莉 一图流",
 }
 
-_FALLBACK_LOGO_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80" width="80" height="80">'
-    '<defs><linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">'
-    '<stop offset="0%" stop-color="#1b2636"/><stop offset="100%" stop-color="#0d131d"/>'
-    '</linearGradient><linearGradient id="jade" x1="0" y1="0" x2="1" y2="1">'
-    '<stop offset="0%" stop-color="#7fece1"/><stop offset="50%" stop-color="#28a89d"/>'
-    '<stop offset="100%" stop-color="#1a6e69"/>'
-    '</linearGradient></defs>'
-    '<rect x="0" y="0" width="80" height="80" fill="url(#bg)"/>'
-    '<rect x="9" y="9" width="62" height="62" rx="14" fill="#18202c" stroke="url(#jade)" stroke-width="4.5"/>'
-    '<path d="M40 18 L43 27 L48 29 L43 31 L40 40 L37 31 L32 29 L37 27 Z '
-    'M40 42 L44 50 L50 52 L44 54 L40 62 L36 54 L30 52 L36 50 Z" fill="#f3d26b"/>'
-    "</svg>"
-)
+_FALLBACK_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"
+    width="100" height="100" fill="#10090a" stroke="#f6d783" stroke-width="1.4" stroke-linejoin="round">
+  <title>递卡猫</title>
+  <path d="M7 41Q4 21 11 5Q14-3 37 19Q43 8 53 7L47 15Q53 12 58 14L54 17L62 19
+           Q86-3 89 5Q96 21 93 41L95 47L97 46Q96 50 93 52L96 52Q94 61 79 64
+           H21Q6 61 4 52L7 52Q4 50 3 46L5 47Z"/>
+  <g stroke="none">
+    <g id="left">
+      <path fill="#ff6954" d="M13 34Q12 22 16 12Q20 13 28 21Q19 25 13 34Z"/>
+      <path fill="#ffe825" d="M19 35Q36 37 45 48C41 63 14 60 19 35Z"/>
+      <path d="M30 37Q35 40 33 56Q29 51 30 37Z"/>
+    </g>
+    <use href="#left" transform="translate(100) scale(-1 1)"/>
+    <path fill="#fff4df" d="M47 52H53L50 56Z"/>
+  </g>
+  <g transform="rotate(-5 50 78)">
+    <rect x="15" y="60" width="70" height="36" rx="5" fill="#fff4df"/>
+    <path stroke="none" d="M50 64Q52 76 65 78Q52 80 50 92Q48 80 35 78Q48 76 50 64"/>
+    <path id="paw" d="M8 71C2 52 26 49 27 64Q27 69 22 68Q20 73 16 71Q11 76 8 71Z"/>
+    <use href="#paw" transform="translate(100) scale(-1 1)"/>
+  </g>
+</svg>"""
 
 
 def get_project_version(metadata_path: Path = ROOT_DIR / "metadata.yaml") -> str:
@@ -82,19 +89,17 @@ def _guess_mime(path: Path) -> str:
 
 
 def load_logo_data_uri(assets_dir: Path | None = None) -> str:
-    """将项目 Logo 编码为自包含 Base64 Data URI，缺失时自动回退矢量徽章。"""
+    """帮助卡只用透明版递卡猫，缺图时使用内置矢量图，避免回退到市场的橙色方底。"""
     base_dir = Path(assets_dir) if assets_dir is not None else BUNDLED_ASSETS_DIR
-    candidates = [
-        base_dir / "logo.png",
-        base_dir / "logo.svg",
-        ROOT_LOGO_PATH,
-    ]
-    for path in candidates:
-        if path.is_file() and path.stat().st_size > 0:
-            try:
-                return _encode_data_uri(path.read_bytes(), _guess_mime(path))
-            except OSError:
+    for path in (base_dir / "logo.png", base_dir / "logo.svg"):
+        try:
+            if not path.is_file():
                 continue
+            raw = path.read_bytes()
+        except OSError:
+            continue
+        if raw:
+            return _encode_data_uri(raw, _guess_mime(path))
     return _encode_data_uri(_FALLBACK_LOGO_SVG.encode("utf-8"), "image/svg+xml")
 
 

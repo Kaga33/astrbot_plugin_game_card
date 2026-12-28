@@ -59,26 +59,11 @@
     min-width: 0;
   }
 
-  .help-logo-wrap {
+  .help-logo {
     width: 74px;
     height: 74px;
-    border-radius: 12px;
-    background: rgba(12, 16, 26, 0.92);
-    border: 1.5px solid rgba(var(--accent-rgb), 0.55);
-    box-shadow: 0 0 18px rgba(var(--accent-rgb), 0.2);
-    padding: 4px;
     flex-shrink: 0;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    overflow: hidden;
-  }
-
-  .help-logo-wrap img {
-    width: 100%;
-    height: 100%;
-    border-radius: 8px;
-    object-fit: cover;
+    object-fit: contain;
   }
 
   .help-kicker {
@@ -486,9 +471,7 @@
 {% block content %}
   <header class="help-hero">
     <div class="help-brand">
-      <div class="help-logo-wrap">
-        <img src="{{ logo_uri }}" alt="Project Logo" />
-      </div>
+      <img class="help-logo" src="{{ logo_uri }}" alt="递卡猫" />
       <div>
         <div class="help-kicker">
           <span class="kicker-dot"></span>
