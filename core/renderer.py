@@ -404,6 +404,23 @@ def _check_latest_data(jp: Path, data: dict[str, Any], game_id: str) -> None:
 
 
 @contextmanager
+def _preview_guard(gp: GameRuntimePaths | None, name: str, adapter=None) -> Iterator[None]:
+    """调用方已持卡片锁。仅在本地读写时复查预告，不跨渲染或联网持锁。"""
+    if gp and adapter is None:
+        from .registry import get_adapter
+        with suppress(KeyError):
+            adapter = get_adapter(gp.game_id)
+    if not gp or not getattr(adapter, "tracks_previews", False):
+        yield
+        return
+    from .preview_state import preview_lock
+    paths = RuntimePaths.from_data_dir(gp.root_data_dir)
+    with preview_lock(paths, gp.game_id):
+        adapter.check_card_delivery(name, paths)
+        yield
+
+
+@contextmanager
 def _offline_render(
     jp: Path, png: Path, game_id: str, template_hash: str | None,
 ) -> Iterator[tuple[dict[str, Any], Path]]:
@@ -423,7 +440,7 @@ def _offline_render(
     def guard():
         return card_guard(gp) if gp else file_lock(png.parent / ".commit.lock")
 
-    with guard():
+    with guard(), _preview_guard(gp, jp.stem):
         revision = (_file_revision(jp), _file_revision(png))
         data = json.loads(jp.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("meta", {}), dict):
@@ -441,7 +458,7 @@ def _offline_render(
         if template_hash and (data.get("meta") or {}).get("template_hash") != template_hash:
             data.setdefault("meta", {})["template_hash"] = template_hash
             texts[jp] = json.dumps(data, ensure_ascii=False, indent=2)
-        with guard():
+        with guard(), _preview_guard(gp, jp.stem):
             if revision != (_file_revision(jp), _file_revision(png)):
                 raise RuntimeError("渲染期间角色数据已更新，保留新版本")
             if target_game:
@@ -513,7 +530,7 @@ def render_and_commit_character(
         )
         if not tmp_png.stat().st_size:
             raise ValueError("渲染结果为空")
-        with card_guard(gp):
+        with card_guard(gp), _preview_guard(gp, json_path.stem, adapter):
             _check_latest_data(json_path, char_json, game_id)
             with pending_card(gp, png_target, tmp_png, {md_path: kb_md, json_path: serialized}):
                 os.replace(tmp_png, png_target)

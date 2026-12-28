@@ -21,6 +21,7 @@ from core import (
     get_adapter,
 )
 from core.atlas import AtlasIndex, AtlasQuery, catalog_rows
+from core.catalog import CatalogCache
 from core.games.base import CardDeliveryHeld
 from core.games.zzz import sources as zzz_sources
 from core.preview_state import PreviewCheck
@@ -171,6 +172,104 @@ class PreviewDeliveryTests(unittest.TestCase):
             store_card(self.paths, data)
             self.assertTrue(game.allows_card_delivery("同号其他人", self.paths))
             probe.assert_not_called()
+
+    def test_ww_schedule_and_expiry_never_clear_preview_without_new_release_evidence(self):
+        game = get_adapter(WW)
+        eid, name = "1575575456906248192", "露希尔"
+        after = game.review_schedule[(eid, name)]
+        row = replace(_entry(eid, name), review_after=after)
+        row.raw["content"]["teaserDateRange"] = ["2026-12-21 00:00:00", "2026-12-31 18:31:03"]
+        gp = self.paths.for_game(WW)
+        gp.ensure_dirs()
+        (gp.cards_dir / f"{name}.png").write_bytes(b"old")
+        with patch.object(game, "probe_catalog", return_value=[row]), \
+                patch("core.games.base.datetime", wraps=datetime) as clock, \
+                patch("urllib.request.build_opener") as opener:
+            read = opener.return_value.open
+            for when, answers in (
+                (NOW, [_tree(), _detail(name, eid, name)]),
+                (datetime.fromisoformat("2027-01-01T00:00:00+08:00"), [_tree(), _detail(name, eid, name)]),
+                (datetime.fromisoformat(after), [_tree(), _detail(name, eid, name)]),
+                (datetime.fromisoformat(after), [_tree(), _detail(name, eid, name, group="故事")]),
+                (datetime.fromisoformat(after), [_tree(), _detail(name, eid, name,
+                                                        link="攻略 https://wiki.kurobbs.com/mc/item/777")]),
+                (datetime.fromisoformat(after), [TimeoutError()]),
+            ):
+                clock.now.return_value = when
+                read.reset_mock()
+                read.side_effect = answers
+                self.assertTrue(game.query_catalog(runtime_paths=self.paths)[0].is_preview)
+                self.assertTrue(game.catalog_hold(name, self.paths).observed)
+                self.assertEqual(read.call_count, len(answers))
+                self.assertEqual(api_server.dispatch_api_request(
+                    f"/card?game=ww&name={name}", runtime_paths=self.paths)[0], 409)
+            read.side_effect = [_tree([name])]
+            self.assertFalse(game.query_catalog(runtime_paths=self.paths)[0].is_preview)
+            self.assertEqual(api_server.dispatch_api_request(
+                f"/card?game=ww&name={name}", runtime_paths=self.paths)[2], b"old")
+
+    def test_ww_old_profile_after_schedule_requires_confirmation_and_retains_it_after_restart(self):
+        game = get_adapter(WW)
+        eid, name = "456", "旧排期角色"
+        schedule = {(eid, name): "2020-01-01T10:00:00+08:00"}
+        data = profile(name)
+        data["meta"]["entry_id"] = eid
+        store_card(self.paths, data)
+        row = replace(_entry(eid, name), review_after=schedule[(eid, name)])
+        with patch.object(game, "review_schedule", schedule), patch.object(game, "probe_catalog", return_value=[row]), \
+                patch("core.games.base.datetime", wraps=datetime) as clock, patch("urllib.request.build_opener") as op:
+            clock.now.return_value = NOW
+            self.assertFalse(game.allows_card_delivery(name, self.paths))
+            op.return_value.open.side_effect = [_tree(), _detail(name, eid, name, group="共鸣者")]
+            self.assertFalse(game.query_catalog(runtime_paths=self.paths)[0].is_preview)
+            reloaded = RuntimePaths.from_data_dir(self.paths.data_dir)
+            self.assertTrue(game.allows_card_delivery(name, reloaded))
+            schedule[(eid, name)] = "2021-01-01T10:00:00+08:00"
+            self.assertFalse(game.allows_card_delivery(name, reloaded))
+
+    def test_upgrade_with_new_id_recovers_schedule_before_review_even_with_unrelated_holds(self):
+        game = get_adapter(WW)
+        after = "2020-01-01T10:00:00+08:00"
+        schedule = {("1", "旧档案"): after, ("2", "旧巡检"): after, ("3", "仅同名"): after}
+        data = profile("旧档案")
+        data["meta"]["entry_id"] = "1"
+        store_card(self.paths, data)
+        PushStateStore(self.paths.push_state_path).seed_baseline(
+            WW, [CatalogEntry("2", "旧巡检"), CatalogEntry("3", "同号其他人")], now=NOW)
+        push_before = self.paths.push_state_path.read_bytes()
+        PreviewCheck(self.paths, WW).publish([CatalogEntry("4", "另一个预告", is_preview=True)], NOW, query=True)
+        rows = [_entry(str(i), name) for i, name in enumerate(("旧档案", "旧巡检", "仅同名"), 11)]
+        with patch.object(game, "review_schedule", schedule), patch.object(game, "probe_catalog", return_value=rows), \
+                patch("core.games.base.datetime", wraps=datetime) as clock, patch("urllib.request.build_opener") as op:
+            clock.now.return_value = NOW
+            op.return_value.open.side_effect = [
+                _tree(), _detail("旧档案", "11", "旧档案"), _detail("旧巡检", "12", "旧巡检")]
+            result = game.query_catalog(runtime_paths=self.paths)
+            self.assertEqual([e.is_preview for e in result], [True, True, False])
+            self.assertEqual([game.allows_card_delivery(r.name, self.paths) for r in rows], [False, False, True])
+            op.return_value.open.side_effect = [_tree(["旧档案", "旧巡检"])]
+            self.assertTrue(all(e.is_preview is False for e in game.query_catalog(runtime_paths=self.paths)))
+            self.assertTrue(all(game.allows_card_delivery(r.name, self.paths) for r in rows))
+            self.assertFalse(game.allows_card_delivery("另一个预告", self.paths))
+            self.assertEqual(self.paths.push_state_path.read_bytes(), push_before)
+
+    def test_rescheduled_absent_entry_cannot_retain_prior_recovery_or_release_evidence(self):
+        game = get_adapter(WW)
+        row = replace(_entry("1", "改期"), is_preview=False, review_after="2020-01-01T10:00:00+08:00")
+        data = profile(row.name)
+        data["meta"]["entry_id"] = row.entry_id
+        store_card(self.paths, data)
+        path = self.paths.for_game(WW).data_dir / "cache" / "preview_holds.json"
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(b"{")
+        PreviewCheck(self.paths, WW).publish([row], NOW, query=True)
+        schedule = {(row.entry_id, row.name): "2021-01-01T10:00:00+08:00"}
+        with patch.object(game, "review_schedule", schedule), patch.object(
+            game, "probe_catalog", return_value=[CatalogEntry("2", "其他人", is_preview=False)]
+        ):
+            game.query_catalog(runtime_paths=self.paths)
+            self.assertEqual(game.catalog_hold(row.name, self.paths).after, schedule[(row.entry_id, row.name)])
+            self.assertTrue(game.allows_card_delivery("其他人", self.paths))
 
     def test_ww_over_budget_rotates_before_failures_and_preserves_holds(self):
         game = get_adapter(WW)
@@ -399,6 +498,70 @@ class PreviewDeliveryTests(unittest.TestCase):
         self.observe(replace(HOLD, is_preview=False))
         self.assertTrue(self.adapter.allows_card_delivery(HOLD.name, self.paths))
 
+    def test_repair_without_patrol_releases_only_individually_verified_names(self):
+        self.gp.ensure_dirs()
+        self.observe(HOLD)
+        for name in (HOLD.name, "星见雅"):
+            (self.gp.cards_dir / f"{name}.png").write_bytes(b"old")
+        self.holds.write_bytes(b"{")
+        good = CatalogEntry("6", "星见雅", is_preview=False)
+        self.observe(good)
+        self.assertFalse(self.paths.push_state_path.exists())
+        self.assertEqual(len(list(self.holds.parent.glob("preview_holds.json.corrupt-*"))), 1)
+        self.assertEqual(api_server.dispatch_api_request(
+            "/card?game=zzz&name=星见雅", runtime_paths=self.paths)[0], 200)
+        for rows in ((good,), (replace(HOLD, entry_id="9", is_preview=None),), (good, HOLD)):
+            self.observe(*rows)
+            reloaded = RuntimePaths.from_data_dir(self.paths.data_dir)
+            self.assertTrue(self.adapter.allows_card_delivery(good.name, reloaded))
+            for path in ("/card?game=zzz&name=卡妈", "/materials?game=zzz&name=卡妈"):
+                self.assertEqual(api_server.dispatch_api_request(path, runtime_paths=reloaded)[0], 409)
+        self.observe(replace(HOLD, entry_id="9", is_preview=False))
+        self.assertEqual(api_server.dispatch_api_request(
+            "/card?game=zzz&name=卡妈", runtime_paths=self.paths)[0], 200)
+        self.observe(HOLD)
+        self.assertFalse(self.adapter.allows_card_delivery(HOLD.name, self.paths))
+        self.assertTrue(self.adapter.allows_card_delivery(good.name, self.paths))
+
+    def test_repair_rejects_broken_confirmation_fields_and_never_overwrites_newer_evidence(self):
+        self.observe(HOLD)
+        original = json.loads(self.holds.read_text(encoding="utf8"))
+        for bad in ({"verified": "卡芙卡"}, {"verified": ["卡芙卡"]}, {"verified": ["星见雅", "星见雅"]},
+                    {"opened": {"星见雅": "bad"}}, {"opened": []}):
+            self.holds.write_text(json.dumps({**original, **bad}), encoding="utf8")
+            with self.assertRaises(CardDeliveryHeld):
+                self.adapter.check_card_delivery("星见雅", self.paths)
+        slow = PreviewCheck(self.paths, "zzz")
+        self.observe(HOLD)
+        with self.assertRaisesRegex(RuntimeError, "变动"):
+            slow.publish([replace(HOLD, is_preview=False)], NOW, query=True)
+        self.assertFalse(self.adapter.allows_card_delivery(HOLD.name, self.paths))
+
+    def test_catalog_failures_use_only_known_identities_and_keep_other_errors(self):
+        self.observe(HOLD)
+        self.gp.ensure_dirs()
+        with patch.object(api_server, "_CATALOG_CACHE", CatalogCache()), \
+                patch.object(self.adapter, "probe_catalog", side_effect=TimeoutError("offline")) as probe, \
+                patch.object(self.adapter, "sync_all") as sync, patch.object(api_server, "_reserve_online_sync") as reserve:
+            def status(name, force=True):
+                return api_server.dispatch_api_request(
+                    f"/card?game=zzz&name={name}&sync={int(force)}", runtime_paths=self.paths,
+                    allow_online_sync=True, sync_cooldown_seconds=60,
+                )[0]
+
+            for force in (False, True):
+                self.assertEqual(status("卡妈", force), 409)
+            self.assertEqual(status("卡芙"), 500)  # 无本地档案时，不能用受限名单猜前缀。
+            (self.gp.cards_dir / "卡芙卡.png").write_bytes(b"old")
+            self.assertEqual(status("卡芙"), 409)
+            self.assertEqual(status("卡妈"), 409)
+            self.assertEqual(status("星见雅"), 500)
+            probe.side_effect = ValueError("目录冲突")
+            self.assertEqual(status("卡妈"), 409)
+            self.assertEqual(status("星见雅"), 400)
+            sync.assert_not_called()
+            reserve.assert_not_called()
+
     def test_legacy_damage_can_be_rechecked_without_overwriting_subscriptions(self):
         self.paths.push_state_path.write_text("broken", encoding="utf-8")
         with self.assertRaisesRegex(CardDeliveryHeld, "预告记录"):
@@ -452,6 +615,19 @@ class PreviewDeliveryTests(unittest.TestCase):
 
 
 class PreviewChatTests(PersonalCommandCase):
+    async def test_manual_refresh_reports_new_preview_even_after_worker_failure(self):
+        game = self.plugin._get_adapter("zzz")
+
+        async def changed(*args, **kwargs):
+            PreviewCheck(self.plugin.paths, "zzz").publish([HOLD], NOW, query=False)
+            return False, "预告"
+
+        with patch.object(game, "probe_catalog", return_value=[replace(HOLD, is_preview=False)]), \
+                patch.object(self.plugin, "_sync_single_char_subprocess", side_effect=changed):
+            with self.assertRaisesRegex(CardDeliveryHeld, "预告"):
+                await self.plugin._single_sync_report("zzz", HOLD.name)
+            self.assertIn("预告", await self.cmd("绝区零 卡妈"))
+
     async def test_patrol_release_supersedes_atlas_cache_without_extra_probe(self):
         game = self.plugin._get_adapter("zzz")
         store_card(self.plugin.paths, profile(HOLD.name, "zzz"))

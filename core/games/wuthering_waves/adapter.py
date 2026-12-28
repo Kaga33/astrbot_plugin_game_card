@@ -15,7 +15,7 @@ from typing import Any, ClassVar
 from ...aliases import normalize_key, safe_filename, select_sync_targets
 from ...card_transaction import recover_game
 from ...dict_cache import card_regressions
-from ...models import CatalogEntry, ReadinessResult, apply_char_overrides
+from ...models import CatalogEntry, ReadinessResult, apply_char_overrides, unique_catalog_entries
 from ...paths import (
     DEFAULT_GAME_ID,
     TEMPLATES_DIR,
@@ -23,14 +23,14 @@ from ...paths import (
     RuntimePaths,
     get_runtime_paths,
 )
-from ...preview_state import Hold
+from ...preview_state import Hold, PreviewCheck, scheduled_identity
 from ...renderer import (
     create_jinja_env,
     get_template_hash,
     render_and_commit_character,
     render_local_cards,
 )
-from ...sync_result import SyncSnapshot, read_local_profile
+from ...sync_result import read_local_profile
 from ..base import BaseGameAdapter
 from .parser import (
     CATALOGUE_API_URL,
@@ -85,7 +85,7 @@ def _other_marker(entry: CatalogEntry) -> bool:
 
 
 def _active_teaser(entry: CatalogEntry, now_cn: datetime, *, held: bool) -> bool | None:
-    """True 需核对专题，False 无预告或已过期。已知预告缺字段时保留未知。"""
+    """True 需核对专题。已知预告不能只因角标过期、关闭或换成其他类型而解除。"""
     try:
         raw = entry.raw
         content = raw.get("content") or {}
@@ -101,7 +101,7 @@ def _active_teaser(entry: CatalogEntry, now_cn: datetime, *, held: bool) -> bool
             return None
         if (held and (not content.get("linkConfig") or content.get("title") != entry.name)):
             return None
-        if no_marker or (held and _other_marker(entry)):
+        if no_marker or (held and (_other_marker(entry) or content.get("showTeaserIcon") is False)):
             # 旧预告在正式上线后可能直接移除角标，仅由同名正式专题解锁。
             return True
         if content.get("showTeaserIcon") is False:
@@ -115,9 +115,21 @@ def _active_teaser(entry: CatalogEntry, now_cn: datetime, *, held: bool) -> bool
                       for t in content["teaserDateRange"])
         if start >= end or now_cn < start:
             return None
-        return now_cn < end
+        return held or now_cn < end
     except (AttributeError, KeyError, TypeError, ValueError):
         return None
+
+
+def _topic_names(tree: dict[str, Any]) -> frozenset[str]:
+    guides, = [
+        section["children"] for group in tree["children"] for section in group.get("children") or []
+        if section.get("name") == "角色攻略"
+    ]
+    names = frozenset(normalize_key(row["name"]) for row in guides if row.get("id"))
+    # 沿用阶段二共鸣者目录的最低规模，避免将空树、截断或异常重复当作缺专题。
+    if len(names) < 50 or len(names) != len(guides) or "" in names:
+        raise ValueError("角色攻略目录不完整")
+    return names
 
 
 class WutheringWavesAdapter(BaseGameAdapter):
@@ -141,16 +153,15 @@ class WutheringWavesAdapter(BaseGameAdapter):
     }
 
     def catalog_hold(self, name: str, runtime_paths: RuntimePaths) -> Hold | None:
-        hold = super().catalog_hold(name, runtime_paths)
-        if hold:
+        state = self._preview_state(runtime_paths)
+        key = normalize_key(name)
+        if state and (hold := state.hold(key)):
             return hold
-        # 升级后尚未联网时，只对档案 ID 与全名均相符的旧卡应用官方排期。
+        # 只对同 ID、同全名的历史记录应用官方排期。冷启动时即使已到计划时间也要有解除证据。
         for (eid, full_name), after in self.review_schedule.items():
-            if name != full_name or datetime.now(_CN_TIME) >= datetime.fromisoformat(after):
+            if name != full_name or (state and state.opened.get(key) == after):
                 continue
-            _, data = SyncSnapshot.read(runtime_paths.for_game(self.game_id), name)
-            if ((data.get("character") or {}).get("name") == name
-                    and str((data.get("meta") or {}).get("entry_id")) == eid):
+            if scheduled_identity(runtime_paths, self.game_id, eid, name):
                 return Hold(after=after)
         return None
 
@@ -179,6 +190,16 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
     def block_incomplete_push(self, char_json: dict[str, Any]) -> bool:
         return super().block_incomplete_push(char_json) or bool(guide_gaps(char_json))
+
+    def _catalog_entry(self, rec: dict[str, Any]) -> CatalogEntry:
+        eid = str(rec.get("entryId") or "").strip()
+        name = str(rec.get("name") or "").strip()
+        rc = rec.get("content") or {}
+        return CatalogEntry(
+            entry_id=eid, name=name, update_at=str(rc.get("updateAt") or ""),
+            rarity=parse_rarity(rc.get("star")), element=SKILL_ATTR_MAP.get(str(rc.get("skillAttr") or ""), ""),
+            icon_url=str(rc.get("contentUrl") or ""), raw=rec, review_after=self.review_schedule.get((eid, name), ""),
+        )
 
     def probe_catalog(
         self,
@@ -229,19 +250,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 seen_ids[eid] = rec
                 seen_names[name] = eid
                 added_this_page += 1
-                rc = rec.get("content") or {}
-                entries.append(
-                    CatalogEntry(
-                        entry_id=eid,
-                        name=name,
-                        update_at=str(rc.get("updateAt") or ""),
-                        rarity=parse_rarity(rc.get("star")),
-                        element=SKILL_ATTR_MAP.get(str(rc.get("skillAttr") or ""), ""),
-                        icon_url=str(rc.get("contentUrl") or ""),
-                        raw=rec,
-                        review_after=self.review_schedule.get((eid, name), ""),
-                    )
-                )
+                entries.append(self._catalog_entry(rec))
 
             if len(entries) >= total:
                 break
@@ -255,7 +264,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
     def probe_previews(
         self, entries: Sequence[CatalogEntry], *, now: datetime, proxy: str | None = None,
-        held: frozenset[str] = frozenset(),
+        held: frozenset[str] = frozenset(), topics: frozenset[str] | None = None,
     ) -> dict[str, bool | None]:
         """逐角色核对预告。None 表示无法核实，未返回的 ID 超出本轮两份详情预算。"""
         now_cn = now.astimezone(_CN_TIME)
@@ -268,6 +277,11 @@ class WutheringWavesAdapter(BaseGameAdapter):
             else:
                 results[entry.entry_id] = active
         if not candidates:
+            return results
+        if topics is not None:
+            # 同步时仅复用本次页面已取到的完整专题树，不另起一轮辅助请求。
+            for entry in candidates:
+                results[entry.entry_id] = False if normalize_key(entry.name) in topics else None
             return results
 
         def read(endpoint: str, data: bytes = b"") -> dict[str, Any]:
@@ -282,15 +296,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
         try:
             opener = _wiki_opener(proxy)
-            tree = read("config/getTree")
-            guides, = [
-                section["children"] for group in tree["children"] for section in group.get("children") or []
-                if section.get("name") == "角色攻略"
-            ]
-            names = {normalize_key(row["name"]) for row in guides if row.get("id")}
-            # 沿用阶段二共鸣者目录的最低规模，避免将空树、截断或异常重复当作缺专题。
-            if len(names) < 50 or len(names) != len(guides) or "" in names:
-                raise ValueError("角色攻略目录不完整")
+            names = _topic_names(read("config/getTree"))
         except _PREVIEW_ERRORS:
             results.update((entry.entry_id, None) for entry in candidates)
             return results
@@ -300,7 +306,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
             if normalize_key(entry.name) in names:
                 results[entry.entry_id] = False
                 continue
-            if entry.raw["content"].get("showTeaserIcon") is None or _other_marker(entry):
+            if entry.raw["content"].get("showTeaserIcon") is not True or _other_marker(entry):
                 results[entry.entry_id] = None
                 continue
             if not remaining:
@@ -310,12 +316,14 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 detail = read("item/getEntryDetail", f"id={entry.entry_id}".encode("ascii"))
                 _check_character_entry(detail, entry.entry_id, entry.name)
                 group = detail["orgFullName"].split(">")[-1].strip()
-                if not group:
-                    raise ValueError("角色档案缺少栏目")
-                results[entry.entry_id] = (
-                    group == "共鸣者前瞻"
-                    and not find_topic_id(None, detail, entry.name, entry.entry_id, {})
-                )
+                if group == "共鸣者":
+                    results[entry.entry_id] = False
+                elif group == "共鸣者前瞻":
+                    # 已知预告不能仅凭前瞻正文中一个未核实目标身份的链接解除。
+                    results[entry.entry_id] = (entry.entry_id in held or
+                                               not find_topic_id(None, detail, entry.name, entry.entry_id, {}))
+                else:
+                    results[entry.entry_id] = None
             except _PREVIEW_ERRORS:
                 results[entry.entry_id] = None
         return results
@@ -361,6 +369,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
             )
             return stats
 
+        check = PreviewCheck(root_paths, self.game_id, review_schedule=self.review_schedule)
         jinja_env = create_jinja_env(TEMPLATES_DIR)
         resolver = self.get_resolver(runtime_paths=root_paths)
 
@@ -418,11 +427,15 @@ class WutheringWavesAdapter(BaseGameAdapter):
                     raise RuntimeError("库街区目录含同名角色或缺名条目，无法唯一核对身份")
                 print(f"[INIT] Discovered {len(resonator_records)} resonators.")
 
-                print(f"[INIT] Fetching weapon catalog (fid={fid}, sid={weapon_sid})...")
-                weapon_records = fetch_catalogue_records(fetch_page, fid, weapon_sid, min_expected=50)
-                weapon_by_id = {str(w["entryId"]): w for w in weapon_records if w.get("entryId")}
-                weapon_by_name = {w["name"]: w for w in weapon_records if w.get("name")}
-                print(f"[INIT] Cached {len(weapon_records)} weapons.")
+                topics: frozenset[str] = frozenset()
+                try:
+                    tree, = home_resps.get("catalogue/config/getTree") or []
+                    if _success(tree) and tree.get("success") is True:
+                        topics = _topic_names(tree["data"])
+                except _PREVIEW_ERRORS:
+                    pass  # 无法核实的专题不能作为解除证据，保留原预告。
+                entries = unique_catalog_entries([self._catalog_entry(rec) for rec in resonator_records])
+                self._review_catalog(check, entries, topics=topics)
 
                 targets = select_sync_targets(resonator_records, resolver, chars, exact_char=exact_char)
                 if fix_missing:
@@ -436,9 +449,17 @@ class WutheringWavesAdapter(BaseGameAdapter):
                 if limit > 0:
                     targets = targets[:limit]
 
-                entry_cache: dict[str, dict[str, Any]] = {}
-                stats = {"total": len(targets), "updated": 0, "skipped": 0, "failed": 0}
+                targets, stats = self._filter_sync_targets(targets, root_paths, explicit=bool(chars))
+                if not targets:
+                    return stats
 
+                print(f"[INIT] Fetching weapon catalog (fid={fid}, sid={weapon_sid})...")
+                weapon_records = fetch_catalogue_records(fetch_page, fid, weapon_sid, min_expected=50)
+                weapon_by_id = {str(w["entryId"]): w for w in weapon_records if w.get("entryId")}
+                weapon_by_name = {w["name"]: w for w in weapon_records if w.get("name")}
+                print(f"[INIT] Cached {len(weapon_records)} weapons.")
+
+                entry_cache: dict[str, dict[str, Any]] = {}
                 for idx, rec in enumerate(targets):
                     name = rec.get("name", "")
                     sname = safe_filename(name)
@@ -457,6 +478,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
 
                     print(f"[{idx + 1}/{len(targets)}] [SYNC] {name} (entryId={rec.get('entryId')})...")
                     try:
+                        self.check_card_delivery(name, root_paths)
                         char_json, kb_md = parse_character_bundle(
                             context,
                             fetch_page,
@@ -488,6 +510,7 @@ class WutheringWavesAdapter(BaseGameAdapter):
                                 f"新资料存在缺项 ({', '.join(regressions)})，已保留旧卡"
                             )
 
+                        self.check_card_delivery(name, root_paths)
                         pw, ph = render_and_commit_character(
                             render_page,
                             jinja_env,

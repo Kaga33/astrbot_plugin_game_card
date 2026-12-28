@@ -91,7 +91,9 @@ class TestPreviewPatrol(unittest.TestCase):
                 self.assertFalse(report.ready_items)
                 record = self.store.reload()["games"][self.game.game_id]["entries"][entry.entry_id]
                 self.assertEqual(record["status"], "preview")
-            plan = self.scheduler.probe_game(self.game, now=launch)
+            self.assertFalse(self.scheduler.probe_game(self.game, now=launch).ready_items)
+            with patch.object(self.game, "probe_previews", return_value={entry.entry_id: False}):
+                plan = self.scheduler.probe_game(self.game, now=launch)
             self.assertEqual(plan.push_targets, [replace(entry, is_preview=False)])
             self.assertFalse(self.store.get_pending_ready_items(self.game.game_id))
             self.assertFalse(self.calls)
@@ -133,7 +135,8 @@ class TestPreviewPatrol(unittest.TestCase):
         self.reload()
         gid = self.game.game_id
         legacy = replace(WW_PREVIEW, review_after="")
-        with patch.object(self.game, "probe_catalog", return_value=[OLD, WW_PREVIEW]):
+        with patch.object(self.game, "probe_catalog", return_value=[OLD, WW_PREVIEW]), \
+                patch.object(self.game, "probe_previews", return_value={OLD.entry_id: False, WW_PREVIEW.entry_id: False}):
             for first in (START, WW_LAUNCH):
                 self.store.seed_baseline(gid, [OLD, legacy], now=first, preview_reviewed=False)
                 result = self.scheduler.probe_game(self.game, now=WW_LAUNCH + timedelta(hours=4))
@@ -159,7 +162,9 @@ class TestPreviewPatrol(unittest.TestCase):
             self.assertFalse(report.ready_items)
             record = self.store.reload()["games"][gid]["entries"][moved.entry_id]
             self.assertEqual((record["status"], record["review_after"]), ("preview", WW_PREVIEW.review_after))
-            plan = self.scheduler.probe_game(self.game, now=WW_LAUNCH)
+            self.assertFalse(self.scheduler.probe_game(self.game, now=WW_LAUNCH).ready_items)
+            with patch.object(self.game, "probe_previews", return_value={moved.entry_id: False}):
+                plan = self.scheduler.probe_game(self.game, now=WW_LAUNCH)
             self.assertEqual(plan.push_targets, [replace(moved, is_preview=False)])
 
     def test_auxiliary_failure_keeps_silent_baseline_and_rechecks_only_preview(self):

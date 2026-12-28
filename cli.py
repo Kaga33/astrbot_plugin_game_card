@@ -284,12 +284,12 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.sync:
             targets = args.char or ([args.name] if args.name else None)
-            if targets and len(targets) == 1 and not args.render_only and adapter.tracks_previews:
-                # 子进程启动前可能已收到更新的预告记录，只在本地复核，不重复请求目录。
-                full_name = targets[0]
-                if not args.exact_char:
-                    full_name = adapter.get_resolver(runtime_paths=paths).resolve_name(full_name)
-                adapter.check_card_delivery(full_name, paths)
+            if targets and adapter.tracks_previews:
+                # 子进程启动前先拦截已知的单人限制。前缀与多目标由适配器按本次目录逐人复核。
+                resolver = adapter.get_resolver(runtime_paths=paths)
+                names = {name if args.exact_char else resolver.resolve_name(name) for name in targets}
+                if len(names) == 1:
+                    adapter.check_card_delivery(names.pop(), paths)
             stats = adapter.sync_all(
                 chars=targets,
                 limit=args.limit,

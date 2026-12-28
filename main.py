@@ -1099,6 +1099,8 @@ class GameCardPlugin(Star):
                 finally:
                     self._in_flight_chars.discard(key)
 
+                if adapter:
+                    adapter.check_card_delivery(matched_name, self.paths)
                 current, data = SyncSnapshot.read(gp, matched_name)
                 new_card_path = gp.cards_dir / f"{safe_filename(matched_name)}.png"
                 if (ok and data and current.refreshed(previous)
@@ -2393,6 +2395,7 @@ class GameCardPlugin(Star):
             before, _ = await asyncio.to_thread(SyncSnapshot.read, gp, name)
             ok, detail = await self._sync_single_char_subprocess(gid, name, exact_refresh=True)
             if not ok:
+                adapter.check_card_delivery(name, self.paths)
                 return _SYNC_BUSY if detail == _SYNC_BUSY else "单人同步未完成，请管理员检查日志。"
             after, data = await asyncio.to_thread(SyncSnapshot.read, gp, name)
             adapter.check_card_delivery(name, self.paths)

@@ -163,6 +163,12 @@ class TestWWPreviewPatrol(unittest.TestCase):
         self.assertFalse(getattr(result, "ready_items", []))
         return [e.entry_id for e in getattr(result, "push_targets", [])]
 
+    def publish_topics(self, hour, *entries):
+        """同一时刻、同一份目录，只有补上正式专题才允许进入阶段二。"""
+        self.assertFalse(self.check(hour, *entries))
+        self.topics = [e.name for e in entries]
+        return self.check(hour, *entries)
+
     def test_large_baseline_rotates_with_same_catalog_revision_and_restarts(self):
         batch = self.rows[:5]
         self.assertFalse(self.check(0, *batch))
@@ -172,7 +178,7 @@ class TestWWPreviewPatrol(unittest.TestCase):
             self.assertFalse(self.check(hour, *batch))
         self.assertCountEqual(self.details[:5], ["1", "2", "3", "4", "5"])
         self.assertTrue(all(self.records[e.entry_id]["status"] == "preview" for e in batch))
-        self.assertCountEqual(self.check(24, *batch), ["1", "2", "3", "4", "5"])
+        self.assertCountEqual(self.publish_topics(24, *batch), ["1", "2", "3", "4", "5"])
 
     def test_new_candidates_wait_individually_and_explicit_release_is_observed(self):
         self.assertFalse(self.check(0, self.rows[0]))
@@ -182,6 +188,8 @@ class TestWWPreviewPatrol(unittest.TestCase):
         self.assertFalse(self.check(8, *batch))
         cleared = _entry("3", batch[-1].name)
         cleared.raw["content"]["showTeaserIcon"] = False
+        self.assertFalse(self.check(12, *batch[:2], cleared))
+        self.topics = [cleared.name]
         self.assertEqual(self.check(12, *batch[:2], cleared), ["3"])
 
     def test_confirmed_preview_survives_missing_fields_and_id_switch(self):
@@ -196,7 +204,7 @@ class TestWWPreviewPatrol(unittest.TestCase):
         self.assertFalse(self.check(6, moved))
         self.assertFalse(self.check(8, _entry("21", row.name)))
         self.assertEqual(self.records["21"]["status"], "preview")
-        self.assertEqual(self.check(24, _entry("21", row.name)), ["21"])
+        self.assertEqual(self.publish_topics(24, _entry("21", row.name)), ["21"])
 
     def test_removed_marker_requires_verified_identity_and_published_topic(self):
         row, scheduled = self.rows[:2]
@@ -227,7 +235,7 @@ class TestWWPreviewPatrol(unittest.TestCase):
         self.assertTrue(all(self.records[e.entry_id]["status"] == "preview" for e in batch))
         self.broken.clear()
         self.assertFalse(self.check(6, *batch))
-        self.assertEqual(self.check(24, *batch), ["1", "2", "3", "4"])
+        self.assertEqual(self.publish_topics(24, *batch), ["1", "2", "3", "4"])
 
     def start_retry(self, *baseline):
         plain = [replace(e, raw={"entryId": int(e.entry_id), "content": {"title": e.name}})
@@ -252,7 +260,7 @@ class TestWWPreviewPatrol(unittest.TestCase):
             self.assertFalse(self.check(hour, self.rows[0], moved))
             self.assertTrue(all(self.records[eid]["status"] == "preview" for eid in ("1", "12")))
         self.assertEqual(self.details, ["1", "12"])
-        self.assertEqual(self.check(24, self.rows[0], moved), ["1", "12"])
+        self.assertEqual(self.publish_topics(24, self.rows[0], moved), ["1", "12"])
         store.reload()
         gid = self.ww.game_id
         store.record_sync_outcome(gid, moved, ready=True)
@@ -288,11 +296,11 @@ class TestWWPreviewPatrol(unittest.TestCase):
         self.assertFalse(self.check(0))
         self.assertFalse(self.check(4, *self.rows))
         self.assertTrue(all(self.records[e.entry_id].get("suppressed") for e in self.rows))
-        self.assertFalse(self.check(24, *self.rows))
+        self.assertFalse(self.publish_topics(24, *self.rows))
 
     def test_baseline_surge_counts_waiting_candidates_before_any_release(self):
         self.assertFalse(self.check(0, *self.rows))
-        self.assertFalse(self.check(24, *self.rows))
+        self.assertFalse(self.publish_topics(24, *self.rows))
         self.assertTrue(all(self.records[e.entry_id].get("suppressed") for e in self.rows))
 
     def test_upgrade_rechecks_old_mistaken_states_only_while_evidence_exists(self):
@@ -315,13 +323,13 @@ class TestWWPreviewPatrol(unittest.TestCase):
         self.assertEqual(self.records["3"]["deliveries"]["a"]["status"], "sent")
         self.assertEqual(self.records["4"]["status"], "pushed")
         self.assertEqual(self.records["5"]["status"], "seeded")
-        self.assertEqual(self.check(24, *self.rows), ["1", "2", "3"])
+        self.assertEqual(self.publish_topics(24, *self.rows), ["1", "2", "3"])
 
     def test_confirmed_preview_does_not_disappear_at_scheduled_time_when_evidence_is_missing(self):
         row = replace(self.rows[0], review_after=(NOW + timedelta(hours=2)).isoformat())
         self.assertFalse(self.check(0, row))
         self.assertFalse(self.check(4, replace(row, raw={})))
-        self.assertEqual(self.check(24, row), ["1"])
+        self.assertEqual(self.publish_topics(24, row), ["1"])
 
     def test_missing_row_does_not_lose_unverified_baseline_or_upgrade_recheck(self):
         self.assertFalse(self.check(0, *self.rows[:3]))
@@ -338,7 +346,7 @@ class TestWWPreviewPatrol(unittest.TestCase):
         old.save()
         self.assertFalse(self.check(4))
         self.assertFalse(self.check(5, third))
-        self.assertEqual(self.check(24, third), ["3"])
+        self.assertEqual(self.publish_topics(24, third), ["3"])
 
     def test_profile_repair_never_bypasses_scheduled_or_unchecked_preview(self):
         timed = CatalogEntry("8", "待开放", review_after=(NOW + timedelta(hours=20)).isoformat())

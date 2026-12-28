@@ -296,7 +296,8 @@ class UpdateScheduler:
             observed = previews.observed_ids(entries)
             held |= observed
             checked = {e.entry_id for e in candidates}
-            candidates.extend(e for e in entries if e.entry_id in observed and e.entry_id not in checked)
+            # 只有真实目录字段才能补充证据。缺字段的既有排期由 publish 保留，不能当作解除。
+            candidates.extend(e for e in entries if e.raw and e.entry_id in observed and e.entry_id not in checked)
         if not candidates:
             return entries, [], True
         ids = [e.entry_id for e in candidates]
@@ -330,7 +331,9 @@ class UpdateScheduler:
         ts = _now_iso(dt_now)
 
         # 阶段一：纯 HTTP 轻量探测
-        previews = PreviewCheck(self.paths, adapter.game_id) if getattr(adapter, "tracks_previews", False) else None
+        schedule = getattr(adapter, "review_schedule", None)
+        previews = (PreviewCheck(self.paths, adapter.game_id, review_schedule=schedule)
+                    if getattr(adapter, "tracks_previews", False) else None)
         entries = unique_catalog_entries(adapter.probe_catalog_for_runtime(runtime_paths=self.paths, proxy=proxy))
         if not entries:
             return GameCheckReport(
@@ -357,7 +360,7 @@ class UpdateScheduler:
             preview_reviewed=preview_reviewed,
             pending_previews=pending_previews,
             preview_revision=preview_revision,
-            review_schedule=getattr(adapter, "review_schedule", None),
+            review_schedule=schedule,
         )
 
         # 首次初始化：基线静默完成，绝不启动阶段二或推送老角色

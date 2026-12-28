@@ -1,9 +1,9 @@
-"""查卡与巡检共用的预告证据。只记录仍需等待的角色，不创建订阅或待推送任务。"""
+"""查卡、同步与巡检共用的预告及解除证据，不创建订阅或待推送任务。"""
 from __future__ import annotations
 
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
@@ -16,6 +16,7 @@ from .paths import RuntimePaths, resolved_runtime_path
 from .renderer import _file_revision
 from .storage import durable_write_text, file_lock
 from .subscriptions import _backup_corrupt_file
+from .sync_result import SyncSnapshot
 
 
 class Hold(NamedTuple):
@@ -38,8 +39,32 @@ class Hold(NamedTuple):
         return f"「{name}」仍为预告，请在开放后重新查询。"
 
 
-Holds = dict[str, Hold]
 Revision = tuple[int, int, int] | None
+
+
+@dataclass(frozen=True)
+class PreviewState:
+    holds: Mapping[str, Hold] = field(default_factory=dict)
+    # 只有损坏恢复后才启用。无法还原原名单时，只放行已逐人重新核实的角色。
+    verified: frozenset[str] | None = None
+    # 保留已解除的排期，区分到达计划时间和确实已核实同一排期。
+    opened: Mapping[str, str] = field(default_factory=dict)
+
+    def hold(self, key: str) -> Hold | None:
+        if key in self.holds:
+            return self.holds[key]
+        if self.verified is not None and key not in self.verified:
+            return Hold(pending=True)
+        return None
+
+
+def _state_path(paths: RuntimePaths, game: str) -> Path:
+    return paths.for_game(game).data_dir / "cache" / "preview_holds.json"
+
+
+def preview_lock(paths: RuntimePaths, game: str):
+    """写入预告记录与提交卡片共用。涉及两把锁时须先取得卡片锁。"""
+    return file_lock(_state_path(paths, game).with_suffix(".lock"))
 
 
 def pending_reviews(entries: Sequence[CatalogEntry], states: dict[str, bool | None], held: frozenset[str],
@@ -67,56 +92,94 @@ def _unique(pairs: list[tuple]) -> dict:
     return result
 
 
-@lru_cache(maxsize=32)
-def _read(path: Path, revision: Revision, game: str, legacy: bool) -> Holds:
+def _valid_key(key: str) -> bool:
+    return isinstance(key, str) and bool(key) and normalize_key(key) == key
+
+
+@lru_cache(maxsize=8)
+def _read_patrol(path: Path, revision: Revision, game: str) -> tuple[PreviewState, Mapping[str, str]]:
     """旧版只有巡检记录。首次写入独立记录前，只读继承已确认的限制。"""
     if not revision:
-        return {}
+        return PreviewState(), {}
+    raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
+    node = raw["games"].get(game, {})
+    pending = set(node.get("pending_previews", ()))
+    names = {}
+    result = {}
+    for eid, row in node.get("entries", {}).items():
+        names[eid] = row.get("name") or ""
+        # 旧版会把空日期、其他角标也放进待查队列，甚至触发全批熔断。
+        # 仅继承预告证据，熔断后的已确认排期仍约束查卡，不恢复订阅推送。
+        if not row.get("preview_observed") and (
+                row.get("review_pending") or row.get("status") != "preview"):
+            continue
+        after = row.get("review_after", "")
+        _scheduled(after)
+        observed = bool(row.get("preview_observed")) or (not after and eid not in pending)
+        result[normalize_key(row["name"])] = Hold(observed, after, eid in pending)
+    return PreviewState(MappingProxyType(result)), MappingProxyType(names)
+
+
+@lru_cache(maxsize=32)
+def _read(path: Path, revision: Revision, game: str) -> PreviewState:
     raw = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique)
     result = {}
-    if legacy:
-        node = raw["games"].get(game, {})
-        pending = set(node.get("pending_previews", ()))
-        for eid, row in node.get("entries", {}).items():
-            # 旧版会把空日期、其他角标也放进待查队列，甚至触发全批熔断。
-            # 仅继承预告证据，熔断后的已确认排期仍约束查卡，不恢复订阅推送。
-            if not row.get("preview_observed") and (
-                    row.get("review_pending") or row.get("status") != "preview"):
-                continue
-            after = row.get("review_after", "")
-            _scheduled(after)
-            observed = bool(row.get("preview_observed")) or (not after and eid not in pending)
-            result[normalize_key(row["name"])] = Hold(observed, after, eid in pending)
-        return result
     if type(raw["format"]) is not int or raw["format"] != 1 or raw["game"] != game:
         raise ValueError("预告记录格式错误")
     for key, pair in raw["holds"].items():
-        if (not key or normalize_key(key) != key or not isinstance(pair, list) or len(pair) != 3
+        if (not _valid_key(key) or not isinstance(pair, list) or len(pair) != 3
                 or not isinstance(pair[0], bool) or not isinstance(pair[1], str)
                 or not isinstance(pair[2], bool) or not any(pair)):
             raise ValueError("预告记录内容错误")
         _scheduled(pair[1])
         result[key] = Hold(*pair)
-    return result
+    verified = None
+    if "verified" in raw:
+        names = raw["verified"]
+        if (not isinstance(names, list) or not all(_valid_key(n) for n in names)
+                or len(set(names)) != len(names) or not result.keys().isdisjoint(names)):
+            raise ValueError("预告恢复记录错误")
+        verified = frozenset(names)
+    opened = raw.get("opened", {})
+    for key, after in opened.items():
+        if (not _valid_key(key) or key in result or (verified is not None and key not in verified)
+                or not isinstance(after, str) or not _scheduled(after)):
+            raise ValueError("排期解除记录错误")
+    return PreviewState(MappingProxyType(result), verified, MappingProxyType(opened))
 
 
 _BAD_DATA = (ValueError, TypeError, KeyError, AttributeError, RecursionError)
 
 
-def _patrol_holds(paths: RuntimePaths, game: str) -> Holds:
+def _patrol_evidence(paths: RuntimePaths, game: str) -> tuple[PreviewState, Mapping[str, str]]:
     source = paths.push_state_path
     if source.is_symlink() or resolved_runtime_path(source) != source:
         raise OSError("巡检记录路径异常")
-    return _read(source, _file_revision(source), game, True)
+    return _read_patrol(source, _file_revision(source), game)
 
 
-def _snapshot(paths: RuntimePaths, game: str, *, repair: bool = False) -> tuple[Path, Revision, Holds | None]:
-    path = paths.for_game(game).data_dir / "cache" / "preview_holds.json"
+def scheduled_identity(paths: RuntimePaths, game: str, eid: str, name: str) -> bool:
+    """升级恰逢换 ID 时，旧巡检或同名旧档案必须能证明排期所列的原 ID 与全名。"""
+    try:
+        if _patrol_evidence(paths, game)[1].get(eid) == name:
+            return True
+    except _BAD_DATA:
+        pass
+    gp = paths.for_game(game)
+    if not gp.chars_dir.exists():
+        return False
+    _, data = SyncSnapshot.read(gp, name)
+    return ((data.get("character") or {}).get("name") == name
+            and str((data.get("meta") or {}).get("entry_id")) == eid)
+
+
+def _snapshot(paths: RuntimePaths, game: str, *, repair: bool = False) -> tuple[Path, Revision, PreviewState | None]:
+    path = _state_path(paths, game)
     if path.is_symlink() or resolved_runtime_path(path) != path:
         raise ValueError("预告记录路径异常")
     revision = _file_revision(path)
     try:
-        holds = _read(path, revision, game, False) if revision else _patrol_holds(paths, game)
+        holds = _read(path, revision, game) if revision else _patrol_evidence(paths, game)[0]
     except _BAD_DATA:
         if not repair:
             raise
@@ -125,19 +188,26 @@ def _snapshot(paths: RuntimePaths, game: str, *, repair: bool = False) -> tuple[
     return path, revision, holds
 
 
-def preview_holds(paths: RuntimePaths, game: str) -> Mapping[str, Hold] | None:
+def preview_state(paths: RuntimePaths, game: str) -> PreviewState | None:
     """None 表示尚无本地证据，空表表示最新核验已解除全部预告。"""
     try:
-        _, revision, holds = _snapshot(paths, game)
-        return MappingProxyType(holds) if holds is not None and (revision or holds) else None
+        _, revision, state = _snapshot(paths, game)
+        return state if state is not None and (revision or state.holds) else None
     except _BAD_DATA as exc:
         raise ValueError("预告记录异常，请重新核对在线目录。") from exc
+
+
+def preview_holds(paths: RuntimePaths, game: str) -> Mapping[str, Hold] | None:
+    """已知的预告名单。逐人查卡须另核对损坏恢复后仍未核实的姓名。"""
+    state = preview_state(paths, game)
+    return state.holds if state else None
 
 
 class PreviewCheck:
     """在 HTTP 请求前取快照，返回后短时加锁。迟到的结果不能解除较新的预告。"""
 
-    def __init__(self, paths: RuntimePaths, game: str):
+    def __init__(self, paths: RuntimePaths, game: str, *,
+                 review_schedule: Mapping[tuple[str, str], str] | None = None):
         self.paths = paths
         self.game = game
         self.path, self.revision, previous = _snapshot(paths, game, repair=True)
@@ -145,48 +215,72 @@ class PreviewCheck:
         if self.damaged and self.revision:
             # 修复独立文件时仍可从巡检恢复本轮缺席的角色，不能以目录缺项解除预告。
             try:
-                previous = _patrol_holds(paths, game)
+                previous, _ = _patrol_evidence(paths, game)
             except _BAD_DATA:
                 pass
-        self.previous = previous or {}
+        self.previous = previous or PreviewState()
+        if self.damaged:
+            self.previous = replace(self.previous, verified=frozenset())
+        for (eid, name), after in (review_schedule or {}).items():
+            key = normalize_key(name)
+            prior = self.previous.hold(key) or Hold()
+            if prior.after or self.previous.opened.get(key) == after:
+                continue
+            if scheduled_identity(paths, game, eid, name):
+                holds = {**self.previous.holds, key: prior._replace(after=after)}
+                verified = self.previous.verified
+                opened = {k: v for k, v in self.previous.opened.items() if k != key}
+                self.previous = PreviewState(holds, verified - {key} if verified is not None else None, opened)
 
     def observed_ids(self, entries: Sequence[CatalogEntry]) -> frozenset[str]:
         held = set()
         for entry in entries:
-            prior = self.previous.get(normalize_key(entry.name), Hold())
-            if prior.observed or prior.pending or (entry.raw and (entry.review_after or prior.after)):
+            key = normalize_key(entry.name)
+            prior = self.previous.hold(key)
+            if prior or (entry.review_after and self.previous.opened.get(key) != entry.review_after):
                 held.add(entry.entry_id)
         return frozenset(held)
 
     def review_order(self, entries: Sequence[CatalogEntry]) -> list[CatalogEntry]:
-        waiting = {k: i for i, (k, hold) in enumerate(self.previous.items()) if hold.pending}
-        return sorted(entries, key=lambda e: waiting.get(normalize_key(e.name), len(self.previous)))
+        holds = self.previous.holds
+        waiting = {k: i for i, (k, hold) in enumerate(holds.items()) if hold.pending}
+        return sorted(entries, key=lambda e: waiting.get(normalize_key(e.name), len(holds)))
 
     def publish(self, entries: Sequence[CatalogEntry], now: datetime, *, query: bool,
                 pending: Sequence[str] = ()) -> list[CatalogEntry]:
         if not entries:
             raise ValueError("空目录不能更新预告记录")
-        current = self.previous.copy()
+        current = dict(self.previous.holds)
+        verified = set(self.previous.verified) if self.previous.verified is not None else None
+        opened = dict(self.previous.opened)
         unresolved: dict[str, str | None] = dict.fromkeys(pending)
         result = []
         for entry in entries:
             key = normalize_key(entry.name)
-            observed, prior, waiting = current.get(key, Hold())
+            observed, prior, waiting = self.previous.hold(key) or Hold()
             after = entry.review_after or prior
             scheduled = _scheduled(after)
             if entry.is_preview is not None:
                 observed = entry.is_preview
                 waiting = False
-            elif self.damaged or entry.entry_id in unresolved:
+            elif entry.entry_id in unresolved:
                 waiting = True
-                if entry.entry_id in unresolved:
-                    unresolved[entry.entry_id] = key
-            if observed or waiting or (scheduled and (now < scheduled or entry.is_preview is None)):
+                unresolved[entry.entry_id] = key
+            needs_review = entry.is_preview is None and opened.get(key) != after
+            if observed or waiting or (scheduled and (now < scheduled or needs_review)):
                 current[key] = Hold(observed, after, waiting)
+                opened.pop(key, None)
+                if verified is not None:
+                    verified.discard(key)
             else:
                 current.pop(key, None)
+                if entry.is_preview is False:
+                    if after:
+                        opened[key] = after
+                    if verified is not None:
+                        verified.add(key)
             # 巡检自身区分排期和实际预告，查询则将两者都显示为预告。
-            held = observed or (query and key in current)
+            held = observed or (query and key in current) or (waiting and entry.entry_id not in unresolved)
             result.append(replace(entry, review_after=after if key in current else entry.review_after,
                                   is_preview=True if held else entry.is_preview))
 
@@ -194,21 +288,25 @@ class PreviewCheck:
         for key in unresolved.values():
             if key:
                 current[key] = current.pop(key)
-        if (not current and not self.previous and not self.damaged and not self.revision
-                and not self.path.exists()):
+        state = PreviewState(current, frozenset(verified) if verified is not None else None, opened)
+        if (state == PreviewState() and not self.previous.holds and not self.revision and not self.path.exists()):
             return result
-        with file_lock(self.path.with_suffix(".lock")):
+        with preview_lock(self.paths, self.game):
             if self.path.is_symlink() or resolved_runtime_path(self.path) != self.path:
                 raise ValueError("预告记录路径异常")
             if _file_revision(self.path) != self.revision:
-                if _snapshot(self.paths, self.game)[2] != current:
+                if _snapshot(self.paths, self.game)[2] != state:
                     raise RuntimeError("预告状态已变动，请重新查询。")
                 return result
             # 仅备份将被替换的独立文件。旧巡检文件由 PushStateStore 管理，始终只读。
             if self.damaged and self.revision and not _backup_corrupt_file(self.path):
                 raise OSError("无法备份损坏的预告记录")
             # 即使预告名单未变，也要让并发中的更早解除结果察觉本轮已重新确认。
-            if self.damaged or not self.revision or current != self.previous or current:
+            if self.damaged or not self.revision or state != self.previous or current:
                 data = {"format": 1, "game": self.game, "holds": current}
+                if verified is not None:
+                    data["verified"] = sorted(verified)
+                if opened:
+                    data["opened"] = opened
                 durable_write_text(self.path, json.dumps(data, ensure_ascii=False))
         return result
