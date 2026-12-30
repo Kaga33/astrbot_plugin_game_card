@@ -9,6 +9,8 @@ NTE_SKILLS = {"Basic Attack": "普通攻击", "Redirect Skill": "变轨技能",
               "Ultimate": "极轨终结", "Support Skill": "援护技"}
 END_SKILLS = {"NormalAttack": "普通攻击", "NormalSkill": "战技",
               "ComboSkill": "连携技", "UltimateSkill": "终结技"}
+GENSHIN_SKILLS = ("普通攻击", "元素战技", "元素爆发")
+HSR_SKILLS = ("战技", "终结技", "天赋")
 Amounts = dict[str, int]
 Steps = dict[str, list[Amounts]]
 
@@ -24,6 +26,8 @@ class Group:
     slots: tuple[str, ...] = ()
     # 独立分组只统计整组，不参与技能等级区间。
     extras: tuple[str, ...] = ()
+    # 星铁的忆灵和欢愉技仅对应特定命途。
+    path: str = ""
 
 
 @dataclass(frozen=True)
@@ -104,7 +108,31 @@ GROUPS = {
         Group("ascension_60", "晋升", "五阶晋升", 0, 5, ("晋升",)),
         Group("skill_upgrade", "技能", "核心技 F 和三项满级主动技能估算", extras=("核心技", "主动技能")),
     ),
+    "genshin": (
+        Group("ascension_90", "突破", "六阶突破至 90 级上限", 0, 6, ("突破",)),
+        Group("skill_upgrade", "技能", "普通攻击、元素战技与元素爆发 1 到 10 级", 1, 10, GENSHIN_SKILLS),
+    ),
+    "hsr": (
+        Group("ascension_80", "晋阶", "六阶晋阶至 80 级上限", 0, 6, ("晋阶",)),
+        Group("basic_upgrade", "普攻", "普攻 1 到 6 级", 1, 6, ("普通攻击",)),
+        Group("skill_upgrade", "技能", "战技、终结技与天赋 1 到 10 级", 1, 10, HSR_SKILLS),
+        Group("memosprite_upgrade", "忆灵", "忆灵技与忆灵天赋 1 到 6 级", 1, 6,
+              ("忆灵技", "忆灵天赋"), path="记忆"),
+        Group("elation_upgrade", "欢愉技", "欢愉技 1 到 10 级", 1, 10, ("欢愉技",), path="欢愉"),
+        Group("trace_nodes", "行迹节点", "额外能力与属性加成", extras=("额外能力", "属性加成")),
+    ),
 }
+
+
+def active_groups(game_id: str, data: dict) -> tuple[Group, ...]:
+    """按角色实际命途选择材料组。历史资料缺命途时只保留已有的专属组。"""
+    groups = GROUPS.get(game_id, ())
+    if game_id != "hsr":
+        return groups
+    ch, mats = data.get("character"), data.get("materials")
+    path = ch.get("path") if isinstance(ch, dict) else None
+    return tuple(g for g in groups if not g.path or g.path == path
+                 or not path and isinstance(mats, dict) and g.key in mats)
 
 
 def valid_label(value: object) -> bool:
@@ -190,8 +218,9 @@ def inspect_groups(game_id: str, data: dict) -> tuple[set[str], dict[str, Steps]
     raw = mats.get("steps") if isinstance(mats, dict) else None
     partial = _reported_gaps(game_id, data)
     verified = {}
+    groups = active_groups(game_id, data)
     if isinstance(raw, dict):
-        for group in GROUPS.get(game_id, ()):
+        for group in groups:
             rows = checked_steps(group, mats.get(group.key), raw.get(group.key))
             if rows and group.key not in partial:
                 verified[group.key] = rows
@@ -199,6 +228,9 @@ def inspect_groups(game_id: str, data: dict) -> tuple[set[str], dict[str, Steps]
     # 未记录缺项不代表五阶齐全，保留已有数量作为下限，不影响独立的技能组。
     if game_id == "zzz" and "ascension_60" not in verified:
         partial.add("ascension_60")
+    if game_id in ("genshin", "hsr"):
+        # 两款游戏的合计直接来自逐级表。少一组或覆写后对不上时只显示下限。
+        partial.update(group.key for group in groups if group.key not in verified)
     return partial, verified
 
 

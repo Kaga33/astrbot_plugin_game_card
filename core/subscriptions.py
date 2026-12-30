@@ -29,7 +29,8 @@ _FINISHED = ("pushed", "partial", "failed", "skipped")
 _STATUS_PRIORITY = {"pushed": 7, "partial": 6, "failed": 5, "skipped": 5,
                     "seeded": 4, "expired": 3, "ready": 2, "watching": 1, "preview": 1}
 _SUB_STATUSES = frozenset(_STATUS_PRIORITY)
-_LEGACY_V2_DEFAULT_GAMES = ("wuthering_waves", "zzz", "endfield")
+_LEGACY_THREE_GAMES = frozenset({"wuthering_waves", "zzz", "endfield"})
+_LEGACY_FOUR_GAMES = _LEGACY_THREE_GAMES | {"nte"}
 
 
 def _now_iso(now: datetime | None = None) -> str:
@@ -308,6 +309,13 @@ def parse_subscription_targets(
             picked = list(ordered_enabled)
         return ParsedSubscriptionTargets(game_ids=picked, is_all=False)
 
+    # 先识别包含空格的完整别名，避免将 Honkai Star Rail 拆成三个未知参数。
+    for adapter in adapter_list:
+        for alias in (adapter.display_name, *adapter.aliases):
+            words = alias.split()
+            if len(words) > 1:
+                pattern = r"(?<!\w)" + r"\s+".join(map(re.escape, words)) + r"(?!\w)"
+                raw = re.sub(pattern, adapter.game_id, raw, flags=re.I)
     parts = [p.strip() for p in re.split(r"[\s,，、/+]+", raw) if p.strip()]
     if any(p.lower() in _ALL_TOKENS for p in parts):
         return ParsedSubscriptionTargets(game_ids=list(ordered_enabled), is_all=True)
@@ -1273,14 +1281,16 @@ def reconcile_game_list_config(
                 except Exception:
                     pass
 
+    prior_registered = prior_known & reg_set
     if state_existed:
-        newly_added = [g for g in reg_list if g not in prior_known]
+        # 空清单或已全部移除的旧 ID 不能证明本版所有游戏都是新增项。
+        newly_added = [g for g in reg_list if g not in prior_known] if prior_registered else []
     else:
         if not has_explicit_enabled:
             newly_added = []
-        elif set(raw_enabled) == set(_LEGACY_V2_DEFAULT_GAMES) or has_existing_runtime_data:
+        elif set(raw_enabled) in (_LEGACY_THREE_GAMES, _LEGACY_FOUR_GAMES) or has_existing_runtime_data:
             inferred_prior = (
-                set(_LEGACY_V2_DEFAULT_GAMES)
+                _LEGACY_THREE_GAMES
                 | set(raw_enabled)
                 | {str(g).strip() for g in push_state_games if str(g).strip() in reg_set}
             )
@@ -1300,9 +1310,10 @@ def reconcile_game_list_config(
 
     final_enabled_set = set(final_enabled)
     if has_explicit_default:
-        old_enabled_set = set(raw_enabled) if has_explicit_enabled else set(reg_list)
+        # 启用列表留空时，旧版的“全部”只含当时已注册的游戏。定制订阅子集不扩展。
+        old_enabled_set = set(raw_enabled) if has_explicit_enabled else prior_registered
         final_default = [g for g in raw_default if g in final_enabled_set]
-        if newly_added and set(raw_default) >= old_enabled_set:
+        if newly_added and old_enabled_set and set(raw_default) >= old_enabled_set:
             for gid in newly_added:
                 if gid in final_enabled_set and gid not in final_default:
                     final_default.append(gid)

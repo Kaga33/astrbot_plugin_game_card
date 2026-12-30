@@ -21,9 +21,16 @@ _CDN = {
     "patchwiki.biligame.com": "https://wiki.biligame.com/",
     "cdn.prydwen.gg": "https://www.prydwen.gg/",
     "act-upload.mihoyo.com": "https://baike.mihoyo.com/",
+    "uploadstatic.mihoyo.com": "https://baike.mihoyo.com/",
     "upload-bbs.miyoushe.com": "https://baike.mihoyo.com/",
     "upload-bbs.mihoyo.com": "https://baike.mihoyo.com/",
     "upload-static.mihoyo.com": "https://baike.mihoyo.com/",
+}
+_WIKI_AVATARS = {
+    "act-upload.mihoyo.com": {
+        "nap-obc-indep": "zzz", "wiki-user-upload": "genshin", "ys-obc": "genshin", "sr-wiki": "hsr",
+    },
+    "uploadstatic.mihoyo.com": {"ys-obc": "genshin"},
 }
 _MAX_BYTES = 3 * 1024 * 1024
 
@@ -48,15 +55,20 @@ def _thumbnail(raw: bytes) -> str:
 
 
 @lru_cache(maxsize=192)
-def _online_avatar(url: str, proxy: str, period: int) -> str:
+def _online_avatar(url: str, proxy: str, period: int, game_id: str = "") -> str:
     """只允许项目已知的 HTTPS 素材站，禁止重定向。period 用于淘汰旧缓存。"""
     parts = urlsplit(url)
     referer = _CDN.get(parts.netloc.lower())
     if not referer or parts.scheme != "https" or not parts.path.startswith("/") or len(url) > 2048:
         return ""
-    if parts.hostname == "act-upload.mihoyo.com" and not re.fullmatch(
-        r"/nap-obc-indep/[a-zA-Z0-9_/-]+\.(?:png|webp|jpg|jpeg)", parts.path,
-    ):
+    if prefixes := _WIKI_AVATARS.get(parts.hostname):
+        prefix, _, asset = parts.path[1:].partition("/")
+        owner = prefixes.get(prefix)
+        if not owner or (game_id and owner != game_id) or parts.query or parts.fragment:
+            return ""
+        if not re.fullmatch(r"(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]+\.(?:png|webp|jpg|jpeg)", asset):
+            return ""
+    elif game_id in {"genshin", "hsr"}:
         return ""
     handlers = [_NoRedirect()]
     if proxy:
@@ -73,7 +85,7 @@ def _local_avatar(path: Path) -> str:
     return ""
 
 
-def _avatar(row: Entry, online: bool, proxy: str) -> str:
+def _avatar(row: Entry, online: bool, proxy: str, game_id: str = "") -> str:
     if row.avatar:
         try:
             local = _local_avatar(row.avatar)
@@ -83,7 +95,7 @@ def _avatar(row: Entry, online: bool, proxy: str) -> str:
             pass
     if online and row.remote:
         try:
-            return _online_avatar(row.remote, proxy, int(time.monotonic() // 600))
+            return _online_avatar(row.remote, proxy, int(time.monotonic() // 600), game_id)
         except Exception:
             pass
     return ""
@@ -95,7 +107,7 @@ async def atlas_html(page: AtlasPage, slots: asyncio.Semaphore, proxy: str = "",
 
     async def resolve(row):
         async with slots:
-            return await asyncio.to_thread(_avatar, row, online_icons, proxy)
+            return await asyncio.to_thread(_avatar, row, online_icons, proxy, page.query.game_id)
 
     jobs = [asyncio.create_task(resolve(row)) for row in page.entries]
     try:

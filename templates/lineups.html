@@ -40,7 +40,7 @@ footer{font-size:20px;margin-top:22px;color:#b1c5d9}
 <section>
 <div class="title">
 <span class="index">{{ '%02d'|format(result.offset + loop.index) }}</span>
-<h2>{% if not result.owner and group.team.tag %}{{ group.team.source }} · {% endif %}{{ group.team.tag or group.team.source }}</h2>
+<h2>{{ group.team.label(result.owner) }}</h2>
 <div class="status {{ 'missing' if group.missing }}">{% if not group.team.full %}协同参考 · {% endif %}{{ '缺 ' ~ group.missing|join('、') if group.missing else '已集齐' }}</div>
 </div>
 <div class="grid" style="--slots:{{ group.members|length }}">
@@ -56,6 +56,7 @@ footer{font-size:20px;margin-top:22px;color:#b1c5d9}
 {% endfor %}
 </div>
 {% if group.team.bangboo %}<div class="note">推荐邦布　{{ group.team.bangboo }}</div>{% endif %}
+{% if group.team.note %}<div class="note">{{ group.team.note }}</div>{% endif %}
 </section>
 {% endfor %}
 {% if result.note %}<p class="note">{{ result.note }}</p>{% endif %}

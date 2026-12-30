@@ -1,6 +1,6 @@
 # 公开免登录数据源规范 (`docs/DATA_SOURCES.md`)
 
-> 接口初测于 2026-12-02，四款游戏各一位角色抽验于 2026-12-22。2026-12-28 复核四款游戏目录及异环妮夏。公开页面的字段和可用性可能随版本变化。以下资料免登录，不需要 Cookie 或付费模型。
+> 接口初测于 2026-12-02。2026-12-28 复核原有四款游戏目录及异环妮夏。2026-12-30 增加原神和星铁国服目录，实测雷电将军、纳西妲、黄泉、流萤。公开页面的字段和可用性可能随版本变化。以下资料免登录，不需要 Cookie 或付费模型。
 > 阶段一仅用 HTTP 探测目录。阶段二在有新角色、资料更新或确认缺项时按需采集。样式变化只读本地资料。
 
 ---
@@ -276,7 +276,39 @@ BWIKI 提供主目录。探测和同步使用相同的合并逻辑，按角色�
 - 校验失败或断网时，对 `games/nte/cache/guides/` 中的旧记录重做身份与结构校验，无法通过时沿用其他合格来源或待补档案。后续角色需要维护者完成复核并将同名记录纳入主分支。只有使用这个机制的插件版本才能读取该记录。
 - `meta.cn_guide_revision` 跟踪内置记录内容。升级带来同名新记录时可越过旧档案的四小时查询冷却。普通缺项仍按原间隔补查，完整卡纯换样式继续离线重绘。已有攻略转到其他来源时同样检查对比测算、配队和图标覆盖，不能降级。待补档案即使开启宽松推送也不发。
 
-## 6. 历史实测汇总表（2026-12-07）
+## 6. 《原神》（`genshin`）
+
+### 6.1 国服角色与开放状态
+
+- [观测枢](https://baike.mihoyo.com/ys/obc/channel/map/189/25) 使用 `act-api-takumi-static.mihoyo.com/common/blackboard/ys_obc/v1/home/content/list?app_sn=ys_obc&channel_id=25`。结合米游社养成计算器 `POST https://api-takumi.mihoyo.com/event/e20200928calculate/v1/avatar/list`，逐页请求 `page`、`size`、`is_all=true`、`lang=zh-cn`，验证总数。不携带 UID。核对角色名、元素、武器、星级、图鉴链接和可养成记录。预告标记仍在或证据不齐时保留目录条目，暂缓查卡和推送。
+- 图鉴号和游戏角色号分别存为 `entry_id` 和 `avatar_id`。[雷电将军](https://baike.mihoyo.com/ys/obc/content/2404/detail) 分别为 `2404` 和 `10000052`。旅行者按实际头像、条目号、元素与男女编号对应，不按目录排列顺序推断。奇偶的通用档案在计算器中按元素重复，图鉴未确认的元素和星级留空。
+- 详情从 `/hoyowiki/genshin/wapi/entry_page?entry_page_id=…` 读取，使用 `x-rpc-wiki_app: genshin` 和 `x-rpc-language: zh-cn`。核对上线状态、角色目录、档案名称、属性和武器后解析天赋、命之座及突破。用计算器给出的命座真名定位阶数，缺行不前移。可从 [Yatta 简中详情](https://gi.yatta.moe/api/v2/chs/avatar/10000052) 补充同编号说明、透明立绘、徽章和材料，角色不符时弃用该来源。
+
+- 祈愿立绘使用 Yatta 的角色素材名。先在简中 `avatar` 词典按游戏角色号复核姓名、英文名、星级、元素、武器和 `icon`，再派生立绘 URL。详情与目录矛盾时仅用已核实的国服页面。纳西妲的图鉴号为 `5111`，角色号为 `10000073`。
+
+### 6.2 推荐与材料
+
+- [BWIKI 攻略](https://wiki.biligame.com/ys/雷电将军/攻略) 使用共享限速并一次请求 `prop=wikitext|text`。验证攻略页名和施工状态，只取默认流派的明确加点、武器、圣遗物搭配与词条。保留“不升级”“可选升级”“≥”等原文。武器类型和星级由观测枢武器目录核对，图鉴推荐仅补有依据的项目。
+- [Genshin-Builds](https://genshin-builds.com/cn/character/nahida) 核对面包屑、角色路径、四名队员的中文名和元素。从同一队员的链接提取定位和示例命座。优先看配装流派，档案里的通用定位无法代表各套玩法。遇到明确的主输出、副输出或辅助配装，先筛选相同定位再取至多四支队。未标明命座时不补零命。来源不可用时保留 BWIKI 明列的完整队伍。旧档只存人名时需重新核实，暂不展示这部分推荐。
+- 国服表和 Yatta 逐阶核对六次突破、三个天赋的九次升级。两份完整明细冲突时暂缓这一组，禁止均分总数。旅行者突破不套用首领材料，火旅行者的高等级天赋单独核实。实测雷电将军六阶突破需 420,000 摩拉，三项天赋从 1 至 10 合计 4,957,500 摩拉，不含角色经验和升级所需摩拉。
+
+## 7. 《崩坏：星穹铁道》（`hsr`）
+
+### 7.1 国服角色与开放状态
+
+- 使用 `act-api-takumi-static.mihoyo.com/common/blackboard/sr_wiki/v1/home/content/list?app_sn=sr_wiki&channel_id=18` 和 `GET https://api-takumi.mihoyo.com/event/rpgcalc/avatar/list?lang=zh-cn&page=1&size=200`。核对角色、属性、命途、星级、等级上限和 `is_forward=false`。只有目录无预告且国服计算器明确可养成时才放行，海外站的时间和角色建页均不作为开放依据。
+- [开拓者笔记](https://bbs.mihoyo.com/sr/wiki/content/2300/detail) 从 `/common/blackboard/sr_wiki/v1/content/info?app_sn=sr_wiki&content_id=2300` 获取黄泉，游戏编号为 `1308`。不要用相同编号请求通用 HoYoWiki 路径，实测可能得到另一款游戏的非角色页面。核对 `rpg_new_tmp_content` 中的角色类型、`avatarId`、`trace_graph.roleId`、命途与属性。
+- 开拓者有些详情抬头仅含命途，性别需同时核对摘要和角色编号。三月七（1001）与仙舟三月七（1224）按属性、命途分卡，晋阶共用。部分技能的名称位于 `subList[].subTitle`。已强化角色采用整组 `pointsEnhanced`，星魂取加强后的效果，奇缘星魂单列。
+
+- 以同一份国服详情的强化开关选择行迹和星魂。没有分版标记的官方说明可直接使用，分版说明须能唯一确定对应段落。强化后的资料缺行时不以无版本标记的社区旧说明填补。
+
+### 7.2 推荐与材料
+
+- [Prydwen](https://www.prydwen.gg/star-rail/characters/acheron) 读取 RSC 载荷，用 [Yatta 简中详情](https://sr.yatta.moe/api/v2/cn/avatar/1308) 与分游戏的角色、光锥、遗器词典对照编号、命途、属性和简中名称。空载荷或暂时错误退避，404 快速退出。国内表格只补明确列出的推荐和队伍，缺加点不猜排序。命途图标来自 [StarRailRes](https://github.com/Mar-7th/StarRailRes/tree/master/icon/path)。
+- 六次晋阶按国服逐阶消耗核算。行迹采用同一角色逐级表，分别计算普攻、三个主要技能、额外能力与属性加成，记忆和欢愉另算适用技能。忆灵技能和天赋分别位于 `servantSkills.skills` 与 `servantSkills.talents`。缺逐级明细时不从总量反推。
+- 仅当已有逐级表且词典缺少物品时，向 `https://api-takumi.mihoyo.com/event/rpgcalc/compute?game=hkrpg` 提交不含 UID 的公开计算参数。核对物品 ID 集合与行迹用量后只补中文名称和图片。实测黄泉的行迹合计与国服计算器的 9 种物品数量一致。晋阶按各阶明细核对，流梦阀门为 6 + 9 = 15，未采用有差异的汇总值 16。
+
+## 8. 历史实测汇总表（2026-12-07）
 
 | 游戏 | 数据源 | 角色/层级 | HTTP 状态 | 关键限制 / 备注 |
 | :--- | :--- | :--- | :--- | :--- |

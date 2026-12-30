@@ -3,13 +3,20 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .aliases import normalize_key, safe_filename
-from .quality import valid_team_members
+from .games.hoyo_quality import SECTIONS, full_team, needs_team_review
+from .quality import character_slot, valid_team_members
 
 _PAGE_SIZE = 6
-_TEAM_SIZE = {"wuthering_waves": 3, "zzz": 3, "nte": 4, "endfield": 4}
+_TEAM_SIZE = {"wuthering_waves": 3, "zzz": 3, "nte": 4, "endfield": 4, "genshin": 4, "hsr": 4}
+_SHARED_HERO = re.compile(r"(?:旅行者·[风岩雷草水火冰]|开拓者·[\u4e00-\u9fff]{2,4})")
+
+
+def hero_variants(name: str) -> tuple[str, ...]:
+    """攻略只指定主角的元素或命途时，列出同形态的两个具体档案名。"""
+    return (f"{name}（男）", f"{name}（女）") if _SHARED_HERO.fullmatch(name) else ()
 
 
 def parse_view(args: str) -> tuple[str, bool, int]:
@@ -43,39 +50,64 @@ class Lineup:
     avatars: tuple[str, ...] = ()
     roles: tuple[str, ...] = ()
     slots: frozenset[str] = frozenset()
+    guide_members: tuple[str, ...] = ()
+    note: str = ""
+    has_role_tag: bool = False
+
+    @property
+    def original(self) -> Lineup:
+        """回读时仍须逐项核对原攻略，不能用登记后的结果遮住攻略变更。"""
+        return replace(self, members=self.guide_members, guide_members=()) if self.guide_members else self
+
+    def for_roster(self, owned: Sequence[str]) -> Lineup:
+        row = self.original
+        if not row.slots.intersection(("旅行者", "开拓者")):
+            return row
+        names = []
+        for member in row.members:
+            variants = [n for n in hero_variants(member) if n in owned]
+            names.append(variants[0] if len(variants) == 1 else member)
+        if tuple(names) == row.members:
+            return row
+        return replace(row, members=tuple(names), guide_members=row.members)
 
     @property
     def keys(self) -> frozenset[str]:
         return frozenset(normalize_key(name) for name in self.members)
 
+    def label(self, owner: str) -> str:
+        if self.tag and not owner and not self.has_role_tag:
+            return f"{self.source} · {self.tag}"
+        return self.tag or self.source
+
     def describe(self) -> str:
         support = f"（邦布：{self.bangboo}）" if self.bangboo else ""
-        return " / ".join(self.members) + support
+        return " / ".join(self.members) + support + ("\n" + self.note if self.note else "")
 
 
 def lineups_from_guide(gid: str, name: str, data: dict) -> tuple[Lineup, ...]:
     """调用方已核对角色、来源及攻略就绪状态。短编队只作为协同参考。"""
     size = _TEAM_SIZE.get(gid)
     meta = data.get("meta") or {}
-    if not size or meta.get("guide_pending") or meta.get("degraded"):
+    if not size or meta.get("guide_pending") or meta.get("degraded") or needs_team_review(gid, data):
         return ()
     result = []
     for t in (data.get("teams") or {}).get("items") or []:
         if not isinstance(t, dict):
             continue
         members = t.get("members")
-        if not valid_team_members(name, members) or len(members) > size:
+        if gid in SECTIONS:
+            if not full_team(gid, name, members):
+                continue
+        elif not valid_team_members(name, members) or len(members) > size:
             continue
         if gid == "zzz" and len(members) != size:
             continue
         names = tuple(m["name"].strip() for m in members)
         if any(len(n) > 64 or not n.isprintable() or safe_filename(n) != n for n in names):
             continue
-        # 按登记的具体形态查缺，跨队占位时所有漂泊者形态共用一个主角。
-        slots = frozenset(
-            "漂泊者" if gid == "wuthering_waves" and n.startswith(("漂泊者-女-", "漂泊者-男-"))
-            else normalize_key(n) for n in names
-        )
+        # 登记按具体形态，队内及跨队按实际角色占位。
+        slots = frozenset(character_slot(gid, n) for n in names)
         if len(slots) != len(names):
             continue
         tag = " ".join(str(t.get("tag") or "").split())[:24]
@@ -83,7 +115,9 @@ def lineups_from_guide(gid: str, name: str, data: dict) -> tuple[Lineup, ...]:
         support = " ".join(str(extra.get("name") or "").split())[:32] if isinstance(extra, dict) else ""
         avatars = tuple(str(m.get("avatar_local") or "") for m in members)
         roles = tuple(" ".join(str(m.get("role") or "").split())[:20] for m in members)
-        result.append(Lineup(name, names, tag, len(names) == size, support, avatars, roles, slots))
+        note = " ".join(t["note"].split())[:150] if gid == "genshin" and isinstance(t.get("note"), str) else ""
+        result.append(Lineup(name, names, tag, len(names) == size, support, avatars, roles, slots,
+                             note=note, has_role_tag=gid == "genshin" and tag.startswith(f"{name} · ")))
     return tuple(result)
 
 
@@ -121,7 +155,12 @@ class Plan:
 
     @property
     def note(self) -> str:
-        return f"还有 {self.pending} 份资料正在整理，稍后可重新查询。" if self.pending else ""
+        notes = []
+        if self.pending:
+            notes.append(f"还有 {self.pending} 份资料正在整理，稍后可重新查询。")
+        if any(hero_variants(n) for _, missing in self.choices for n in missing):
+            notes.append("攻略未指定主角性别。请按对应元素或命途只登记一个具体形态，再查配队。")
+        return "\n".join(notes)
 
     @property
     def material_hint(self) -> str:
@@ -142,14 +181,13 @@ class Plan:
             lines.append("暂无可用的攻略配队。请先查完整卡，确认攻略就绪且已登记相关角色。")
         for i, (row, missing) in enumerate(self.choices):
             if self.double:
-                lines.append(("一队" if i == 0 else "二队") + "　" + row.describe())
+                role = f"{row.tag}\n" if row.has_role_tag else ""
+                lines.append(("一队" if i == 0 else "二队") + "　" + role + row.describe())
                 continue
             state = "已集齐" if not missing else "缺 " + "、".join(missing)
             if not row.full:
                 state = "协同参考 · " + state
-            label = row.tag or row.source
-            if not self.owner and row.tag:
-                label = f"{row.source} · {row.tag}"
+            label = row.label(self.owner)
             lines.append(f"{self.offset + i + 1}. {label}｜{state}\n{row.describe()}")
         if self.pages > 1:
             lines.append(self.navigation())
@@ -167,11 +205,12 @@ def plan(game: str, rows: Iterable[Lineup], owned: Sequence[str], *, double: boo
     seen = set()
     ranked = []
     for row in rows:
+        row = row.for_roster(owned)
         keys = row.keys
         if keys in seen:
             continue
         seen.add(keys)
-        missing = tuple(n for n in row.members if normalize_key(n) not in available)
+        missing = tuple(n for n in row.members if hero_variants(n) or normalize_key(n) not in available)
         if len(missing) != len(keys) or owner:
             ranked.append((row, missing))
     # 保留攻略原顺序作为同分时的选择依据，避免暗示队伍强度。

@@ -94,7 +94,7 @@ sys.meta_path.insert(0, _BlockPkgs())
 
 core = importlib.import_module("core")
 adapters = core.discover_adapters(refresh=True)
-assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield", "nte"], adapters
+assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"], adapters
 
 with tempfile.TemporaryDirectory() as tmp:
     data_dir = Path(tmp) / "plugin_data"
@@ -565,13 +565,13 @@ with tempfile.TemporaryDirectory() as tmp:
         with tempfile.TemporaryDirectory() as tmp:
             paths = RuntimePaths.from_data_dir(tmp)
             paths.ensure_dirs()
-            for gid in ("wuthering_waves", "zzz", "endfield", "nte"):
+            for gid in ("wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"):
                 gp = paths.for_game(gid)
                 gp.ensure_dirs()
                 (gp.chars_dir / "坏数据.json").write_text("{broken-json", encoding="utf-8")
 
             # 在替换模块表之前完成发现，避免缓存的适配器引用已被恢复操作移除的模块。
-            adapters = [get_adapter(gid) for gid in ("wuthering_waves", "zzz", "endfield", "nte")]
+            adapters = [get_adapter(gid) for gid in ("wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr")]
             fake_pw_cm = mock.MagicMock()
             fake_browser = mock.MagicMock()
             fake_pw_cm.__enter__.return_value.chromium.launch.return_value = fake_browser
@@ -935,14 +935,15 @@ with tempfile.TemporaryDirectory() as tmp:
                     }
                 )
                 plugin = main_mod.GameCardPlugin(_FakeContext(), config=raw_cfg)
-                self.assertEqual(plugin.enabled_games, ["wuthering_waves", "zzz", "endfield", "nte"])
-                self.assertEqual(plugin.default_games, ["wuthering_waves", "zzz", "endfield", "nte"])
-                self.assertEqual(raw_cfg["enabled_games"], ["wuthering_waves", "zzz", "endfield", "nte"])
-                self.assertEqual(raw_cfg["default_games"], ["wuthering_waves", "zzz", "endfield", "nte"])
+                registered = ["wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"]
+                self.assertEqual(plugin.enabled_games, registered)
+                self.assertEqual(plugin.default_games, registered)
+                self.assertEqual(raw_cfg["enabled_games"], registered)
+                self.assertEqual(raw_cfg["default_games"], registered)
                 self.assertEqual(raw_cfg.save_calls, 1)
 
                 state_obj = json.loads(plugin.paths.config_state_path.read_text(encoding="utf-8"))
-                self.assertEqual(state_obj["known_games"], ["wuthering_waves", "zzz", "endfield", "nte"])
+                self.assertEqual(state_obj["known_games"], registered)
 
                 # 升级后查询 /异环exe一图流 与 异环娜娜莉一图流 应触发按需目录探测并成功同步出图
                 nte_adapter = plugin._get_adapter("nte")
@@ -1028,7 +1029,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 sys.modules.pop("game_card_main_p7_upgrade1", None)
                 _restore_modules(saved_mods)
 
-        # 3. 存量定制子集（如老版本手动禁用了 zzz 且 default_games=["endfield"]）升级时仅补入 nte
+        # 3. 存量定制子集（老版本手动禁用了 zzz）升级时仅补入后续新增游戏
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "plugin_data"
             main_mod, saved_mods = _load_main_module(data_dir, "game_card_main_p7_upgrade2")
@@ -1047,7 +1048,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     }
                 )
                 plugin = main_mod.GameCardPlugin(_FakeContext(), config=raw_cfg)
-                self.assertEqual(plugin.enabled_games, ["wuthering_waves", "endfield", "nte"])
+                self.assertEqual(plugin.enabled_games, ["wuthering_waves", "endfield", "nte", "genshin", "hsr"])
                 self.assertEqual(plugin.default_games, ["endfield"])
                 self.assertEqual(raw_cfg.save_calls, 1)
             finally:

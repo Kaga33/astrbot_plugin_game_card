@@ -376,7 +376,7 @@ class TestPhase8Nte(unittest.TestCase):
     def test_adapter_discovery_and_aliases(self) -> None:
         adapters = discover_adapters(refresh=True)
         gids = [a.game_id for a in adapters]
-        self.assertEqual(gids, ["wuthering_waves", "zzz", "endfield", "nte"])
+        self.assertEqual(gids, ["wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"])
 
         for tok in ("异环", "yh", "YH", "nte", "NTE", "yihuan", "neverness"):
             self.assertEqual(resolve_game_id(tok, adapters=adapters), "nte")

@@ -541,7 +541,7 @@
         </div>
 
         <div class="alias-row">
-          {% for al in g.aliases[:4] %}
+          {% for al in g.aliases[:4] if al != g.game_id %}
           <span class="alias-chip">{{ al }}</span>
           {% endfor %}
         </div>
@@ -604,7 +604,8 @@
 
 {% block footer %}
   <footer class="footer">
-    <span>KURO WIKI · OBC · HOYOWIKI · BWIKI · GAMEKEE · CEP · WIKI.GG · NTE DB · PRYDWEN · EVERNESS · 异环信息站</span>
+    <span>KURO WIKI · OBC · HOYOWIKI · 开拓者笔记 · 米游社养成计算器</span>
+    <span>BWIKI · GAMEKEE · CEP · WIKI.GG · NTE DB · PRYDWEN · EVERNESS · 异环信息站 · YATTA · GENSHIN-BUILDS · StarRailRes</span>
     <span>REPO: Kaga33/{{ plugin_name | default('astrbot_plugin_game_card') }}</span>
   </footer>
 {% endblock %}

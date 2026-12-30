@@ -103,7 +103,7 @@ def build_push_caption(
     rarity_num = ch.get("rarity")
     rarity_label = f"{rarity_grade}级" if rarity_grade else (f"{rarity_num}★" if rarity_num else "")
     element = str(ch.get("element") or "").strip()
-    role_slot = str(ch.get("op_class") or ch.get("specialty") or ch.get("weapon_type") or "").strip()
+    role_slot = str(ch.get("op_class") or ch.get("specialty") or ch.get("weapon_type") or ch.get("path") or "").strip()
 
     meta_parts = [p for p in (rarity_label, element, role_slot) if p]
     meta_str = f"（{' · '.join(meta_parts)}）" if meta_parts else ""

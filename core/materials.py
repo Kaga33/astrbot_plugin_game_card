@@ -16,6 +16,7 @@ from .material_steps import (
     Group,
     Portion,
     Steps,
+    active_groups,
     distinct_portions,
     inspect_groups,
     portion_costs,
@@ -23,7 +24,7 @@ from .material_steps import (
     valid_label,
 )
 from .paths import RuntimePaths, resolved_runtime_path
-from .quality import has_profile_mismatch
+from .quality import character_slot, has_profile_mismatch
 from .registry import resolve_game_id
 from .sync_result import SyncSnapshot
 
@@ -35,7 +36,7 @@ PAGE_SIZE = 12
 MAX_CHARACTERS = 4
 MAX_COMBINED_PLANS = 4
 MAX_COMBINED_CHARACTERS = 2 * MAX_CHARACTERS
-_GROUP_NAMES = {g.title for groups in GROUPS.values() for g in groups}
+_GROUP_NAMES = {g.title for groups in GROUPS.values() for g in groups} | {"行迹"}
 _SLOTS = {s for groups in GROUPS.values() for g in groups for s in g.slots + g.extras} - _GROUP_NAMES
 _HELP = ("发送 /card 材料 异环 妮夏 查看合计，或 /card 材料 鸣潮 长离 突破 2-4 查区间。\n"
          "同款游戏最多合并 4 名角色。进度不同时按顺序写区间，例如 /card 材料 鸣潮 安娜 长离 突破 2-4 3-5。\n"
@@ -164,6 +165,8 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
     deficit = False
     for word in tokens:
         word = {"普攻": "普通攻击", "三项主动技能": "主动技能", "分支强化": "分支"}.get(word, word)
+        if game_id == "genshin" and word == "天赋":
+            word = "技能"
         if not allow_display and (word in ("图片", "文字", "缺口") or word.endswith("页")):
             raise MaterialError("独立查询只输出全量需求，不支持图片、文字、缺口或页码选项。")
         if word in ("图片", "文字"):
@@ -172,6 +175,8 @@ def parse_query(args: str, adapters: Sequence, *, game_id: str = "",
             picture = word == "图片"
         elif word == "缺口":
             deficit = True
+        elif game_id == "hsr" and group == "行迹" and word in ("技能", "忆灵", "欢愉技", "行迹节点"):
+            group = word
         elif word in _GROUP_NAMES:
             if group:
                 raise MaterialError("请一次指定一组用途。省略用途可查看合计。")
@@ -254,6 +259,8 @@ class Selection:
             return "按三项常用主动技能满级估算。"
         if self.slot == "分支":
             return "五项技能的分支强化合计，不含技能升级。"
+        if self.slot in ("额外能力", "属性加成"):
+            return f"仅行迹中的{self.slot}。"
         return " · ".join(group.description for group in self.groups)
 
 
@@ -265,7 +272,18 @@ def select(query: MaterialQuery) -> Selection:
         raise MaterialError("此游戏暂未支持材料清单。")
     if query.individual and (query.interval or len(query.individual) != len(query.names) or len(query.names) < 2):
         raise MaterialError("请写一个共用区间，或按角色顺序每人写一个区间。")
-    title = query.group or ("技能" if query.slot else "")
+    slot = query.slot
+    title = query.group or ("技能" if slot else "")
+    if query.game_id == "genshin" and slot == "天赋" and title == "技能":
+        # 未指定游戏时，「天赋」也可能是星铁的一个技能槽，在角色匹配后区分。
+        slot = ""
+    if query.game_id == "hsr":
+        if title == "行迹" and not slot:
+            if query.ranges:
+                raise MaterialError("行迹各项上限不同，请指定普攻、战技、终结技、天赋等具体技能。")
+            return Selection(options[1:], "", "行迹合计")
+        if slot and title in ("技能", "行迹"):
+            title = next((g.title for g in options[1:] if slot in g.slots + g.extras), title)
     if not title:
         if query.ranges:
             raise MaterialError("请指定区间对应的材料组。")
@@ -275,7 +293,6 @@ def select(query: MaterialQuery) -> Selection:
     group = next((g for g in options if g.title == title), None)
     if not group:
         raise MaterialError("该游戏支持的材料组为 " + "、".join(g.title for g in options) + "。")
-    slot = query.slot
     if slot == "普通攻击" and query.game_id == "wuthering_waves":
         slot = "常态攻击"
     if slot and slot not in group.slots + group.extras:
@@ -500,6 +517,8 @@ def _progress_note(query: MaterialQuery, selection: Selection) -> str:
     group = selection.groups[0]
     if group.start == 1 and (query.ranges or selection.slot in group.slots):
         target = "仅该技能" if selection.slot else f"{len(group.slots)} 项技能同步升级"
+        if query.game_id == "hsr" and not selection.slot:
+            target = "、".join(group.slots) + ("同步升级" if len(group.slots) > 1 else "升级")
         excluded = "，不含分支" if query.game_id == "wuthering_waves" else ""
         if query.ranges:
             return target + excluded + "。"
@@ -528,7 +547,7 @@ def _icon_path(gid: str, owner: str, group: str, position: int, name: str, value
     elif gid == "nte":
         if safe_filename(owner) == owner and path == f"assets/chars/{owner}/{group}_{position}.png":
             return path
-    elif gid in ("zzz", "endfield"):
+    elif gid in ("zzz", "endfield", "genshin", "hsr"):
         digest = hashlib.md5(name.encode("utf-8")).hexdigest()[:8]
         if path == f"assets/shared/mat_{digest}.png":
             return path
@@ -554,14 +573,37 @@ def _group_costs(gid: str, owner: str, group: str, items: object) -> tuple[Amoun
     return totals, unknown, icons
 
 
-def _group_requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: str) -> dict[Group, list[Portion]]:
+def _group_requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: str,
+                    card: dict) -> dict[Group, list[Portion]]:
     groups: dict[Group, list[Portion]] = {}
     for target, selection in targets:
         if owner in target.names:
             interval = target.individual[target.names.index(owner)] if target.individual else target.interval
             for group in selection.groups:
+                if group.path and group not in active_groups(target.game_id, card):
+                    if len(selection.groups) == 1:
+                        raise MaterialError(f"「{owner}」不适用{group.path}命途的{group.title}目标。")
+                    continue
                 groups.setdefault(group, []).append(Portion(selection.slot, interval))
     return groups
+
+
+def _check_shared(gid: str, owner: str, groups: dict[Group, list[Portion]],
+                  forms: set[str], promoted: set[str]) -> None:
+    """同一主角切换形态时共用突破，男女主角的同一形态也不能重复计入技能。"""
+    if gid not in ("genshin", "hsr"):
+        return
+    slot = character_slot(gid, owner)
+    if slot in ("旅行者", "开拓者"):
+        form = normalize_key(re.sub(r"[（(][男女][）)]$", "", owner))
+        if form in forms:
+            raise MaterialError(f"「{owner}」与已选角色是同一形态，请用同一全名保存各项目标。")
+        forms.add(form)
+    ascension = GROUPS[gid][0]
+    if ascension in groups:
+        if slot in promoted:
+            raise MaterialError(f"「{owner}」与已选形态共用{ascension.title}，请只选一次{ascension.title}，各形态技能可分别计算。")
+        promoted.add(slot)
 
 
 def _purpose(query: MaterialQuery | CombinedQuery, owner: str, group: Group, part: Portion,
@@ -614,6 +656,9 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
     uncertain: set[str] = set()
     icons: dict[str, str] = {}
     warnings: list[str] = []
+    included: set[Group] = set()
+    forms: set[str] = set()
+    promoted: set[str] = set()
     overlap = estimated = False
     for owner, card in zip(query.names, cards, strict=True):
         if (not card or has_profile_mismatch(query.game_id, card, file_stem=owner)
@@ -625,7 +670,9 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
             raise MaterialError(f"「{owner}」暂无可确认的材料，未生成清单。请先查完整卡 /card {game} {owner}")
         partial, steps = inspect_groups(query.game_id, card)
         gaps, has_rows = [], False
-        groups = _group_requests(targets, owner)
+        groups = _group_requests(targets, owner, card)
+        included.update(groups)
+        _check_shared(query.game_id, owner, groups, forms, promoted)
         for group, requests in groups.items():
             raw = mats.get(group.key)
             whole, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
@@ -686,6 +733,8 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
         label = f"计划合算 · {len(targets)} 个计划 · {len(cards)} 名角色"
         note = _combined_note(overlap or any(duplicates.values()), estimated)
     else:
+        if query.game_id == "hsr":
+            selection = replace(selection, groups=tuple(g for g in selection.groups if g in included))
         label, note = selection.label, _progress_note(query, selection)
     plan = MaterialPlan(query, game, label, note, tuple(warnings), items, can_progress=len(by_owner) == len(cards))
     return plan, by_owner

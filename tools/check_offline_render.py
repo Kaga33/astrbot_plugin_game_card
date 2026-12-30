@@ -19,8 +19,55 @@ from core.help_card import (
 from core.material_steps import WW_SKILLS
 from core.material_view import material_html, render_materials
 from core.materials import CombinedQuery, MaterialQuery, build_plan, read_plan
-from core.renderer import render_single_json
+from core.renderer import create_jinja_env, render_card_png, render_single_json
 from core.upgrade_progress import build_progress
+
+
+def check_hoyo(paths: RuntimePaths, browser) -> None:
+    """用合成资料检查缺图、长名称、并列加点、奇数配队和无攻略档案。"""
+    page = browser.new_page(viewport={"width": 900, "height": 1200}, device_scale_factor=2, offline=True)
+    requests = []
+    page.on("request", lambda req: requests.append(req.url[:80]))
+    env = create_jinja_env()
+    for game, slot, arm, gear, node in (
+        ("genshin", "元素战技", "weapons", "artifacts", "constellations"),
+        ("hsr", "战技", "light_cones", "relics", "eidolons"),
+    ):
+        adapter, gp = get_adapter(game), paths.for_game(game)
+        gp.ensure_dirs()
+        name = "长名称检查·离线样本（女）"
+        other = "元素爆发" if game == "genshin" else "终结技"
+        raw = {
+            "meta": {"game_id": game, "guide_sources": [{"name": "示例", "url": "https://example.invalid/"}]},
+            "character": {"name": name, "element": "雷", "en_name": "Example" * 12,
+                          node: [{"node_num": i, "title": f"节点真名{i}", "summary": "很长的说明文字" * 26}
+                                 for i in (1, 3, 5)]},
+            "skills": {"priority_text": f"{slot} = {other}", "priority": [
+                {"slot": s, "name": "多行技能标题" * 7, "rank": 1} for s in (slot, other)]},
+            arm: {"items": [{"name": "长名称装备" * 9}]},
+            gear: {"sets": [{"name": "套装", "kind": "附加使用条件" * 12}]},
+            "teams": {"items": [{"members": [{"name": n} for n in (name, f"队员{i}", "队员甲", "队员乙")]}
+                                for i in range(3)]},
+        }
+        for pending in (False, True):
+            if pending:
+                for key in (arm, gear, "teams", "skills"):
+                    raw.pop(key)
+            target = gp.cards_dir / f"{name}.png"
+            width, height = render_card_png(page, env, raw, target, runtime_paths=gp, adapter=adapter)
+            assert width == 1800 and height > 0
+            visible = page.locator("#card-root").inner_text()
+            assert "攻略待补" in visible and "节点真名3" in visible and "★" not in visible
+            assert page.locator(".team-card").count() == (0 if pending else 3)
+            assert page.locator(".section").count() == (1 if pending else 5)
+            assert page.locator(".skill-rank").all_text_contents() == ([] if pending else ["#1", "#1"])
+            assert page.locator("img").count() == 0
+            assert page.evaluate("""() => [...document.querySelectorAll('#card-root *')].every(el =>
+                !el.clientWidth || (el.scrollWidth <= el.clientWidth + 1 &&
+                    (!el.textContent.trim() || parseFloat(getComputedStyle(el).fontSize) >= 11)))""")
+            print(game, "仅档案" if pending else "长名称", (width, height))
+    assert not requests, requests
+    page.close()
 
 
 def check(paths: RuntimePaths) -> None:
@@ -95,6 +142,7 @@ def check(paths: RuntimePaths) -> None:
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         try:
+            check_hoyo(paths, browser)
             page = browser.new_page(viewport={"width": 900, "height": 1200}, offline=True)
             requests = []
             page.on("request", lambda req: requests.append(req.url[:80]))

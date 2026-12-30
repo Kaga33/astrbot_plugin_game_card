@@ -311,6 +311,40 @@ async def _test():
             probe.assert_called_once()
             sync.assert_not_called()
 
+    async def hoyo_queries():
+        """从真实宿主入口检查分游戏别名、自然语言、卡图隔离与本地材料。"""
+        core = import_module(f"data.plugins.{NAME}.core")
+        assert {"genshin", "hsr"} <= set(plugin.enabled_games)
+        for game, name, title, alias, key, slot, currency in (
+            ("genshin", "雷电将军", "原神", "雷神", "ascension_90", "突破", "摩拉"),
+            ("hsr", "黄泉", "星铁", "Acheron", "ascension_80", "晋阶", "信用点"),
+        ):
+            gp = plugin.paths.for_game(game)
+            gp.ensure_dirs()
+            data = {
+                "meta": {"game_id": game, "guide_pending": True,
+                         "template_hash": core.get_template_hash(plugin._get_adapter(game).get_template_path())},
+                "character": {"name": name, "element": "雷"},
+                "materials": {key: [{"name": currency, "count": 6000}],
+                              "steps": {key: {slot: [{currency: 1000}] * 6}}},
+            }
+            (gp.chars_dir / f"{name}.json").write_text(json.dumps(data), encoding="utf-8")
+            image = (Path("data/plugins") / NAME / "assets/game_icons" / f"{game}.png").read_bytes()
+            (gp.cards_dir / f"{name}.png").write_bytes(image)
+            with patch.object(plugin, "enable_on_demand_sync", False):
+                for cmd, handler in (
+                    (f"/card {title} {alias}", "on_card_direct_query"),
+                    (f"/一图流 {game} {name}", "cmd_yituliu_alias"),
+                    (f"{title}{name}一图流", "on_game_card_query"),
+                ):
+                    reply = await command("hoyo", cmd, handler)
+                    assert isinstance(reply, Image), (cmd, reply)
+                    assert Path(await reply.convert_to_file_path()).read_bytes() == image
+            text = await command("hoyo", f"/card 材料 {title} {name} {slot} 1-3", "on_card_direct_query")
+            assert isinstance(text, Plain) and currency in text.text and "2,000" in text.text, text
+        sub = await command("hoyo", "/card sub 原神 星铁", "card_sub")
+        assert isinstance(sub, Plain) and "原神" in sub.text and "星穹铁道" in sub.text, sub
+
     async def after_preview_reload():
         core = import_module(f"data.plugins.{NAME}.core")
         adapter = plugin._get_adapter("zzz")
@@ -356,6 +390,7 @@ async def _test():
         expected = _seed(plugin, import_module(f"data.plugins.{NAME}.core"))
         replacement = (Path("data/plugins") / NAME / "assets/game_icons" / f"{GAME}.png").read_bytes()
         assert replacement != expected
+        await hoyo_queries()
         await query_cards()
         reply = await command("a", "/card 登记 1", "on_card_direct_query")
         assert isinstance(reply, Plain) and SAMPLE in reply.text and "添加 1 位" in reply.text

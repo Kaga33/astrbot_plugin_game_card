@@ -301,7 +301,7 @@ class TestPhase4Scheduler(unittest.TestCase):
 
         # all / 全部
         res_all = parse_subscription_targets("all", adapters=adapters)
-        self.assertEqual(res_all.game_ids, ["wuthering_waves", "zzz", "endfield", "nte"])
+        self.assertEqual(res_all.game_ids, ["wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"])
         self.assertTrue(res_all.is_all)
 
         # 逗号/顿号/空格混合 & 别名归一化

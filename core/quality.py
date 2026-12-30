@@ -103,6 +103,19 @@ def has_profile_mismatch(game_id: str, data: dict[str, Any], *, file_stem: str =
         return True
     if meta.get("profile_name") and normalize_key(meta["profile_name"]) != normalize_key(name):
         return True
+    if game_id in ("genshin", "hsr"):
+        from .games.hoyo_catalog import form_mismatch
+        for key in ("entry_id", "avatar_id"):
+            if meta.get(key) and ch.get(key) and str(meta[key]) != str(ch[key]):
+                return True
+        aid = str(meta.get("avatar_id") or ch.get("avatar_id") or "")
+        eid = str(meta.get("entry_id") or ch.get("entry_id") or "")
+        form = ch.get("weapon_type" if game_id == "genshin" else "path")
+        if form_mismatch(game_id, name, aid, ch.get("element"), form, eid):
+            return True
+        if ((meta.get("profile_element") and ch.get("element") and meta["profile_element"] != ch["element"])
+                or (meta.get("profile_kind") and form and meta["profile_kind"] != form)):
+            return True
 
     # 已流入旧缓存的 GameKee 未完成页。只查角色自身的招式和共鸣，队友名不作证据。
     if game_id == "nte" and name and name != "哈尼娅":
@@ -133,6 +146,20 @@ def _scan_fields_for_leaks(
             if key not in seen:
                 seen.add(key)
                 issues.append(key)
+
+
+def character_slot(game_id: str, name: str) -> str:
+    """共享同一角色的形态不能同时占队伍名额。独立获取的同名衍生角色分别计算。"""
+    if game_id == "wuthering_waves" and name.startswith(("漂泊者-女-", "漂泊者-男-")):
+        return "漂泊者"
+    if game_id == "genshin" and name.startswith("旅行者·"):
+        return "旅行者"
+    if game_id == "hsr":
+        if name.startswith("开拓者·"):
+            return "开拓者"
+        if name == "仙舟三月七":
+            return "三月七"
+    return normalize_key(name)
 
 
 def valid_team_members(character_name: str, members: Any) -> bool:
@@ -228,7 +255,10 @@ def evaluate_card_quality(game_id: str, char_json: dict[str, Any]) -> list[str]:
                 if isinstance(mat, dict):
                     checks.append(("material_name", mat.get("name")))
 
-    if gid == "zzz":
+    if gid in ("genshin", "hsr"):
+        from .games.hoyo_quality import quality_issues
+        issues.extend(quality_issues(gid, char_json))
+    elif gid == "zzz":
         for w in (char_json.get("w_engines") or {}).get("items") or []:
             if not isinstance(w, dict):
                 continue

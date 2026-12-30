@@ -153,6 +153,9 @@ class TestPhase6ReleaseChecks(unittest.TestCase):
             "docs/preview_nte_zankou.jpg",
             "docs/preview_nte_nitsa.jpg",
             "docs/preview_nte_nitsa_guide.jpg",
+            "docs/preview_genshin_nahida.jpg",
+            "docs/preview_genshin_raiden.jpg",
+            "docs/preview_hsr_acheron.jpg",
             "docs/preview_help.jpg",
         ):
             self.assertIn(img_rel, readme_text)
@@ -247,7 +250,7 @@ for pkg_name, pkg_path in (
 
 mod = importlib.import_module("fake_data.plugins.astrbot_plugin_game_card.core.registry")
 adapters = mod.discover_adapters(refresh=True)
-assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield", "nte"], adapters
+assert [a.game_id for a in adapters] == ["wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"], adapters
 for adapter in adapters:
     assert adapter.__class__.__module__.startswith(
         "fake_data.plugins.astrbot_plugin_game_card.core.games."

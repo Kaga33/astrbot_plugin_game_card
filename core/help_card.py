@@ -34,6 +34,8 @@ _SAMPLE_CHARACTER_BY_GAME: dict[str, str] = {
     "zzz": "绝区零 星见雅 一图流",
     "endfield": "终末地 佩丽卡 一图流",
     "nte": "异环 娜娜莉 一图流",
+    "genshin": "原神 雷电将军 一图流",
+    "hsr": "星铁 黄泉 一图流",
 }
 
 _FALLBACK_LOGO_SVG = """<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"
@@ -154,7 +156,7 @@ def _build_command_groups() -> list[dict[str, Any]]:
             "items": [
                 {
                     "usage": "<游戏> <角色> 一图流",
-                    "desc": "自然语言触发，如「鸣潮长离一图流」「绝区零雅一图流」「终末地莱万汀一图流」「异环娜娜莉一图流」。",
+                    "desc": "直接发送「鸣潮长离一图流」「原神雷电将军一图流」或「星铁黄泉一图流」。",
                 },
                 {
                     "usage": "/card <游戏> <角色>",
@@ -177,7 +179,7 @@ def _build_command_groups() -> list[dict[str, Any]]:
             "items": [
                 {
                     "usage": "/card 图鉴 鸣潮 热熔",
-                    "desc": "可叠加属性、星级、已登记或未登记。加「在线」查公开目录，加「文字」看名单。",
+                    "desc": "可叠加属性、星级、武器、命途、职业、已登记或未登记。加「在线」查公开目录，加「文字」看名单。",
                 },
                 {
                     "usage": "/card 选 1 · /card 下一页",
@@ -204,7 +206,7 @@ def _build_command_groups() -> list[dict[str, Any]]:
                 },
                 {
                     "usage": "/card 材料 异环 妮夏 变轨技能 6-9",
-                    "desc": "可指定单项技能。省略技能名与区间、只写角色时，合计档案中的养成材料。",
+                    "desc": "也可查「原神 雷电将军 元素爆发 6-9」或「星铁 黄泉 行迹」。只写角色时合计档案中的全部材料。",
                 },
                 {
                     "usage": "/card 材料 终末地 小刻 战技 专精 1-3",

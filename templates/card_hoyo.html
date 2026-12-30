@@ -1,0 +1,219 @@
+{% extends "base.html" %}
+{% block title %}{{ game_title }} · {{ character.name }} 一图流{% endblock %}
+{% block root_attrs %}data-element="{{ character.element }}"{% endblock %}
+{% block theme_styles %}
+  [data-element="风"] { --accent-rgb: 101, 217, 188; --accent-2: #acfae5; }
+  [data-element="火"] { --accent-rgb: 255, 132, 104; --accent-2: #ffbea3; }
+  [data-element="水"] { --accent-rgb: 87, 178, 255; --accent-2: #9edfff; }
+  [data-element="冰"] { --accent-rgb: 132, 217, 247; --accent-2: #c7faff; }
+  [data-element="草"] { --accent-rgb: 165, 220, 100; --accent-2: #d1f59a; }
+  [data-element="雷"] { --accent-rgb: 189, 145, 255; --accent-2: #debeff; }
+  [data-element="量子"] { --accent-rgb: 132, 142, 255; --accent-2: #bccaff; }
+  [data-element="物理"] { --accent-rgb: 188, 199, 219; --accent-2: #e1ebff; }
+  #card-root { --accent: rgb(var(--accent-rgb)); overflow-wrap: anywhere; }
+{% endblock %}
+{% block extra_styles %}
+  .command-hero { grid-template-columns: 404px minmax(0,1fr); min-height: 410px; }
+  .command-hero.text-only { grid-template-columns: 1fr; min-height: auto; }
+  .hero-stand-wrap { inset: 0; }
+  .portrait-pane::after { background: linear-gradient(transparent 76%, rgba(12,16,24,.91)); }
+  .dossier-kicker { font-family: var(--font-sans); font-size: 13px; color: var(--accent-2); }
+  .dossier-kicker .pending { color: #ffcb87; }
+  .hero-name.long { font-size: 35px; }
+  .hero-en { font-size: 17px; }
+  .hero-quote { font-size: 14px; line-height: 1.65; }
+  .meta-pill.neutral { background: #212a3c; border-color: #394659; color: #e2ebf9; }
+  .meta-pill.stars { background: transparent; padding-inline: 0 4px; border: 0; font-size: 18px; letter-spacing: 1px; }
+  .stars.r5 { color: var(--r5); }
+  .stars.r4 { color: #d1a1ff; }
+  .meta-pill img { width: 19px; height: 19px; object-fit: contain; filter: brightness(0) invert(1) drop-shadow(0 0 3px rgba(var(--accent-rgb),.55)); }
+  .meta-pill.neutral img { filter: brightness(0) invert(.9); }
+  .fact-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 8px 16px; }
+  .fact-grid div { display: flex; gap: 12px; font-size: 13.5px; line-height: 1.55; }
+  .fact-grid dt { color: var(--text-muted); flex-shrink: 0; }
+  .base-line { border-top: 1px solid var(--divider); padding-top: 11px; }
+  .base-line p { font-size: 12px; color: var(--text-sub); }
+  .base-values { display: flex; gap: 12px; margin-top: 7px; flex-wrap: wrap; }
+  .base-values div { flex: 1; min-width: 75px; }
+  .base-values dt { font-size: 12px; color: var(--text-muted); }
+  .base-values dd { font: 700 23px var(--font-display); color: var(--accent-2); }
+  .section:last-of-type { margin-bottom: 0; }
+  .sec-code { white-space: normal; max-width: 62%; text-align: right; font-size: 12px; }
+  .skill-grid { grid-template-columns: repeat(auto-fit,minmax(202px,1fr)); margin-bottom: 0; }
+  .skill-grid + .skill-grid { margin-top: 8px; }
+  .skill-grid:has(> :nth-child(5):last-child) { grid-template-columns: repeat(6,minmax(0,1fr)); }
+  .skill-grid:has(> :nth-child(5):last-child) > :nth-child(-n+3) { grid-column: span 2; }
+  .skill-grid:has(> :nth-child(5):last-child) > :nth-child(n+4) { grid-column: span 3; }
+  .profile-skills .skill-lvl { font: 13px/1.5 var(--font-sans); }
+  .profile-skills .skill-icon, .chain-node-icon { width: 31px; height: 31px; }
+  .skill-icon-wrap, .chain-icon-wrap { width: 43px; height: 43px; }
+  .chain-matrix { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; }
+  .chain-node { padding: 12px; align-items: flex-start; gap: 11px; }
+  .chain-node-icon { filter: brightness(1.28); }
+  .chain-node:last-child:nth-child(odd) { grid-column: 1/-1; }
+  .chain-node-label { font-family: var(--font-sans); font-size: 14px; color: var(--text-main); justify-content: flex-start; gap: 9px; }
+  .chain-node-label b { color: var(--accent-2); flex-shrink: 0; }
+  .chain-node-desc, .team-note, .build-note { font-size: 13px; font-weight: 400; line-height: 1.6; color: var(--text-sub); margin-top: 4px; text-wrap: pretty; }
+  .kit-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 9px; }
+  .kit { min-width: 0; padding: 12px 10px; text-align: center; background: var(--surface-2); border-radius: 6px; }
+  .kit img { height: 82px; width: 100%; object-fit: contain; display: block; margin-bottom: 9px; }
+  .kit h3 { font-size: 14px; line-height: 1.5; text-wrap: balance; }
+  .kit .stars { font-size: 13px; letter-spacing: 1px; }
+  .stats-row { display: flex; gap: 8px; margin-top: 12px; }
+  .stat-cell { background: var(--surface-inset); border-radius: 6px; padding: 9px 12px; flex: 1; }
+  .stat-cell dt, .substats b { font-size: 13px; color: var(--accent-2); }
+  .stat-cell dd, .substats { font-size: 13px; line-height: 1.6; margin-top: 5px; }
+  .substats { margin-top: 12px; color: var(--text-sub); display: flex; gap: 14px; }
+  .substats b { flex-shrink: 0; }
+  .mate-name { text-wrap: balance; }
+  .mate-item:not(:has(.mate-avatar)) { align-self: stretch; justify-content: center; background: var(--surface-inset); border-radius: 8px; }
+  .mate-item:not(:has(.mate-avatar)) .mate-name { margin: 0; padding: 5px; color: var(--text-sub); }
+  .team-tag { align-self: flex-start; white-space: normal; }
+  .bag-name { font-size: 13px; line-height: 1.48; }
+  .footer { font-family: var(--font-sans); gap: 12px; line-height: 1.6; flex-wrap: wrap; }
+{% endblock %}
+
+{% macro heading(title, detail='') %}
+<div class="sec-head">
+  <div class="sec-title-wrap"><div class="sec-bar"></div><h2 class="sec-title">{{ title }}</h2></div>
+  {% if detail %}<span class="sec-code">{{ detail }}</span>{% endif %}
+</div>
+{% endmacro %}
+
+{% macro kit(items) %}
+<div class="kit-grid">
+  {% for item in items %}
+  <div class="kit">
+    {% if item.icon_local %}<img src="{{ item.icon_local }}" alt="{{ item.name }}" />{% endif %}
+    <h3>{{ item.name }}{% if item.pieces %} · {{ item.pieces }} 件{% endif %}</h3>
+    {% if item.rarity and not (gi and item.icon_local and item.icon_url and 'mihoyo.com/' in item.icon_url) %}
+      <div class="stars r{{ item.rarity|int }}">{{ "★" * item.rarity|int }}</div>
+    {% endif %}
+    {% if item.kind or item.note %}<div class="build-note">{{ item.kind or item.note }}</div>{% endif %}
+  </div>
+  {% endfor %}
+</div>
+{% endmacro %}
+
+{% block content %}
+  {% set ch = character %}
+  {% set portrait = ch.portrait_stand_local or ch.avatar_local %}
+  {% set profession = ch.weapon_type if gi else ch.path %}
+  {% set symbol = ch.weapon_type_icon_local if gi else ch.class_icon_local %}
+  {% set nodes = ch.constellations if gi else ch.eidolons %}
+  {% set arm = (weapons if gi else light_cones) or {} %}
+  {% set gear = (artifacts if gi else relics) or {} %}
+  {% set stats = (base_stats or {}).get('items') %}
+  <div class="command-hero{% if not portrait %} text-only{% endif %}">
+    {% if portrait %}<div class="portrait-pane">{{ portrait_figure(ch, portrait) }}</div>{% endif %}
+    <div class="dossier-pane">
+      <div>
+        <div class="dossier-kicker"><span>{{ game_title }}</span>
+          {% if meta.guide_pending %}<span class="pending">角色档案 · 攻略待补</span>{% else %}<span>角色攻略</span>{% endif %}
+        </div>
+        <div class="hero-name-row">
+          <h1 class="hero-name{% if ch.name|length > 7 %} long{% endif %}">{{ ch.name }}</h1>
+          {% if ch.en_name and ch.en_name != ch.name %}<span class="hero-en">{{ ch.en_name }}</span>{% endif %}
+        </div>
+        <div class="hero-badges">
+          {% if ch.rarity %}<span class="meta-pill stars r{{ ch.rarity|int }}">{{ "★" * ch.rarity|int }}</span>{% endif %}
+          {% if ch.element %}<span class="meta-pill">{% if ch.element_icon_local %}<img src="{{ ch.element_icon_local }}" alt="" />{% endif %}{{ ch.element }}{{ "元素" if gi else "属性" }}</span>{% endif %}
+          {% if profession %}<span class="meta-pill neutral">{% if symbol %}<img src="{{ symbol }}" alt="" />{% endif %}{{ profession }}</span>{% endif %}
+        </div>
+        {% if ch.role %}<div class="hero-tags"><span class="role-tag">{{ ch.role }}</span></div>{% endif %}
+      </div>
+      {% if ch.description %}<div class="hero-quote">{{ ch.description }}</div>{% endif %}
+      <dl class="fact-grid">
+        {% for label,value in [('称号',ch.title), ('所属',ch.faction), ('生日',ch.birthday), ('命之座',ch.constellation), ('中文配音',ch.cv)] %}
+          {% if value %}<div><dt>{{ label }}</dt><dd>{{ value }}</dd></div>{% endif %}
+        {% endfor %}
+      </dl>
+      {% if stats %}
+      <div class="base-line">
+        <p>{% if base_stats.level %}{{ base_stats.level }} 级{% endif %}基础属性 · 未装备{{ '武器' if gi else '光锥' }}</p>
+        <dl class="base-values">{% for row in stats %}<div><dt>{{ row.label }}</dt><dd>{{ row.value }}</dd></div>{% endfor %}</dl>
+      </div>
+      {% endif %}
+    </div>
+  </div>
+
+  {% if skills and (skills.priority or skills.passives) %}
+  <div class="section">
+    {% set skill_title = ('天赋' if gi else '行迹') ~ ('与加点' if skills.priority_text else '') %}
+    {{ heading(skill_title, '强化后' if skills.enhanced else '') }}
+    {{ skill_panel(skills) }}
+    {% if skills.passives %}{{ skill_panel({'priority': skills.passives}) }}{% endif %}
+  </div>
+  {% endif %}
+  {% if arm.get('items') %}
+  <div class="section">
+    {{ heading('武器推荐' if gi else '光锥推荐', meta.build_role) }}
+    {{ kit(arm.get('items')) }}
+  </div>
+  {% endif %}
+  {% if gear.sets or gear.main_stats or gear.sub_stats %}
+  <div class="section">
+    {{ heading('圣遗物' if gi else '遗器与位面饰品', meta.build_role) }}
+    {% if gear.sets %}{{ kit(gear.sets) }}{% endif %}
+    {% if gear.main_stats %}
+    <div class="stats-row">{% for row in gear.main_stats %}
+      <dl class="stat-cell"><dt>{{ row.slot }}</dt><dd>{{ row.stat }}</dd></dl>
+    {% endfor %}</div>
+    {% endif %}
+    {% if gear.sub_stats %}<div class="substats"><b>副词条</b><span>{{ gear.sub_stats|join(' ＞ ') }}</span></div>{% endif %}
+  </div>
+  {% endif %}
+  {% if teams and teams.get('items') %}
+  <div class="section">
+    {{ heading('配队示例', meta.team_source) }}
+    <div class="team-list">
+    {% for t in teams.get('items') if t.members %}
+      <div class="team-card">
+        {% if t.tag %}<span class="team-tag">{{ t.tag }}</span>{% endif %}
+        <div class="avatar-strip">
+          {% for member in t.members %}
+          <div class="mate-item{% if member.name == ch.name %} is-self{% endif %}">
+            {% if member.avatar_local %}<div class="mate-avatar"><img src="{{ member.avatar_local }}" alt="{{ member.name }}" /></div>{% endif %}
+            <div class="mate-name">{{ member.name }}</div>
+          </div>
+          {% endfor %}
+        </div>
+        {% if t.note %}<div class="team-note">{{ t.note }}</div>{% endif %}
+      </div>
+    {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  {% if nodes or ch.special_eidolon %}
+  <div class="section">
+    {{ heading('命之座' if gi else '星魂') }}
+    <div class="chain-matrix">
+      {% for node in (nodes or []) + ([ch.special_eidolon] if ch.special_eidolon else []) %}
+      <div class="chain-node">
+        {% if node.icon_local %}<span class="chain-icon-wrap"><img class="chain-node-icon" src="{{ node.icon_local }}" alt="{{ node.title }}" /></span>{% endif %}
+        <div class="chain-node-body">
+          <div class="chain-node-label"><b>{% if node.node_num %}{{ node.node_num }}{{ ' 命' if gi else ' 魂' }}{% else %}奇缘星魂{% endif %}</b>{{ node.title }}</div>
+          {% if node.summary %}<div class="chain-node-desc">{{ node.summary }}</div>{% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+  </div>
+  {% endif %}
+
+  {% if material_groups and materials %}
+  <div class="section">
+    {{ heading('养成材料', '不含角色升级经验与对应费用') }}
+    {% for group, partial in material_groups %}
+      {{ material_group(materials.get(group.key), group.title ~ (' · 部分清单' if partial else ''), group.description) }}
+    {% endfor %}
+  </div>
+  {% endif %}
+{% endblock %}
+{% block footer %}
+  <div class="footer">
+    <span>{{ ((meta.profile_sources or []) + (meta.guide_sources or []))|map(attribute='name')|unique|join(' · ') }}</span>
+    {% if meta.fetched_at %}<span>更新于 {{ meta.fetched_at[:10] }}</span>{% endif %}
+  </div>
+{% endblock %}

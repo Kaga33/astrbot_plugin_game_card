@@ -69,6 +69,8 @@ def get_template_hash(template_path: Path = TEMPLATE_PATH) -> str:
             target = ww_path
     # Python 侧构图规则变化时单独升级。发布版本、同步日期均不参与摘要。
     hasher = hashlib.sha256(b"card-layout-v4\0")
+    if target.name == "card_genshin.html":
+        hasher.update(b"genshin-portrait-v1\0")
     root = target.parent
     seen: set[str] = set()
 

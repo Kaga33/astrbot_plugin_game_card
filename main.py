@@ -139,7 +139,6 @@ _LEADING_TAG_PREFIX_PATTERN = r"(?:\s*[\[【][^\]】]{1,64}[\]】])*"
 _LEADING_TAG_PREFIX_RE = re.compile(rf"^{_LEADING_TAG_PREFIX_PATTERN}\s*")
 _CMD_BOUNDARY = r"(?:^|(?<=[\s\]】)）>:：/!！.]))(?:[/!！.]?\s*)?"
 _YITULIU_CMD_PATTERN = re.compile(rf"{_CMD_BOUNDARY}一图流(?:\s+|$)")
-_FALLBACK_GAME_TOKENS = ("鸣潮", "mc", "ww", "绝区零", "zzz", "终末地", "zmd", "endfield", "异环", "yh", "nte")
 
 
 def _build_multi_query_pattern(adapters: Sequence[Any] | None = None) -> re.Pattern[str]:
@@ -168,7 +167,8 @@ def _build_multi_query_pattern(adapters: Sequence[Any] | None = None) -> re.Patt
                 tokens.append(t)
 
     if not tokens:
-        tokens = list(_FALLBACK_GAME_TOKENS)
+        # 注册表不可用时不能把普通聊天当作查图指令。
+        return re.compile(r"(?!)")
     tokens.sort(key=len, reverse=True)
     alts = "|".join(re.escape(t) for t in tokens)
     return re.compile(
@@ -1556,14 +1556,14 @@ class GameCardPlugin(Star):
             await asyncio.wait({self._atlas_workers[gid]}, timeout=2.0)
             teams, pending = await asyncio.to_thread(index.lineups, owner)
         previews = self._catalog_previews(gid)
-        teams = [row for row in teams if row.keys.isdisjoint(previews)]
+        teams = [row for row in teams if row.for_roster(data[gid]).keys.isdisjoint(previews)]
         result = plan(adapter.display_name, teams, data[gid], double=double, owner=owner, pending=pending, page=page)
         image = None
         if picture and result.choices:
             image = await self._render_personal(event, render_lineups, index.gp, result)
             current, _ = await asyncio.to_thread(index.lineups, owner)
             previews = self._catalog_previews(gid)
-            if any(row not in current or not row.keys.isdisjoint(previews) for row, _ in result.choices):
+            if any(row.original not in current or not row.keys.isdisjoint(previews) for row, _ in result.choices):
                 return event.plain_result("攻略已更新，请重新查询。")
         # 等待索引或图片时用户可能已删除角色，旧结果不能再发到群里。
         scope = self._menu_scope(event)
@@ -1848,7 +1848,8 @@ class GameCardPlugin(Star):
         if exclude:
             exclude = self.multi_resolver.resolve_name(gid, exclude)
         try:
-            summary = summarize(adapter, data, mode, exclude)
+            previews = self._catalog_previews(gid)
+            summary = summarize(adapter, data, mode, exclude, previews=previews)
         except (AttributeError, KeyError, TypeError, ValueError, IndexError):
             return event.plain_result("本地资料格式异常，" + retry)
         png = None
@@ -1859,8 +1860,10 @@ class GameCardPlugin(Star):
                     png = await asyncio.to_thread(render_quick, html, self.paths.help_cache_dir / "quick")
             except Exception as exc:
                 logger.warning(f"[game_card] 速查图渲染失败，返回文字：{type(exc).__name__}")
-        if png and (await asyncio.to_thread(SyncSnapshot.read, gp, canonical))[0] != snapshot:
+        if mode == "简" and (await asyncio.to_thread(SyncSnapshot.read, gp, canonical))[0] != snapshot:
             return event.plain_result("资料已更新，请重新查询速查卡。")
+        if mode == "简" and previews != self._catalog_previews(gid):
+            return event.plain_result("角色开放状态已更新，请重新查询速查卡。")
         adapter.check_card_delivery(canonical, self.paths)
         return event.image_result(str(png)) if png else event.plain_result(summary.text())
 

@@ -1,6 +1,6 @@
 # 多游戏角色一图流（astrbot_plugin_game_card）设计规范
 
-更新于 2026-12-28
+更新于 2026-12-30
 
 ## 方向
 
@@ -28,11 +28,13 @@
 以下共享组件样式均已沉淀在 `templates/base.html`：
 
 - `.command-hero` 以站姿或半身立绘为主体，和角色档案并排。先裁透明留白，只允许独立背景进入 `.hero-bg-splash`。可复用 `portrait_figure`。头像与立绘能唯一匹配时，以头像位置辅助取景，保留发顶、五官与关键动作。无可靠匹配时用 `object-fit: contain`、`object-position: center bottom` 和 `bottom: 0` 贴底渐隐。
+- 大幅特效会让人物在聊天缩图里难以辨认。人工核对的取景只用于同一角色、同一版立绘，匹配目录编号、游戏角色编号和裁边后的像素指纹。换图时回到通用规则。参考[纳西妲](docs/preview_genshin_nahida.jpg)的全身取景。
 - `.chain-block` / `.chain-matrix` 适合六节点矩阵，`.chain-strip` 适合全宽潜能解析。节点图标、阶数标识、剧情插画分别绑定。少数节点有插画时单列图库并标阶数，推荐与测算另行展示。
 - `.weapon-primary` + `.weapon-alts-grid`：首推武器全宽大卡配动态列数（`.cols-1` / `.cols-2` / `.cols-3`）替代网格（用户确认）。
 - `.two-col` 可复用 `skill_panel` 与 `stat_panel`。同优先级保留等号、相同排名与相同高亮。名称和技能类型重复时合并，只展示有依据的等级。满级基础属性和毕业目标分开标注。
 - `.team-list` 的奇数末队横跨整行。`material_group` 按阶段列出养成材料，`.bag-grid` 在 6 至 8 列间自适应。数量未知时隐藏乘数，缺少图标时保留名称与数量，部分清单标明范围。
-- **分游戏图标滤镜约定**：《鸣潮》`.chain-node-icon` / `.skill-icon` 需 `invert(1)` 反色；《绝区零》、《终末地》与《异环》保持原生亮显滤镜，不加 `invert(1)`（Agent 推断）。
+- **分游戏图标滤镜约定**　《鸣潮》`.chain-node-icon` / `.skill-icon` 需 `invert(1)` 反色。其余游戏保持图标原色，暗色节点可适度提亮。《原神》《崩坏：星穹铁道》共用 `templates/card_hoyo.html`，属性按主题着色，武器类型与命途使用中性冷灰。已含星级的官方武器图不重复画星。
+- **天赋与行迹**　同一槽位的两种技能形态并列名称，保留并列排名和有条件的加点原文。命之座、星魂逐阶显示说明，奇缘星魂独立列出。国服强化后的星魂与行迹使用同一时期的数据。只指明主角元素或命途的队伍用文字显示该位置，不代选男女头像。
 
 ## 新游戏与改版验收
 
@@ -49,6 +51,9 @@
 离线回归见 `tests/test_card_visuals.py` 和 `tests/test_card_refresh.py`。资料采集、校验和展示分别测试。新接入游戏保留一张可复核的实际样图。
 
 ## 样板页面
+
+- [雷电将军](docs/preview_genshin_raiden.jpg) 展示命之座、天赋加点条件、武器和圣遗物的适用条件、四人配队与三项天赋材料。
+- [黄泉](docs/preview_hsr_acheron.jpg) 展示并列加点、光锥叠影、隧洞遗器和位面饰品、不同玩法的配队、奇缘星魂与分组行迹。
 
 - [莉莉](docs/preview_ww_lily.jpg) 展示 `templates/card_ww.html` 的人物与档案比例、共鸣链和长名称换行。
 - [知更鸟](docs/preview_zzz_robin.jpg) 展示 `templates/card_zzz.html` 的六档影画、技能与驱动盘。

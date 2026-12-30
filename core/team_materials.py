@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from .atlas import AtlasIndex
 from .choices import Menu, Menus, Scope
-from .lineups import Lineup, Plan
+from .lineups import Lineup, Plan, hero_variants
 from .materials import MaterialError, MaterialQuery, parse_query
 from .roster import RosterStore
 
@@ -77,6 +77,10 @@ class TeamMaterials:
             names = tuple(n for n in names if n not in missing)
             if not names:
                 raise MaterialError("这支队伍还没有已登记的成员。去掉 已登记 可查询全队。")
+        for name in names:
+            if hero_variants(name):
+                raise MaterialError(f"「{name}」尚未确认性别。请按该形态只登记一位主角，再查配队。"
+                                    "也可加 已登记 只查已确认的队员。")
         query = parse_query(" ".join(words), (), game_id=page.game_id, fixed_names=names)
         return TeamSelection(page, row, query)
 
@@ -89,8 +93,10 @@ class TeamMaterials:
         owned = await asyncio.to_thread(self.rosters.read, scope)
         rows, _ = await asyncio.to_thread(index.lineups, choice.row.source)
         menu = self.pages.get(scope)
+        original = choice.row.original
         if (not menu or menu.teams is not choice.page or tuple(owned.get(gid, ())) != choice.page.owned
-                or choice.row not in rows or not choice.row.keys.isdisjoint(self.previews(gid))):
+                or original not in rows or original.for_roster(choice.page.owned) != choice.row
+                or not (choice.row.keys | original.keys).isdisjoint(self.previews(gid))):
             if menu and menu.teams is choice.page:
                 self.pages.forget(scope)
             raise MaterialError(_CHANGED)

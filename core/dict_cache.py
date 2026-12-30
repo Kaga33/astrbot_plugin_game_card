@@ -354,6 +354,16 @@ def card_regressions(
     compare_counts = not (old_rev and new_rev and old_rev != new_rev)
     old_coverage = _profile_coverage(old_json, compare_counts=compare_counts)
     new_coverage = _profile_coverage(new_json, compare_counts=compare_counts)
+    if gid in ("genshin", "hsr"):
+        from .games.hoyo_quality import coverage, lost_team_context, needs_team_review
+        old_coverage.update(coverage(gid, old_json))
+        new_coverage.update(coverage(gid, new_json))
+        if gid == "genshin":
+            if needs_team_review(gid, old_json) and new_coverage.get("guide"):
+                # 旧版混入其他玩法的队伍不计作已核实的完整阵容。
+                old_coverage.pop("team:icons", None)
+            if lost_team_context(old_json, new_json):
+                reasons.append("coverage_lost:team_context")
     if gid == "zzz":
         aligned = _align_legacy_mindscapes(old_json, new_json)
         if aligned is not old_json:

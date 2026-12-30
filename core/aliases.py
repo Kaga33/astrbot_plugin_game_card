@@ -88,6 +88,11 @@ def extract_auto_aliases(canonical_name: str, en_name: str = "") -> list[str]:
         # 仅按复名分隔符（· / • / &）拆分，不按 '-' 拆分以防漂泊者形态歧义
         for seg in re.split(r"[·•&]+", raw_cn):
             _add(seg)
+        # 主角只写元素或命途时，两个性别同为候选，仍由 L2 统一消歧。
+        if form := re.fullmatch(r"(旅行者|开拓者)·([\u4e00-\u9fff]{1,4})（[男女]）", raw_cn):
+            _add(form[1] + "·" + form[2])
+            _add(form[2] + form[1])
+            _add(form[2] + "主")
         stripped = re.sub(r"[「」『』【】]+", "", raw_cn).strip()
         if stripped and stripped != raw_cn:
             _add(stripped)
@@ -466,6 +471,22 @@ class AliasResolver:
             return []
         with guard_directory(d):
             return sorted(p.stem for p in d.glob("*.json") if _is_public_file(p, ".json"))
+
+
+class CatalogAliasResolver(AliasResolver):
+    """具有完整别名清单的游戏，可用已知全名排除局部缓存中的形态误命中。"""
+
+    def match_candidates(self, raw_name: str, candidates: Sequence[str], **options) -> MatchResult:
+        hit = super().match_candidates(raw_name, candidates, **options)
+        if hit.match_tier in ("", "L1"):
+            return hit
+        # 本地只有饮月时不能把“丹恒”解析为饮月。已知名称只作排除依据，
+        # 不得凭别名表虚构目录命中、已开放或本地文件。
+        known = list(dict.fromkeys(self.exact.values()))
+        checked = super().match_candidates(raw_name, [*candidates, *known], **options)
+        if checked.canonical != hit.canonical or set(checked.ambiguous) != set(hit.ambiguous):
+            return MatchResult(None)
+        return hit
 
 
 def select_sync_targets(catalog: list[dict], resolver: AliasResolver, chars: Sequence[str] | None,

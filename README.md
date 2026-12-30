@@ -1,7 +1,7 @@
 <div align="center">
   <img src="logo.png" alt="多游戏角色一图流 · 递卡猫" width="128" />
   <h1>多游戏角色高清一图流 (astrbot_plugin_game_card)</h1>
-  <p>支持 <b>《鸣潮》</b> · <b>《绝区零》</b> · <b>《明日方舟：终末地》</b> · <b>《异环》</b> 的插件化全角色高清一图流攻略工具</p>
+  <p>支持 <b>《鸣潮》</b> · <b>《绝区零》</b> · <b>《明日方舟：终末地》</b> · <b>《异环》</b> · <b>《原神》</b> · <b>《崩坏：星穹铁道》</b></p>
   <p>三层零 LLM Token 混合管线 · 两阶段自动巡检 · 会话订阅就绪推送 · 暗色工业风 Help 卡片</p>
   <p><a href="https://github.com/Kaga33/astrbot_plugin_game_card/releases/latest">下载最新正式版</a> · <a href="CHANGELOG.md">更新日志</a> · <a href="#效果预览">卡片预览</a></p>
 </div>
@@ -20,6 +20,12 @@
 | **绝区零** | `zzz` | `绝区零`、`zzz`、`绝` | 米游社 OBC + HoYoWiki + BWIKI + Prydwen | 影画 (6)、音擎推荐、驱动盘 `4+2` & `4/5/6` 主词条、邦布协同 |
 | **明日方舟：终末地** | `endfield` | `终末地`、`zmd`、`endfield` | BWIKI + CEP + 基质工具箱 + wiki.gg + Prydwen | 干员档案、五档潜能、连携条件、武器与基质、精英化及专精材料 |
 | **异环** | `nte` | `异环`、`yh`、`nte`、`yihuan` | 国服公告、NTE DB、异环信息站、Everness、BWIKI、GameKee、Prydwen、国服攻略 | 国服先行档案、六档觉醒与两次共鸣、弧盘、空幕卡带、驱动特化、异能环合配队、突破及技能材料 |
+| **原神** | `genshin` | `原神`、`ys`、`gi`、`genshin` | 观测枢、米游社养成计算器、Yatta、BWIKI、Genshin-Builds | 命之座、天赋与加点、武器、圣遗物套装与主副词条、四人配队、突破与天赋材料 |
+| **崩坏：星穹铁道** | `hsr` | `星铁`、`崩铁`、`星穹铁道`、`hsr` | 开拓者笔记、米游社养成计算器、Yatta、Prydwen | 星魂与奇缘星魂、行迹、光锥、隧洞遗器与位面饰品、四人配队、晋阶与行迹材料 |
+
+发送 `/card 原神 雷神` 或 `星铁黄泉一图流` 即可查卡。首次查询会核对国服目录，按需下载对应角色的资料。已有会话订阅保持原样，需要接收新游戏攻略时发送 `/card sub 原神 星铁`。
+
+旅行者按元素与性别区分，例如 `/card 原神 风荧`。开拓者按命途与性别区分，例如 `/card 星铁 同谐星`。三月七的巡猎形态可用 `/card 星铁 仙舟三月七`。名字有多种可能时请按提示选择。
 
 > 新游戏在 `core/games/<game_id>/` 中继承 `BaseGameAdapter` 即可接入查询。开发时请核对[设计与验收标准](DESIGN.md)和[数据源规范](docs/DATA_SOURCES.md)。
 
@@ -32,7 +38,7 @@
 - **库存够升到哪一步**。查过材料区间后发 `/card 进度`，同时看全队一起升和优先升一个人的结果。新收集的材料可直接加到库存，误填后可撤销。[查看进度图](docs/preview_progress.jpg)
 - **按自己的角色查队伍**。从图鉴按编号登记，或直接输入全名和外号。查看已有攻略中的可用队伍、缺员和双队组合，无需绑定游戏账号。
 - **旧卡按需更新**。更新并重载插件后照常查卡，无需全量 `/card sync`。纯样式变化时离线重绘，旧资料缺项时默认只联网补齐当前角色。
-- **攻略缺项**。四款游戏查卡时都会检查旧版推荐依据。离线重绘会隐藏无法核实的固定加点或节点收益，保留原始资料及手工覆盖。资料暂缺时可先查档案，待补攻略不会自动推送。
+- **攻略缺项**。查卡时会检查旧版推荐依据。离线重绘会隐藏无法核实的固定加点或节点收益，保留原始资料及手工覆盖。资料暂缺时可先查档案，待补攻略不会自动推送。
 - **异环国服先行角色**。发送 `/card 异环 妮夏` 可查已开放的角色。国内攻略经过核对后即可补齐推荐，无需等待国际服攻略上线。仅有档案时会标明攻略待补，暂缓自动推送。
 - **高清 2x 精密战术板长图**：统一 `900px` 逻辑宽度（`1800px` 导出），按角色属性自动切换主题强调色，完整呈现养成优先级、面板参考、装备套装、配队方案与材料清单。
 - **三层零 LLM Token 混合管线**：
@@ -77,6 +83,12 @@
 | :---: | :---: | :---: | :---: |
 | [![莉莉](docs/preview_ww_lily.jpg)](docs/preview_ww_lily.jpg) | [![知更鸟](docs/preview_zzz_robin.jpg)](docs/preview_zzz_robin.jpg) | [![小刻](docs/preview_endfield_kay.jpg)](docs/preview_endfield_kay.jpg) | [![残虹](docs/preview_nte_zankou.jpg)](docs/preview_nte_zankou.jpg) |
 
+| 原神 · 纳西妲 | 原神 · 雷电将军 | 崩坏：星穹铁道 · 黄泉 |
+| :---: | :---: | :---: |
+| [![纳西妲攻略](docs/preview_genshin_nahida.jpg)](docs/preview_genshin_nahida.jpg) | [![雷电将军攻略](docs/preview_genshin_raiden.jpg)](docs/preview_genshin_raiden.jpg) | [![黄泉攻略](docs/preview_hsr_acheron.jpg)](docs/preview_hsr_acheron.jpg) |
+
+原神配装写明主输出、副输出或辅助时，Genshin-Builds 配队只选符合该定位的示例。卡片中的「示例命座」记录来源采用的配置，登记角色和匹配队伍时不要求达到该命座。例如 `/card 原神 纳西妲` 展示后台配装，发送 `/card 原神 纳西妲 配队` 可单独查看队伍。来源只标明旅行者元素时，卡片保留名称，登记后按对应形态匹配。
+
 异环国服先行示例可对照[妮夏档案](docs/preview_nte_nitsa.jpg)和[妮夏完整攻略](docs/preview_nte_nitsa_guide.jpg)。早期样图可查看 [长离](docs/preview_changli.jpg)、[菲比](docs/preview_phoebe.jpg)、[星见雅](docs/preview_zzz_miyabi.jpg)、[莱万汀](docs/preview_endfield_laevatain.jpg) 和 [娜娜莉](docs/preview_nte_nanally.jpg)。
 
 <details>
@@ -120,7 +132,10 @@ astrbot_plugin_game_card/
 │       ├── wuthering_waves/      # 鸣潮适配器与库街区解析器
 │       ├── zzz/                  # 绝区零适配器与三层混合管线
 │       ├── endfield/             # 明日方舟：终末地适配器与三层混合管线
-│       └── nte/                  # 异环适配器与三层混合管线
+│       ├── nte/                  # 异环适配器与三层混合管线
+│       ├── hoyo*.py              # 原神、星铁共用的国服目录、资料检查与同步
+│       ├── genshin/              # 原神天赋、命之座、配装与配队
+│       └── hsr/                  # 星铁行迹、星魂、配装与配队
 ├── templates/                    # 共享 base.html 与分游戏/Help 模板
 ├── assets/                       # 帮助卡透明图标 logo.png、game_icons/、weapon_types/
 ├── data/                         # 默认别名 aliases.json 和已核对的 guides/
@@ -164,6 +179,7 @@ astrbot_plugin_game_card/
 | --- | --- |
 | 异环国服公告改期或延迟开服 | 首次探测发现后即保存，暂停相关旧卡查询和推送，保留已有卡片和待发进度。到达新时刻仍需核实官网棋盘。可等待下一轮巡检，或用 `python cli.py --game nte --probe` 复查，无需全量同步。 |
 | 鸣潮或绝区零提示「仍为预告」或「预告状态待核实」 | 暂缓查卡、单人更新、材料查询和角色登记，保留旧图。等待巡检，或在相同数据目录执行 `python cli.py --game ww --probe`、`python cli.py --game zzz --probe`。提示中的北京时间是最早复核时间，实际开放以官方为准。 |
+| 原神或星铁角色已建图鉴页，仍提示预告 | 国服公开图鉴和养成计算器还未同时确认该形态。等待巡检，或用 `python cli.py --game genshin --probe`、`python cli.py --game hsr --probe` 复查。其他区服的排期无法解除限制。 |
 | 写卡时被强制终止 | 插件或 HTTP 服务启动、下次查卡或同步前会自动恢复。若提示恢复未完成，按下方说明保留文件。 |
 | 只有 PNG、资料不可读或暂时无法渲染 | 有可用旧图时继续发送。AstrBot 渲染失败后冷却 5 分钟，下一次查询再尝试。请确保渲染解释器已按 `requirements.txt` 安装依赖及 Chromium，部分图鉴资源需要支持 AVIF 的 Pillow。 |
 | 旧 JSON 仅有姓名、别名或条目编号 | 有旧图时继续复用，无法用索引重绘。缺图时按需核对目录并补齐同名角色。离线时可先保留索引，联网后再查该角色。 |
@@ -220,6 +236,7 @@ astrbot_plugin_game_card/
 | 查看预告和待核实的角色 | `/card 图鉴 绝区零 在线 预告 文字`，只看尚待复核的条目可用 `/card 图鉴 鸣潮 在线 待核实 文字` |
 | 查本地热熔迅刀角色 | `/card 图鉴 鸣潮 热熔 迅刀` |
 | 查看异环 S 级角色的文字名单 | `/card 图鉴 异环 S级 在线 文字` |
+| 筛选原神武器、星铁命途 | `/card 图鉴 原神 长柄武器`、`/card 图鉴 星铁 虚无` |
 | 查本地尚未补齐的攻略 | `/card 图鉴 鸣潮 待补齐` |
 | 翻页或重新查看 | `/card 下一页`、`/card 上一页`、`/card 刷新` 或在原指令末尾加 `第2页` |
 | 看本页第 3 位的完整卡或本地速查 | `/card 选 3`、`/card 选 3 简` |
@@ -255,6 +272,7 @@ astrbot_plugin_game_card/
 - **个人图鉴**　`已登记` 和 `未登记` 按本人的名单过滤当前图鉴，可与属性、星级等条件同时使用。这类图片只读本地头像，不按登记结果向外部素材站发请求。只有添加 `在线` 时才会补充公开目录。已登记但尚无本地卡片的角色可用 `/card 我的角色` 查看。
 - **匹配规则**　只登记了一款游戏时可以省略游戏名。未指定角色时，候选来自与已登记角色有交集的本地就绪攻略队伍。指定角色时，只查该角色攻略。完整队伍优先，按缺少的角色数从少到多列出，每页 6 套。相同阵容只计一次，短编队标为协同参考，双队只从已集齐的完整队伍中选择。漂泊者按登记的形态查缺，不能在两队里同时上场。邦布仅作推荐。结果不包含练度或强度测算。
 - **按队号查材料**　打开“我的配队”或“双队”后，2 分钟内可连续查询本页的不同队伍。第二页使用 7、8 等原编号，双队用 1 或 2。默认计算全部列出的角色，包括尚未登记的队员，不含邦布。加 `已登记` 时只计算已登记成员。若有成员缺少本地档案，会列出需要先查的完整卡。重新查配队、修改登记、攻略中的队伍变化或插件重载后，请用新队号。
+- **形态匹配**　原神和星铁只收录四人完整队。攻略只写旅行者的元素或开拓者的命途时，会匹配唯一已登记的同形态主角。未登记或男女都已登记时不代选。旅行者、开拓者、两种三月七各自共用一个队伍名额和一份突破或晋阶，合算时请避免重复选择。
 - **文字与图片**　配队默认发文字。在指令末尾加 `图片` 可以看队员头像、定位和缺员标记。只读取已有的本地资料和头像。缺头像时保留角色名，图片不可用时自动改发文字。若攻略未就绪，请先用 `/card status 异环 妮夏` 查看缺项。
 - **隐私**　角色库仅供 AstrBot 聊天指令使用，按会话和发言人分别保存。群友能看到群内发出的指令和回复，如需私密查询请在私聊中登记。插件不绑定游戏账号，不读取游戏库存，也不会自动登记查过的角色。缺少会话或发送者标识时不读写角色库。
 - **数据位置**　插件数据目录的 `rosters/<摘要>.json` 保存游戏与角色名。文件名取自会话和发送者标识的摘要，文件内容未加密。删除最后一个角色会移除对应文件。损坏的文件会保留为 `.corrupt-*` 供管理员恢复，清空命令只处理当前有效记录。个人配队图和按登记状态筛选的图鉴由插件在内存中生成，不写入公共图片缓存。宿主和聊天平台仍可能保留消息记录。
@@ -274,6 +292,7 @@ astrbot_plugin_game_card/
 | 想做的事 | 指令 |
 | --- | --- |
 | 查单人养成总量 | `/card 材料 异环 妮夏` 或 `/card 妮夏 材料` |
+| 查元素爆发升级或全部行迹 | `/card 材料 原神 雷电将军 元素爆发 6-9`、`/card 材料 星铁 黄泉 行迹` |
 | 从图鉴打开本地材料 | `/card 选 1 材料` |
 | 只算一项技能从 6 级升到 9 级 | `/card 材料 异环 妮夏 变轨技能 6-9` |
 | 只算战技从专精一到专精三 | `/card 材料 终末地 小刻 战技 专精 1-3` |
@@ -305,6 +324,8 @@ astrbot_plugin_game_card/
 | 异环 | 突破 0–6 阶，普通攻击、变轨技能、极轨终结、援护技 1–10 级，不含被动。 |
 | 终末地 | 精英化 0–4 阶，技能 1–9 级，专精 0–3 阶。可指定普通攻击、战技、连携技、终结技。 |
 | 绝区零 | 晋升 0–5 阶。技能采用核心技至 F 级和三项主动技能满级的估算，明细齐备时可分别查 `核心技` 和 `主动技能`，不按等级拆分技能。 |
+| 原神 | 突破 0–6 阶。普通攻击、元素战技、元素爆发各 1–10 级，`天赋` 合计三项。 |
+| 星铁 | 晋阶 0–6 阶。普攻 1–6 级，战技、终结技、天赋 1–10 级。可查额外能力、属性加成，记忆命途另有忆灵技和忆灵天赋 1–6 级，欢愉命途另有欢愉技 1–10 级。`行迹` 合计所有适用项目，指定区间时请写具体技能。 |
 
 **缺项与升级**　只读取本地档案和图标，查材料不会联网抓取。没有档案时先查询完整卡片。旧卡可查已有整组数量，明细不全或与总量不符时不拆分。绝区零晋升缺少可与总量核对的五阶明细时，已知数量只作下限，不能据此登记备齐。`≥` 表示已知下限，`待补` 表示缺数量，`待核` 不算已备齐。管理员可以用 `/card sync 鸣潮 单人 长离` 对指定角色重新采集资料和重绘卡片。是否提供分级明细仍取决于来源，重绘旧图不会补出新数据。
 
@@ -405,11 +426,11 @@ astrbot_plugin_game_card/
 
 | 配置键 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `enabled_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | 全局启用的游戏 ID 列表（版本新增游戏时自动合入一次，手动禁用会保留） |
+| `enabled_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"]` | 全局启用的游戏 ID 列表（版本新增游戏时自动合入一次，手动禁用会保留） |
 | `enable_auto_sync` | `bool` | `true` | 是否开启后台巡检及资料缺项的静默补齐。离线换版不依赖此项 |
 | `sync_interval_minutes` | `int` | `240` | 自动巡检周期（分钟，最低限制 `30`） |
 | `enable_push` | `bool` | `true` | 是否向已订阅会话自动推送新就绪角色一图流 |
-| `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte"]` | `/card sub` 不传参数时默认订阅的游戏列表（升级新增游戏自动对齐） |
+| `default_games` | `list[string]` | `["wuthering_waves", "zzz", "endfield", "nte", "genshin", "hsr"]` | `/card sub` 不传参数时默认订阅的游戏列表（完整默认清单随升级扩展） |
 | `push_readiness_required` | `bool` | `true` | 是否严格等待攻略核心字段齐备后再推送。关闭后仍不会推送仅有档案的待补角色或已确认错配的卡片 |
 | `http_proxy` | `string` | `""` | 可选代理地址（访问海外结构化源时使用） |
 | `enable_on_demand_sync` | `bool` | `true` | 本地缺卡、旧资料缺项或确认错配时，命中公开角色目录后是否按需联网同步这一位 |
@@ -447,12 +468,16 @@ python cli.py 今汐
 python cli.py 鲨鱼妹 --game zzz
 python cli.py 42姐 --game endfield
 python cli.py 娜娜莉 --game nte
+python cli.py 雷电将军 --game genshin
+python cli.py 黄泉 --game hsr
 python cli.py 光主 --refresh
 python cli.py --list --game zzz
 
 # 4) 离线输出全部材料页，不读取聊天库存
 python cli.py --game ww --materials 安娜 长离 突破 2-4 3-5
 python cli.py --game nte --materials 妮夏 变轨技能 6-9
+python cli.py --game genshin --materials 雷电将军 元素爆发 6-9
+python cli.py --game hsr --materials 黄泉 普攻 1-6
 python cli.py --game ww --materials 安娜 长离 突破 2-4 3-5 --json > materials.json
 # 需要补档时，仅按目录全名联网重抓一人
 python cli.py --game ww --sync --exact-char 长离 --force
@@ -478,6 +503,7 @@ python api_server.py --host 0.0.0.0 --port 8765 --allow-online-sync --token <YOU
 - `GET /characters?game=zzz`：返回指定游戏（省略 `game` 默认 `wuthering_waves`）本地已同步角色与卡片列表
 - `GET /card?game=zzz&name=星见雅`：直接返回 `image/png` 卡片（支持外号、`&refresh=1`、`&sync=1`；省略 `game` 默认 `wuthering_waves`）
 - `GET /materials?game=ww&name=安娜&name=长离&target=突破+2-4+3-5` 返回本地材料需求和分项 JSON，与命令行 `--materials ... --json` 使用相同格式。
+- `GET /card?game=genshin&name=雷神` 可读取雷电将军的长图。`GET /materials?game=hsr&name=黄泉&target=行迹` 可合计黄泉的行迹材料。
 
 开启在线同步后，同一角色的不同叫法共用 `--sync-cooldown`（默认 30 秒）。重复请求需要在线同步时可能返回 HTTP 429 和 `Retry-After`，读取现成图片不占用同步次数。服务进程按数据目录、游戏和代理合并并发探测，目录命中可复用 10 分钟，未命中可在目录获取满 60 秒后再次探测。后台巡检独立读取最新目录。已知预告、待核实前瞻或异环国服改期时查卡返回 HTTP 409，卡片事务暂时无法安全恢复时相关请求返回 HTTP 503。
 
@@ -518,4 +544,6 @@ curl -G "http://127.0.0.1:8765/materials" --data-urlencode "game=ww" \
   - **《绝区零》**：米游社观测枢（`baike.mihoyo.com`）、HoYoWiki（`wiki.hoyolab.com`）、BWIKI 绝区零、`Prydwen.gg`
   - **《明日方舟：终末地》** 采用 BWIKI、[CEP](https://end.canmoe.com/zh-CN/wiki/characters)、[基质工具箱](https://endfield.ooo.run/zh/operators/kay)、[wiki.gg](https://endfield.wiki.gg/) 及 Prydwen。
   - **《异环》** 采用[国服公告](https://yh.wanmei.com/news/gamebroad/index.html)、[异环信息站](https://www.ntestation.com/妮夏)、[NTE DB](https://nte-db.pages.dev/zh-CN/characters/1036/)、[Everness](https://everness.info/zh-Hans/espers/1078)、BWIKI、GameKee 和 Prydwen。国服攻略引用的社区作者、视频与模拟工具见[来源说明](docs/DATA_SOURCES.md#57-国服攻略补充)及对应角色知识库。
+  - **《原神》** 采用[观测枢](https://baike.mihoyo.com/ys/obc/channel/map/189/25)、米游社养成计算器、[Yatta](https://gi.yatta.moe/)、[原神 BWIKI](https://wiki.biligame.com/ys/雷电将军/攻略) 和 [Genshin-Builds](https://genshin-builds.com/cn/character/raiden_shogun)。
+  - **《崩坏：星穹铁道》** 采用[开拓者笔记](https://bbs.mihoyo.com/sr/wiki/content/2300/detail)、米游社养成计算器、[Yatta](https://sr.yatta.moe/)、[Prydwen](https://www.prydwen.gg/star-rail/characters/acheron) 和 [StarRailRes](https://github.com/Mar-7th/StarRailRes) 命途图标。
 - 相关游戏立绘、图标、角色名称及设定知识产权分别归 **库洛游戏（KURO GAMES）**、**米哈游（miHoYo / HoYoverse）**、**鹰角网络（Hypergryph）**、**完美世界 / Hotta Studio** 及各社区原作者所有。攻略数值与配队建议仅供参考，本项目仅限个人学习、技术研究与非商业交流使用，请勿用于高频恶意爬取或侵犯原版权方权益的用途，如有侵权请联系删除。

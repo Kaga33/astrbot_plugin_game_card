@@ -121,8 +121,10 @@ class Entry:
         return all(_key(word) in tags for word in filters)
 
 
-def _traits(profile: dict) -> tuple[str, ...]:
-    values = (_tag(profile.get(key)) for key in ("weapon_type", "specialty", "op_class", "role", "arc_compat"))
+def _traits(profile: dict, build_role: Any = "") -> tuple[str, ...]:
+    keys = ("weapon_type", "path", "specialty", "op_class", "role", "arc_compat")
+    values = [_tag(profile.get(key)) for key in keys]
+    values.append(_tag(build_role))
     return tuple(dict.fromkeys(v for v in values if v))
 
 
@@ -183,8 +185,10 @@ def _from_local(adapter, gp, name, rev, data) -> Entry | None:
     elif adapter.check_guide_readiness(data).ready:
         status = "就绪"
     teams = lineups_from_guide(gp.game_id, name, data) if status == "就绪" else ()
-    return Entry(name, status, _tag(ch.get("element")), _rank(ch), _traits(ch),
-                 _avatar(gp, name, ch, data.get("meta") or {}), revision=rev, teams=teams)
+    meta = data.get("meta") or {}
+    role = meta.get("build_role") if meta.get("guide_sources") or meta.get("overrides_applied") else ""
+    return Entry(name, status, _tag(ch.get("element")), _rank(ch), _traits(ch, role),
+                 _avatar(gp, name, ch, meta), revision=rev, teams=teams)
 
 
 def _inventory(gp: GameRuntimePaths) -> tuple[dict[str, Revision], set[str]]:
