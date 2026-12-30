@@ -1185,6 +1185,36 @@ def fetch_prydwen_nte_arcs(
     return list(cached_list)
 
 
+def _primary_stats(rows: list[dict]) -> dict:
+    return next((row for row in rows if row.get("name") == "Default"), rows[0] if rows else {})
+
+
+def _endgame_items(raw: str, stats: list[dict]) -> list[dict[str, str]]:
+    """分套面板顺序不一定与词条表一致。只有同名、唯一的一组能和当前配装一起展示。"""
+    parts = re.split(r"<h[1-6]\b[^>]*>(.*?)</h[1-6]>", raw, flags=re.I | re.S)
+    build = ""
+    if len(parts) > 1:
+        build = _primary_stats(stats).get("name")
+        matches = [part for title, part in zip(parts[1::2], parts[2::2])
+                   if clean_html_text(title).rstrip(":：").strip() == build]
+        if not build or len(matches) != 1:
+            return []
+        raw = matches[0]
+    items = {}
+    # 外层列表是面板阈值，嵌套列表只是该数值的计算明细，不能并入阈值。
+    for li in re.findall(r"<li>(.*?)(?:<(?:ul|ol)>.*?</(?:ul|ol)>\s*)?</li>", raw, flags=re.I | re.S):
+        text = clean_html_text(li).replace("\n", " ").strip()
+        if ":" in text:
+            label, value = text.split(":", 1)
+            clean = re.sub(r"\s+(?:before|with|from|without|in)\b.*$", "", value, flags=re.I).strip()
+            clean = re.sub(r"\s*\([^)]+\)", "", clean).strip()
+            label, value = label.strip(), clean or value.strip()
+            if items.setdefault(label, value) != value:
+                return []
+    return [{"label": label, "value": value, **({"build": build} if build else {})}
+            for label, value in items.items()]
+
+
 def parse_prydwen_nte_rsc(html: str) -> dict[str, Any]:
     """纯离线解析 Prydwen NTE 角色详情页 SSR/RSC 载荷。"""
     rsc_lines, parsed_roots = _iter_rsc_json_roots(html)
@@ -1218,28 +1248,23 @@ def parse_prydwen_nte_rsc(html: str) -> dict[str, Any]:
         character_obj["console"] = resolve_rsc_value(character_obj.get("console"), rsc_lines, expect_type=dict)
 
     endgame_raw = str(resolve_rsc_value(character_obj.get("endgame_stats"), rsc_lines) or "")
-    endgame_items: list[dict[str, str]] = []
-    for li in re.findall(r"<li>(.*?)</li>", endgame_raw, flags=re.I | re.S):
-        txt = clean_html_text(li).replace("\n", " ").strip()
-        if ":" in txt:
-            lbl, val = txt.split(":", 1)
-            # Clean trailing English notes such as "before 56% from Cartridge set bonus."
-            val_clean = re.sub(r"\s+(?:before|with|from|without|in)\b.*$", "", val, flags=re.I).strip()
-            val_clean = re.sub(r"\s*\([^)]+\)", "", val_clean).strip()
-            endgame_items.append({"label": lbl.strip(), "value": val_clean or val.strip()})
+    raw_stats = resolve_rsc_value(char_bundle.get("statsRecs"), rsc_lines)
+    stats = [row for row in raw_stats if isinstance(row, dict)] if isinstance(raw_stats, list) else []
+    stats = [r for r in stats if not r.get("character") or r["character"] == character_obj.get("slug")]
 
     return {
         "character": character_obj,
         "ratings": resolve_rsc_value(char_bundle.get("ratings"), rsc_lines, expect_type=list),
         "arcRecs": resolve_rsc_value(char_bundle.get("arcRecs"), rsc_lines, expect_type=list),
         "setRecs": resolve_rsc_value(char_bundle.get("setRecs"), rsc_lines, expect_type=list),
-        "statsRecs": resolve_rsc_value(char_bundle.get("statsRecs"), rsc_lines, expect_type=list),
+        "statsRecs": stats,
+        "statsRecsEmpty": raw_stats == [],
         "skillPriority": resolve_rsc_value(char_bundle.get("skillPriority"), rsc_lines, expect_type=list),
         "skills": resolve_rsc_value(char_bundle.get("skills"), rsc_lines, expect_type=list),
         "teams": resolve_rsc_value(char_bundle.get("teams"), rsc_lines, expect_type=list),
         "synergies": resolve_rsc_value(char_bundle.get("synergies"), rsc_lines, expect_type=list),
         "dupeCalcs": resolve_rsc_value(char_bundle.get("dupeCalcs"), rsc_lines, expect_type=dict),
-        "endgameItems": endgame_items,
+        "endgameItems": _endgame_items(endgame_raw, stats),
         "global_characters": resolve_rsc_value(global_data.get("characters"), rsc_lines, expect_type=list),
         "global_arcs": resolve_rsc_value(global_data.get("arcs"), rsc_lines, expect_type=list),
         "global_sets": resolve_rsc_value(global_data.get("sets"), rsc_lines, expect_type=list),
@@ -1945,10 +1970,16 @@ def assemble_nte_character(
     for idx, eg in enumerate(prydwen_data.get("endgameItems") or []):
         if not isinstance(eg, dict):
             continue
+        condition = ""
+        if eg.get("build"):
+            arc_name = (dicts.get("arc_en_to_zh") or {}).get(norm_token(eg["build"]))
+            if not arc_name or not any(a["name"] == arc_name for a in arc_items):
+                continue
+            condition = f"弧盘 · {arc_name}"
         zh_lbl = translate_stat_expr(eg.get("label", ""), terms)
         val_txt = str(eg.get("value") or "").strip()
         if zh_lbl and val_txt and not detect_english_leak(zh_lbl) and not detect_english_leak(val_txt):
-            grad_items.append({"label": zh_lbl, "value": val_txt, "sub": "", "highlight": idx < 2})
+            grad_items.append({"label": zh_lbl, "value": val_txt, "sub": condition, "highlight": idx < 2})
 
     if not grad_items:
         for label, value in (profile.get("base_stats") or {}).items():
@@ -2033,7 +2064,7 @@ def assemble_nte_character(
             break
 
     stats_recs = [x for x in (prydwen_data.get("statsRecs") or []) if isinstance(x, dict)]
-    primary = next((r for r in stats_recs if r.get("name") == "Default"), stats_recs[0] if stats_recs else {})
+    primary = _primary_stats(stats_recs)
 
     def _stats(field: str) -> list[str]:
         groups = _priority_groups(str(primary.get(field) or ""), lambda token: translate_stat_expr(token, terms))
@@ -2156,6 +2187,9 @@ def assemble_nte_character(
                 ("GAMEKEE", gamekee_detail), ("PRYDWEN", prydwen_data),
             ) if used],
             **({"nte_rate_pending": True} if profile.get("rate_pending") else {}),
+            **({"prydwen_stats_empty": True} if prydwen_data.get("statsRecsEmpty")
+               and p_char.get("is_upcoming") is False
+               and catalog_char.get("entry_id") == f"prydwen:{p_char.get('slug')}" else {}),
             **({"cn_notice": catalog_char["cn_notice"]} if catalog_char.get("cn_notice") else {}),
             **({"everness_id": profile["everness_id"]} if profile.get("everness_id") else {}),
         },

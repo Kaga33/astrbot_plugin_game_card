@@ -169,6 +169,23 @@ class GenshinMaterialsTest(unittest.TestCase):
 
 
 class StarRailMaterialsTest(unittest.TestCase):
+    def test_talent_with_assist_descriptions_uses_only_its_own_cost_table(self):
+        source = _hsr("智识")
+        original = _card("hsr", source)
+        main = source["traces"]["mainSkills"]
+        talent = main["1308004"]
+        talent["skillList"] = {"1": {"type": "天赋"}, "2": {"type": "助战技"}, "3": {"type": "助战技"}}
+        card = _card("hsr", source)
+        self.assertEqual(card["materials"], original["materials"])
+        self.assertEqual(_cost(card, "天赋 9-10")["信用点"], 410)
+        for other in ({"type": "战技"}, {"type": "助战技", "promote": {"2": {}}}):
+            with patch.dict(talent["skillList"], {"2": other}):
+                self.assertNotIn("skill_upgrade", _card("hsr", source)["materials"])
+        with patch.dict(talent["skillList"], {"1": {"type": "助战技"}}):
+            self.assertNotIn("skill_upgrade", _card("hsr", source)["materials"])
+        with patch.dict(main["1308002"]["skillList"], {"2": {"type": "助战技"}}):
+            self.assertNotIn("skill_upgrade", _card("hsr", source)["materials"])
+
     def test_trace_costs_intervals_and_progress(self):
         card = _card("hsr", _hsr())
         self.assertFalse(inspect_groups("hsr", card)[0])

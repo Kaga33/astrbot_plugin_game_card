@@ -107,6 +107,10 @@
   .guide-aside { display: flex; flex-direction: column; gap: 16px; }
   .guide-aside .section { flex: 1 0 auto; height: auto; }
   .guide-aside .gauge-grid { flex: 1; }
+  .two-col.dense-stats { grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr); }
+  .dense-stats .skill-grid { grid-template-columns: 1fr; margin-bottom: 0; }
+  .dense-stats .gauge-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .dense-stats .gauge-top { flex-wrap: wrap; gap: 4px; overflow-wrap: anywhere; }
   .rotation-box { margin-top: 12px; }
   .bench-head, .bench-member {
     display: flex;
@@ -483,7 +487,7 @@
         <div class="weapon-info">
           <div class="weapon-top">
             <span class="weapon-name">{{ top_a.name }}</span>
-            <span class="weapon-tier">{{ top_a.tier }}</span>
+            {% if top_a.tier and top_a.tier|trim %}<span class="weapon-tier">{{ top_a.tier }}</span>{% endif %}
           </div>
           <div class="weapon-stats">
             {% if top_a.atk_max %}<span>满级攻击 <strong>{{ top_a.atk_max }}</strong></span>{% endif %}
@@ -507,7 +511,7 @@
               <div class="weapon-top">
                 <span class="weapon-name">{{ a.name }}</span>
               </div>
-              <div style="margin-top:4px;"><span class="weapon-tier">{{ a.tier }}</span></div>
+              {% if a.tier and a.tier|trim %}<div style="margin-top:4px;"><span class="weapon-tier">{{ a.tier }}</span></div>{% endif %}
             </div>
           </div>
           <div class="weapon-stats">
@@ -531,7 +535,7 @@
   {% set split_passives = meta.guide_pending and not skills.priority_text and skills.priority
                           and skills.passives and stat_items and not bench %}
   {% if has_skills or stat_items %}
-  <section class="two-col{% if split_passives %} profile-columns{% endif %}">
+  <section class="two-col{% if split_passives %} profile-columns{% elif not bench and skills.priority_text and stat_items|length >= 9 %} dense-stats{% endif %}">
     {% if has_skills %}
     <div class="section">
       <div class="sec-head">

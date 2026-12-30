@@ -71,6 +71,13 @@
   .hero-bg-splash { opacity: .42; }
   .command-hero.agent-profile { min-height: 372px; }
   .agent-profile .hero-stand-wrap:not(.focused) { inset: 0; }
+  .hero-name.long {
+    font-size: clamp(26px, calc(456px / var(--name-length)), 42px);
+    line-height: 1.18;
+    letter-spacing: 1px;
+    overflow-wrap: anywhere;
+    text-wrap: balance;
+  }
   .gauge-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -438,7 +445,8 @@
         </div>
 
         <div class="hero-name-row">
-          <h1 class="hero-name">{{ character.name }}</h1>
+          {% set long_name = character.name|length >= 10 %}
+          <h1 class="hero-name{% if long_name %} long{% endif %}"{% if long_name %} style="--name-length: {{ character.name|length }}"{% endif %}>{{ character.name }}</h1>
           {% if character.en_name and character.en_name != character.name %}
           <span class="hero-en">{{ character.en_name }}</span>
           {% endif %}

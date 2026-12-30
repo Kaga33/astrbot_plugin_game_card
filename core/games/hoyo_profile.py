@@ -22,13 +22,37 @@ _SR_ELEMENTS = {"雷": "lightning", "火": "fire", "冰": "ice", "风": "wind",
                 "虚数": "imaginary", "量子": "quantum", "物理": "physical"}
 
 
-def plain(raw: str) -> str:
+_LINK = re.compile(r"\{LINK#[A-Za-z0-9_]+\}([^{}]+)\{/LINK\}")
+_GENDER = re.compile(r"\{([FM])#([^{}]+)\}\s*\{([FM])#([^{}]+)\}")
+_TOKEN = re.compile(r"\{\{|\{/?[A-Za-z_][^{}]*\}|\{/?(?:LINK|[FM]#|NICKNAME)|\$undefined|#\d+\[")
+BASE_KEYS = ("生命值", "防御力", "攻击力")
+
+
+def has_markup(text: str) -> bool:
+    return bool(_TOKEN.search(text) or re.search(r"<[/a-zA-Z][^>]*>", text))
+
+
+def plain(raw: str, *, game: str = "", owner: str = "") -> str:
     """清理富文本标签。不能显示未代入的倍率、日文假名和模板占位。"""
     text = re.sub(r"</(?:p|li|tr|h\d)>|<br\s*/?>", "\n", str(raw or ""), flags=re.I)
     text = unescape(re.sub(r"<[^>]*>", "", text)).replace("\\n", "\n")
+    # 成对链接仅保留原文。性别槽指向玩家，不能从其他角色的性别推断。
+    text = _LINK.sub(r"\1", text)
+    protagonist = {"genshin": "旅行者", "hsr": "开拓者"}.get(game)
+    if protagonist:
+        text = text.replace("{NICKNAME}", protagonist)
+        if owner.startswith(protagonist + "·") and owner.endswith(("（女）", "（男）")):
+            gender = "F" if owner.endswith("（女）") else "M"
+
+            def choose(pair):
+                if pair[1] == pair[3]:
+                    return pair[0]
+                return pair[2] if pair[1] == gender else pair[4]
+
+            text = _GENDER.sub(choose, text)
     text = re.sub(r"\s+", " ", text).strip()
     if (not text or text in {"—", "——", "-", "暂无", "待补充", "???", "None", "null"}
-            or re.search(r"(?:#\d+\[|\$undefined|\{\{|[\u3040-\u30ff])", text)
+            or has_markup(text) or re.search(r"[\u3040-\u30ff]", text)
             or detect_english_leak(text)):
         return ""
     return text
@@ -112,13 +136,28 @@ def valid_wiki(game: str, entry: CatalogEntry, page: dict) -> bool:
     base = str(info.get("baseType") or "").lower().removeprefix("the")
     if base and base != path:
         return False
-    for graph in components(page, "trace_graph"):
+    graphs = list(components(page, "trace_graph"))
+    for graph in graphs:
         if (graph.get("roleId") and str(graph["roleId"]) != aid) or (graph.get("path") and graph["path"] != path):
             return False
     props = _filter_values(page, 18)
+    avatar = str(info.get("avatarId"))
+    if avatar == "0":
+        # 白露等旧页抬头的编号为零。须由唯一行迹图和明确的国服筛选项共同确认，
+        # 不能把缺号、冲突的非零编号或尚未核实开放的记录当成同一角色。
+        if (entry.is_preview is not False or not re.fullmatch(r"[1-9]\d*", aid)
+                or entry.element not in _SR_ELEMENTS or entry.rarity not in (4, 5)
+                or (page.get("summary") and clean_name(page["summary"]) != "角色-" + entry.name)
+                or len(graphs) != 1 or str(graphs[0].get("roleId")) != aid
+                or not path or graphs[0].get("path") != path
+                or props.get("命途") != kind or props.get("属性") != entry.element
+                or {"五星": 5, "四星": 4}.get(props.get("星级")) != entry.rarity):
+            return False
+    elif avatar != aid:
+        return False
     return (root.get("type") == "role" and clean_name(page.get("title")) == title
             and normalize_key(info.get("name")) in names
-            and str(info.get("avatarId")) == aid and info.get("rarity") == entry.rarity
+            and info.get("rarity") == entry.rarity
             and (not info.get("elementId") or info["elementId"] == _SR_ELEMENTS.get(entry.element))
             and props.get("命途", kind) == kind and props.get("属性", entry.element) == entry.element)
 
@@ -203,18 +242,37 @@ def load_sources(game: str, entry: CatalogEntry, proxy: str | None, *, cache_dir
     return page, profile
 
 
+def _unarmed_attack(value: str) -> str:
+    # 253（无武器230）、232（209无武器）、带武器 360 无武器 337、208（无武器）。
+    compact = re.sub(r"\s+", "", value).replace("（", "(").replace("）", ")")
+    for pattern in (r"(?:带武器\d+)?无武器[:：]?(\d+)", r"(\d+)\(无武器\)",
+                    r"(?:\d+)?\(无武器[:：]?(\d+)\)", r"(?:\d+)?\((\d+)无武器\)",
+                    r"(\d+)无武器", r"(\d+)"):
+        if match := re.fullmatch(pattern, compact):
+            return match[1]
+    return ""
+
+
 def base_stats(page: dict, level: int) -> dict:
     for tab in component(page, "role_ascension").get("list") or []:
         if (tab.get("tabName") or tab.get("tab_name")) != f"{level}级属性":
             continue
-        items = []
-        for label, value in attrs(tab.get("attr") or []).items():
-            if label == "攻击力" and level == 90:
-                # 部分条目会同时写出带初始武器的数值。
-                if hit := re.search(r"无武器\s*(\d+)", value):
-                    value = hit[1]
+        # 必须在合并同名键之前区分白值和突破加成。两个不同白值不能按顺序猜。
+        values: dict[str, set[str]] = {}
+        for row in tab.get("attr") or []:
+            if not isinstance(row, dict) or not isinstance(row.get("value"), list) or not row["value"]:
+                continue
+            label, value = plain(row.get("key")), plain(row["value"][0])
+            if level == 90:
+                label = label.removeprefix("突破后")
+                if label in BASE_KEYS:
+                    if value.endswith("%"):
+                        label += "加成"
+                    elif label == "攻击力":
+                        value = _unarmed_attack(value)
             if label and re.fullmatch(r"\d+(?:\.\d+)?%?", value):
-                items.append({"label": label, "value": value})
+                values.setdefault(label, set()).add(value)
+        items = [{"label": key, "value": next(iter(group))} for key, group in values.items() if len(group) == 1]
         return {"level": level, "items": items}
     return {}
 

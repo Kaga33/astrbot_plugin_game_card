@@ -5,6 +5,7 @@ import re
 
 from ..material_steps import incomplete_groups
 from ..quality import character_slot, detect_english_leak, valid_team_members
+from .hoyo_profile import BASE_KEYS, has_markup, plain
 
 # 档案节点、武器、套装。保持各游戏意图明确，速查和长图沿用相同字段。
 SECTIONS = {"genshin": ("constellations", "weapons", "artifacts"),
@@ -37,7 +38,7 @@ def genshin_build_position(role: str) -> str:
         return "副输出"
     if re.fullmatch(r"[\u4e00-\u9fff]{0,6}(?:主[Cc]|主输出|站场输出)", role):
         return "主输出"
-    if role in ("辅助", "生存辅助", "治疗辅助", "盾辅"):
+    if re.fullmatch(r"[\u4e00-\u9fff]{0,6}辅助(?:配装)?", role) or role in ("盾辅", "冻结挂水"):
         return "辅助"
     return ""
 
@@ -56,7 +57,14 @@ def needs_team_review(game: str, data: dict) -> bool:
     name = (data.get("character") or {}).get("name")
     position = genshin_build_position(str(meta.get("build_role") or ""))
     tags = [f"{name} · {role}" for role in GENSHIN_TEAM_ROLES.values() if not position or role == position]
-    return any(t.get("tag") not in tags for t in rows((data.get("teams") or {}).get("items")))
+    for team in rows((data.get("teams") or {}).get("items")):
+        if team.get("tag") not in tags:
+            return True
+        if meta.get("build_role") == "冻结挂水":
+            if (team.get("theme") != "冻结" or (data.get("character") or {}).get("element") != "水"
+                    or not any(m.get("role") == "冰" for m in rows(team.get("members")))):
+                return True
+    return False
 
 
 def lost_team_context(old: dict, new: dict) -> bool:
@@ -99,6 +107,38 @@ def full_team(game: str, name: str, members: list) -> bool:
             and len({character_slot(game, m["name"]) for m in members}) == 4)
 
 
+def _valid_flat_stat(row: dict) -> bool:
+    return bool(re.fullmatch(r"[1-9]\d*(?:\.\d+)?", str(row.get("value") or "")))
+
+
+def missing_base_stats(game: str, data: dict) -> bool:
+    """只复查已提供的 90 级属性表。无该表的来源仍可单独提供档案。"""
+    stats = data.get("base_stats") or {}
+    if game != "genshin" or stats.get("level") != 90:
+        return False
+    items = rows(stats.get("items"))
+    for key in BASE_KEYS:
+        matches = [r for r in items if r.get("label") == key]
+        if len(matches) != 1 or not _valid_flat_stat(matches[0]):
+            return True
+    return False
+
+
+def clean_cached_profile(game: str, ctx: dict) -> None:
+    """仅修复展示副本。源 JSON 保留缺口，便于下次按目录恢复缺失的白值。"""
+    ch, skills = ctx.get("character") or {}, ctx.get("skills") or {}
+    records = [ch, *rows(ch.get(SECTIONS[game][0])), *rows([ch.get("special_eidolon")]),
+               *rows(skills.get("priority")), *rows(skills.get("passives"))]
+    for record in records:
+        for key in ("description", "summary", "title"):
+            value = record.get(key)
+            if isinstance(value, str) and has_markup(value):
+                record[key] = plain(value, game=game, owner=ch.get("name", ""))
+    if missing_base_stats(game, ctx):
+        # 同名覆盖后已无法从加成还原白值。整栏收起，不能把百分比当作基础属性。
+        ctx["base_stats"] = {}
+
+
 def guide_gaps(game: str, data: dict) -> list[str]:
     ch, meta = data.get("character") or {}, data.get("meta") or {}
     node_key, weapon_key, set_key = SECTIONS[game]
@@ -110,6 +150,8 @@ def guide_gaps(game: str, data: dict) -> list[str]:
             and ch.get("weapon_type" if game == "genshin" else "path")
             and ch.get("avatar_local") and ch.get("portrait_stand_local")):
         missing.append("profile")
+    if missing_base_stats(game, data):
+        missing.append("base_stats")
     nodes = rows(ch.get(node_key))
     if (len(nodes) != 6 or len({str(n.get("title")) for n in nodes}) != 6
             or {n.get("node_num") for n in nodes if has_text(n.get("title")) and has_text(n.get("summary"))
@@ -162,11 +204,13 @@ def quality_issues(game: str, data: dict) -> list[str]:
                 value = text.replace("Saber", "").replace("Archer", "") if game == "hsr" else text
                 if detect_english_leak(value) or re.search(r"[\u3040-\u30ff]", value):
                     issues.append(f"english_leak:{label}_{field}")
-                if (re.search(r"\{\{|\$undefined|#\d+\[|<[/a-zA-Z][^>]*>", text)
+                if (has_markup(text)
                         or (game == "hsr" and field == "summary" and HSR_VERSION_MARKER.search(text))):
                     issues.append(f"dirty_wiki_markup:{label}_{field}")
 
-    check("profile", [ch], ("title", "faction", "description", "role", "element", "weapon_type", "path", "constellation"))
+    check("profile", [ch], ("title", "faction", "description", "role", "element", "weapon_type", "path",
+                            "constellation", "birthday", "cv"))
+    check("base", (data.get("base_stats") or {}).get("items"), ("label", "value"))
     check("build", [data.get("meta")], ("build_role",))
     check(nodes, ch.get(nodes), ("title", "summary"))
     check("special", [ch.get("special_eidolon")], ("title", "summary"))
@@ -211,7 +255,10 @@ def coverage(game: str, data: dict) -> dict[str, int]:
             result[f"special_eidolon:{field}"] = 1
     for row in rows((data.get("base_stats") or {}).get("items")):
         if row.get("value"):
-            result[f"base:{row.get('label')}"] = 1
+            label = str(row.get("label"))
+            if game == "genshin":
+                label = label.removeprefix("突破后")
+            result[f"base:{label}"] = 1
     for team in rows((data.get("teams") or {}).get("items")):
         members = rows(team.get("members"))
         if members and all(m.get("avatar_local") or not m.get("avatar_url") for m in members):

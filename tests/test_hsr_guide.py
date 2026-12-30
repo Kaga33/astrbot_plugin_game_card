@@ -11,6 +11,7 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 
 from core.aliases import AliasResolver
+from core.games.hoyo_card import merge_guide
 from core.games.hsr import guide, guide_prydwen as prydwen
 from core.models import CatalogEntry
 
@@ -46,6 +47,19 @@ def _module(label, cells):
 def _link(entry: CatalogEntry):
     return (f'<span data-entry-type="entry" data-entry-id="{entry.entry_id}" '
             f'data-entry-title="{entry.name}">{entry.name}</span>')
+
+
+def _stats(*rows):
+    return {"className": "hsr-main-stat-build", "children": [
+        {"className": "hsr-main-stat-row", "children": [
+            {"children": slot},
+            {"className": "hsr-main-stat-panel", "children": [
+                ["$", "strong", None, {"children": value}] if i % 2 == 0 else value
+                for i, value in enumerate(values)
+            ]},
+        ]}
+        for slot, *values in rows
+    ]}
 
 
 class StarRailGuideTests(unittest.TestCase):
@@ -110,18 +124,11 @@ class StarRailGuideTests(unittest.TestCase):
             return guide.fetch_guide(self.target, self.catalog, cache_dir=Path("."), page=page)
 
     def test_prydwen_build_and_team_keep_ties_and_only_first_stat_group(self):
-        def stats(value):
-            return {"className": "hsr-main-stat-build", "children": [
-                {"className": "hsr-main-stat-row", "children": [
-                    {"children": "Planar Sphere"},
-                    {"className": "hsr-main-stat-panel", "children": [["$", "strong", None, {"children": value}]]},
-                ]}
-            ]}
         sub = {"aria-labelledby": "hsr-priority-substats", "children": [
             {"className": "hsr-priority-strip", "aria-label": "CRIT Rate = CRIT DMG > ATK% > SPD"}]}
         self.players[0]["defaultRole"] = "Main DPS"
         data = self._fetch(self.skills, self.weapon, self.planar, self.team, sub,
-                           stats("ATK% > Lightning DMG"), stats("Speed"))
+                           _stats(("Planar Sphere", "ATK% > Lightning DMG")), _stats(("Planar Sphere", "Speed")))
         self.assertEqual(data["role"], "主输出")
         self.assertEqual(data["priority"], [["终结技"], ["战技", "天赋"], ["普攻"]])
         self.assertEqual(data["main_stats"], [{"slot": "位面球", "stat": "攻击力百分比 > 雷属性伤害"}])
@@ -131,6 +138,53 @@ class StarRailGuideTests(unittest.TestCase):
         self.assertEqual(data["sets"], [{"name": "停转的萨尔索图", "pieces": 2, "kind": "位面饰品"}])
         self.assertEqual([m["name"] for m in data["teams"][0]["members"]], [e.name for e in self.catalog])
         self.assertEqual(data["teams"][0]["tag"], "混沌回忆")
+
+    def test_main_stats_and_skill_priority_keep_comparisons_through_card_merge(self):
+        stats = _stats(("Body", "CRIT Rate >= CRIT DMG", None), ("Feet", "Speed ≥ ATK%"),
+                       ("Planar Sphere", "Lightning DMG >= ATK%"), ("Link Rope", "ATK%"))
+        sub = {"aria-labelledby": "hsr-priority-substats", "children": [
+            {"className": "hsr-priority-strip", "aria-label": "SPD > HP% >= EFF RES% = DEF%"}]}
+        self.skills["children"][0]["aria-label"] = "Skill >= Talent > Ultimate = Basic"
+        data = self._fetch(self.skills, stats, sub)
+        card = {"character": {}, "meta": {}, "skills": {"priority": [
+            {"slot": s} for s in ("普攻", "战技", "终结技", "天赋")]}}
+        merge_guide("hsr", self.target, self.catalog, card, data)
+        self.assertEqual(card["skills"]["priority_text"], "战技 ≥ 天赋 > 终结技 = 普攻")
+        self.assertFalse(any("rank" in item for item in card["skills"]["priority"]))
+        self.assertEqual([item["stat"] for item in card["relics"]["main_stats"]],
+                         ["暴击率 ≥ 暴击伤害", "速度 ≥ 攻击力百分比", "雷属性伤害 ≥ 攻击力百分比", "攻击力百分比"])
+        self.assertEqual(card["relics"]["sub_stats"], ["速度", "生命值百分比 ≥ 效果抵抗 = 防御力百分比"])
+        self.skills["children"][0]["aria-label"] = "Skill >= Unknown > Basic"
+        self.assertNotIn("priority_text", self._fetch(self.skills, stats))
+
+    def test_multiple_emphasized_values_require_an_explicit_relation(self):
+        stats = _stats(("Body", "CRIT Rate", " or ", "CRIT DMG"), ("Feet", "Speed", " / ", "ATK%"),
+                       ("Planar Sphere", "Lightning DMG", " >= ", "ATK%"), ("Link Rope", "Energy Regen Rate"))
+        data = self._fetch(stats)
+        self.assertEqual([row["stat"] for row in data["main_stats"]],
+                         ["暴击率 / 暴击伤害", "速度 / 攻击力百分比", "雷属性伤害 ≥ 攻击力百分比", "能量恢复效率"])
+        self.assertEqual(prydwen._stat("Outgoing Healing > HP%"), "治疗量加成 > 生命值百分比")
+        for sep, alt in (("", "CRIT DMG"), (" or ", "Unknown"), (" if ", "HP%"), (" or ", {})):
+            with self.subTest(sep=sep, alt=alt):
+                self.assertEqual(self._fetch(_stats(("Body", "CRIT Rate", sep, alt))), {})
+
+    def test_incomplete_stats_can_use_one_compatible_complete_table_with_source(self):
+        sub = {"aria-labelledby": "hsr-priority-substats", "children": [
+            {"className": "hsr-priority-strip", "aria-label": "CRIT Rate > SPD"}]}
+        parts = (self.skills, self.weapon, self.planar, self.team, sub, _stats(("Feet", "SPD")))
+        modules = self.domestic["rpg_new_tmp_content"]["modules"]
+        # 米游社若也残缺，不能将两个不完整的表相加。
+        partial = self._fetch(*parts, page=self.domestic)
+        self.assertEqual(partial["main_stats"], [{"slot": "脚部", "stat": "速度"}])
+        self.assertEqual(partial["source"], "Prydwen")
+        modules[3] = _module("遗器推荐", ["※主词条", "【躯干】暴击率【脚部】速度【位面球】雷属性伤害【连结绳】攻击力"])
+        result = self._fetch(*parts, page=self.domestic)
+        self.assertEqual(len(result["main_stats"]), 4)
+        self.assertNotIn("主词条", result["sources"][0]["fields"])
+        self.assertEqual(result["sources"][1]["fields"], ["主词条"])
+        for other in ("【脚部】生命值", "【脚部】速度【脚部】攻击力", "【脚部】速度【脚部】速度"):
+            modules[3] = _module("遗器推荐", ["※主词条", f"【躯干】暴击率{other}【位面球】雷属性伤害【连结绳】攻击力"])
+            self.assertEqual(self._fetch(*parts, page=self.domestic), partial)
 
     def test_reject_wrong_owner_wrong_form_and_preview(self):
         for obj, key, value in [

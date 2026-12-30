@@ -124,6 +124,10 @@ class BaseGameAdapter(ABC):
         """旧版固定推荐即使补查失败也要尝试以可核实字段离线重绘。"""
         return False
 
+    def needs_display_review(self, char_json: dict[str, Any]) -> bool:
+        """存在可在离线重绘时修正或收起的误导性旧字段。"""
+        return self.needs_recommendation_review(char_json)
+
     def profile_check_is_current(self, char_json: dict[str, Any]) -> bool:
         """仅当命中角色的内置资料发生变化时，允许跳过旧资料的补查冷却。"""
         return True
@@ -173,7 +177,7 @@ class BaseGameAdapter(ABC):
                     return CachedCardState(index_only=True, needs_profile=not usable)
                 meta = data.get("meta") or {}
                 checked = meta.get("profile_checked_at")
-                review = self.needs_recommendation_review(data)
+                review = self.needs_display_review(data)
                 return CachedCardState(
                     needs_render=meta.get("template_hash") != get_template_hash(self.get_template_path()),
                     needs_profile=review or self.needs_profile_update(data),

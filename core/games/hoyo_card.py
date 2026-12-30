@@ -10,15 +10,18 @@ from urllib.parse import urlsplit
 
 from ..aliases import safe_filename
 from ..dict_cache import AssetLocalizer, compute_url_hash, first_asset_url
-from ..material_steps import active_groups, incomplete_groups
+from ..material_steps import active_groups, incomplete_groups, material_conflicts, source_checks
 from ..models import CatalogEntry, apply_char_overrides
 from ..paths import GameRuntimePaths
 from ..quality import evaluate_card_quality, has_profile_mismatch
 from .hoyo_api import yatta_url
 from .hoyo_materials import build_materials
 from .hoyo_profile import load_sources, wiki_url
-from .hoyo_quality import SECTIONS, full_team, guide_gaps, needs_team_review, rows
+from .hoyo_quality import SECTIONS, full_team, guide_gaps, missing_base_stats, needs_team_review, rows
 from .zzz.sources import _download_image_png
+
+# 仅用于判断旧版未补齐资料的复查冷却，不使资料完整的卡片失效。
+PROFILE_CHECK_REVISION = 2
 
 _ASSET_HOSTS = {
     "act-upload.mihoyo.com", "uploadstatic.mihoyo.com", "upload-bbs.mihoyo.com", "act-webstatic.mihoyo.com",
@@ -130,6 +133,8 @@ def _teams(game: str, entry: CatalogEntry, catalog: list[CatalogEntry], guide: d
                 people.append({"name": name})
         if len(people) == 4:
             teams.append({"members": people, "tag": team.get("tag", ""), "note": team.get("note", "")})
+            if game == "genshin" and team.get("theme") == "冻结":
+                teams[-1]["theme"] = "冻结"
     return teams
 
 
@@ -199,10 +204,12 @@ def assemble(adapter, entry: CatalogEntry, catalog: list[CatalogEntry], gp: Game
                 "profile_element": entry.element, "profile_kind": entry.raw.get(kind)}
     card["meta"] = {
         **identity, "schema_version": adapter.schema_version, "profile_sources": sources,
+        "profile_check_revision": PROFILE_CHECK_REVISION,
         "catalog_update_at": entry.update_at, "template_hash": template_hash,
         "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
-    card["materials"] = build_materials(game, profile, page, cache_dir=cache, proxy=proxy)
+    checks = {}
+    card["materials"] = build_materials(game, profile, page, cache_dir=cache, proxy=proxy, checks=checks)
     try:
         guide = adapter.fetch_guide(entry, catalog, page=page, proxy=proxy, cache_dir=cache)
     except Exception as exc:
@@ -210,7 +217,24 @@ def assemble(adapter, entry: CatalogEntry, catalog: list[CatalogEntry], gp: Game
         guide = {}
     merge_guide(game, entry, catalog, card, guide)
     localize(card, gp, proxy=proxy, failed_urls=failed_urls)
+    original = card["materials"]
     card = apply_char_overrides(card, game, entry.name, runtime_overrides_dir=gp.overrides_dir)
+    card["meta"].pop("material_checks", None)
+    card["meta"].pop("material_overrides", None)
+    # 只有实际补入该缺组的手工明细才可解决冲突。修改无关字段不能解除门禁。
+    if card["meta"].get("overrides_applied"):
+        missing = incomplete_groups(game, card)
+        card["meta"]["material_overrides"] = [
+            g.key for g in active_groups(game, card) if g.key not in missing
+            and (original.get(g.key) != card["materials"].get(g.key)
+                 or original.get("steps", {}).get(g.key) != card["materials"]["steps"].get(g.key))
+        ]
+    if checks:
+        card["meta"]["material_checks"] = checks
+        for key in material_conflicts(game, card):
+            card["materials"].pop(key, None)
+            if isinstance(card["materials"].get("steps"), dict):
+                card["materials"]["steps"].pop(key, None)
     # 覆盖可同时修改 meta 和 character，必须再与本次国服目录核对。
     expected = {**ids, "name": entry.name, "element": entry.element, kind: entry.raw.get(kind)}
     if (has_profile_mismatch(game, card, file_stem=safe_filename(entry.name))
@@ -233,7 +257,7 @@ def knowledge_base(game: str, card: dict) -> str:
                                    ch.get("faction"), ch.get("role"), ch.get("constellation"), ch.get("birthday")])),
            ch.get("description") or ""]
     stats = card.get("base_stats") or {}
-    if stats.get("items"):
+    if stats.get("items") and not missing_base_stats(game, card):
         out.append(f"\n{stats['level']} 级基础属性　" + "、".join(f"{r['label']} {r['value']}" for r in stats["items"]))
     if meta.get("build_role"):
         out.append("\n配装定位　" + meta["build_role"])
@@ -265,8 +289,17 @@ def knowledge_base(game: str, card: dict) -> str:
             members = " / ".join(m["name"] for m in team["members"])
             out.append("- " + " · ".join(filter(None, [team.get("tag"), members, team.get("note")])))
     partial = incomplete_groups(game, card)
+    conflicts = material_conflicts(game, card)
     for group in active_groups(game, card):
-        if items := card["materials"].get(group.key):
+        if group.key in conflicts:
+            differences = rows(source_checks(game, card)[group.key])
+            unit = "阶" if group.start == 0 else "级"
+            affected = "、".join(f"{r['slot']} {r['target']} {unit}" for r in differences
+                                if r.get("slot") in group.slots and type(r.get("target")) is int
+                                and group.start < r["target"] <= group.end)
+            reason = f"国服图鉴与 Yatta 在{affected}的明细不一致" if affected else "来源核对记录不完整"
+            out.append(f"\n{group.title}材料暂缺。{reason}，本组未计入。")
+        elif items := card["materials"].get(group.key):
             note = "（部分，待核实）" if group.key in partial else ""
             out.extend(["", f"## {group.description}{note}", "",
                         "、".join(m["name"] + (f" ×{m['count']}" if m.get("count") else "") for m in items)])

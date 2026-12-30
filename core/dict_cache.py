@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .aliases import safe_filename
-from .material_steps import verified_groups
+from .material_steps import source_checks, verified_groups
 from .legacy_guides import replaces_default_order
 from .storage import atomic_write_text, durable_write_text
 from .quality import evaluate_card_quality, has_profile_mismatch, nte_guide_gaps
@@ -356,6 +356,18 @@ def card_regressions(
     new_coverage = _profile_coverage(new_json, compare_counts=compare_counts)
     if gid in ("genshin", "hsr"):
         from .games.hoyo_quality import coverage, lost_team_context, needs_team_review
+        # 旧档记录过两份完整明细冲突时，单源断网不能变成“核实通过”。
+        # 预检和提交前都复查，避免并发单源刷新清除冲突证据。
+        old_checks = source_checks(gid, old_json)
+        new_checks = source_checks(gid, new_json)
+        for key, differences in old_checks.items():
+            if differences == [] or new_checks.get(key) is not None:
+                continue
+            overrides = new_meta.get("material_overrides")
+            if (new_meta.get("overrides_applied") and isinstance(overrides, list) and key in overrides
+                    and key in verified_groups(gid, new_json)):
+                continue
+            reasons.append(f"unresolved_material_conflict:{key}")
         old_coverage.update(coverage(gid, old_json))
         new_coverage.update(coverage(gid, new_json))
         if gid == "genshin":
@@ -376,6 +388,12 @@ def card_regressions(
     for key, count in old_coverage.items():
         if new_coverage.get(key, 0) >= count:
             continue
+        if gid == "nte" and old_meta.get("schema_version") == 1 and key == "cartridges:main_stats":
+            from .games.nte.legacy import retired_stats
+            # 提交时逐项比对当前旧档案，归档缺失、过期或不完整时仍保留旧卡。
+            archived = (new_json.get("cartridges") or {}).get("legacy_stats")
+            if archived and archived == retired_stats(old_json, new_json):
+                continue
         if (gid == "zzz" and key.startswith("materials_complete:")
                 and _unchanged_legacy_materials(old_json, new_json, key.split(":", 1)[1])):
             continue

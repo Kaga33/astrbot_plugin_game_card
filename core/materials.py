@@ -19,6 +19,7 @@ from .material_steps import (
     active_groups,
     distinct_portions,
     inspect_groups,
+    material_conflicts,
     portion_costs,
     valid_count,
     valid_label,
@@ -591,11 +592,12 @@ def _group_requests(targets: Sequence[tuple[MaterialQuery, Selection]], owner: s
 def _check_shared(gid: str, owner: str, groups: dict[Group, list[Portion]],
                   forms: set[str], promoted: set[str]) -> None:
     """同一主角切换形态时共用突破，男女主角的同一形态也不能重复计入技能。"""
-    if gid not in ("genshin", "hsr"):
+    if gid not in ("wuthering_waves", "genshin", "hsr"):
         return
     slot = character_slot(gid, owner)
-    if slot in ("旅行者", "开拓者"):
-        form = normalize_key(re.sub(r"[（(][男女][）)]$", "", owner))
+    if slot in ("漂泊者", "旅行者", "开拓者"):
+        # 漂泊者的性别在属性前，另两款游戏的性别在形态名末尾。
+        form = normalize_key(re.sub(r"^漂泊者-[男女]-|[（(][男女][）)]$", "", owner))
         if form in forms:
             raise MaterialError(f"「{owner}」与已选角色是同一形态，请用同一全名保存各项目标。")
         forms.add(form)
@@ -673,8 +675,19 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
         groups = _group_requests(targets, owner, card)
         included.update(groups)
         _check_shared(query.game_id, owner, groups, forms, promoted)
+        blocked = material_conflicts(query.game_id, card)
+        conflicts = [g.title for g in groups if g.key in blocked]
+        if conflicts:
+            note = f"「{owner}」的{'、'.join(conflicts)}材料来源不一致，整组暂不计入。"
+            if len(conflicts) == len(groups) or any(
+                any(not req.whole for req in requests) or
+                any(owner in q.names and sel.groups == (g,) for q, sel in targets)
+                for g, requests in groups.items() if g.title in conflicts
+            ):
+                raise MaterialError(note)
+            warnings.append(note)
         for group, requests in groups.items():
-            raw = mats.get(group.key)
+            raw = None if group.key in blocked else mats.get(group.key)
             whole, unknown, paths = _group_costs(query.game_id, owner, group.key, raw)
             # 即使完整目标覆盖了另一计划的区间，也必须能独立核对每个原目标。
             if any(not p.whole for p in requests) and group.key not in steps:
@@ -686,7 +699,7 @@ def plan_with_steps(query: MaterialQuery | CombinedQuery, game: str, cards: Sequ
             if not whole and any(owner in q.names and sel.groups == (group,) for q, sel in targets):
                 raise MaterialError(f"「{owner}」没有可用的{group.title}材料，未合并。请先查完整卡 /card {game} {owner}")
             incomplete = not whole or len(whole) != len(raw) or group.key in partial
-            if incomplete or unknown:
+            if (incomplete or unknown) and group.title not in conflicts:
                 gaps.append(group.title)
             if incomplete:
                 uncertain.update(whole)

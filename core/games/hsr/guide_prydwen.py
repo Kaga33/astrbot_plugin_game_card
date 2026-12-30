@@ -220,9 +220,9 @@ _STATS = {name.casefold(): label for name, label in {
     "CRIT Rate": "暴击率", "CRIT DMG": "暴击伤害", "ATK%": "攻击力百分比", "ATK": "攻击力",
     "SPD": "速度", "Speed": "速度", "HP%": "生命值百分比", "HP": "生命值",
     "DEF%": "防御力百分比", "DEF": "防御力", "Effect Hit Rate": "效果命中",
-    "Effect RES": "效果抵抗", "Break Effect": "击破特攻", "Energy Regen Rate": "能量恢复效率",
+    "Effect RES": "效果抵抗", "EFF RES": "效果抵抗", "Break Effect": "击破特攻", "Energy Regen Rate": "能量恢复效率",
     "Energy Regeneration Rate": "能量恢复效率", "Outgoing Healing Boost": "治疗量加成",
-    "Healing Boost": "治疗量加成", "Healing": "治疗量加成",
+    "Healing Boost": "治疗量加成", "Healing": "治疗量加成", "Outgoing Healing": "治疗量加成",
     **{f"{element} DMG": f"{name}属性伤害" for element, name in _ELEMENTS.items()},
 }.items()}
 _SLOTS = {"Body": "躯干", "Feet": "脚部", "Planar Sphere": "位面球", "Link Rope": "连结绳"}
@@ -234,14 +234,34 @@ _SKILLS = {
 
 def _stat(text: str) -> str:
     parts = []
-    for value in re.split(r"\s*([>=/])\s*", text.strip().casefold()):
-        if value in (">", "=", "/"):
-            parts.append(value)
+    for value in re.split(r"\s*([>=/≥]|\bor\b)\s*", text.strip().casefold().replace(">=", "≥")):
+        if value in (">", "=", "/", "≥", "or"):
+            parts.append("/" if value == "or" else value)
         elif cn := _STATS.get(value) or _STATS.get(value.removesuffix("%")):
             parts.append(cn)
         else:
             return ""
     return " ".join(parts)
+
+
+def _panel_stat(panel: dict) -> str:
+    """同格的加粗项须有明确的并列或比较关系，注释和其他格子不参与补全。"""
+    parts = []
+    for child in panel.get("children") or []:
+        if isinstance(child, str):
+            op = child.strip().casefold().replace(">=", "≥")
+            if not op:
+                continue
+            if len(parts) % 2 == 0 or op not in ("or", "/", "=", ">", "≥"):
+                return ""
+            parts.append("/" if op == "or" else op)
+        elif (isinstance(child, list) and len(child) == 4 and child[1] == "strong"
+              and isinstance(child[3], dict)):
+            value = child[3].get("children")
+            if len(parts) % 2 or not isinstance(value, str) or not (stat := _stat(value)):
+                return ""
+            parts.append(stat)
+    return " ".join(parts) if len(parts) % 2 else ""
 
 
 def _priority(text: str, nodes: list[dict], hero: Hero) -> list[list[str]]:
@@ -257,7 +277,8 @@ def _priority(text: str, nodes: list[dict], hero: Hero) -> list[list[str]]:
         m = re.search(r"/skills/(1?)(\d{4})\d{2}\.webp$", str(n.get("src") or ""))
         if m and (m[2] not in owners or (m[1] and hero.path != "Remembrance")):
             return []
-    groups = [[_SKILLS.get(s.strip()) for s in group.split("=")] for group in text.casefold().split(">")]
+    groups = [[_SKILLS.get(s.strip()) for s in group.split("=")]
+              for group in re.split(r">=|[>≥]", text.casefold())]
     slots = [s for group in groups for s in group]
     if (("欢愉技" in slots and hero.path != "Elation")
             or ({"忆灵技", "忆灵天赋"}.intersection(slots) and hero.path != "Remembrance")):
@@ -275,9 +296,14 @@ def _build(items: list[dict], hero: Hero) -> dict:
         for node in nodes:
             if not _class(node, "hsr-priority-strip"):
                 continue
-            text = str(node.get("aria-label") or "")
+            text = str(node.get("aria-label") or "").strip().replace(">=", "≥")
             if label == "hsr-priority-skills":
-                result.setdefault("priority", _priority(text, nodes, hero))
+                if "priority" not in result:
+                    result["priority"] = _priority(text, nodes, hero)
+                    # 保留原文限定，合卡时不为“≥”强行编排唯一数字名次。
+                    if result["priority"] and "≥" in text:
+                        parts = re.split(r"\s*([>≥=])\s*", text.casefold())
+                        result["priority_text"] = " ".join(_SKILLS.get(s, s) for s in parts)
             else:
                 stats = [_stat(s) for s in text.split(">")]
                 if all(stats):
@@ -291,15 +317,8 @@ def _build(items: list[dict], hero: Hero) -> dict:
         nodes = list(_walk(row))
         slots = [_SLOTS[n["children"]] for n in nodes
                  if isinstance(n.get("children"), str) and n["children"] in _SLOTS]
-        values = []
-        for panel in nodes:
-            if not _class(panel, "hsr-main-stat-panel"):
-                continue
-            for child in panel.get("children") or []:
-                if (isinstance(child, list) and len(child) == 4 and child[1] == "strong"
-                        and isinstance(child[3], dict)):
-                    values.append(child[3].get("children"))
-        if len(slots) == len(values) == 1 and (stat := _stat(str(values[0]))):
+        panels = [n for n in nodes if _class(n, "hsr-main-stat-panel")]
+        if len(slots) == len(panels) == 1 and (stat := _panel_stat(panels[0])):
             main.append({"slot": slots[0], "stat": stat})
     result["main_stats"] = main
     return result

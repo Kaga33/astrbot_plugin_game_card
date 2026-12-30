@@ -132,9 +132,38 @@ def _wiki_icon(html: str, name: str) -> str:
     return max(candidates, default=(0, ""))[1]
 
 
-def _wiki_teams(entry: CatalogEntry, catalog: list[CatalogEntry], text: str) -> list[dict]:
+def _rotation_teams(entry: CatalogEntry, names: set[str], text: str, role: str) -> list[dict]:
+    """配装表可能有多名候补。只认同一定位小节中逐人明确上场的四步流程。"""
+    position = genshin_build_position(role)
+    if not position:
+        return []
+    teams, seen = [], set()
+    parts = re.split(r"^===作为(主[Cc]|副[Cc]|辅助)角色(?:时)?===\s*$", text, flags=re.M)
+    for title, body in zip(parts[1::2], parts[2::2]):
+        if genshin_build_position(title) != position:
+            continue
+        body = re.split(r"^==|^\{\{切换板\|折叠内容", body, maxsplit=1, flags=re.M)[0]
+        for example in re.split(r"^\*<b>【流程示例】</b>[ \t]*\n", body, flags=re.M)[1:]:
+            steps = re.split(r"^(?!:)", example, maxsplit=1, flags=re.M)[0].splitlines()
+            lineup = []
+            for i, step in enumerate(steps, 1):
+                match = re.match(r":([1-4])\.\s*\{\{图标/攻略\|([^|}]+)}}上场[，。]", step)
+                if not match or match[1] != str(i) or match[2] not in names:
+                    break
+                lineup.append(match[2])
+            roster = frozenset(lineup)
+            if (len(steps) == 4 and len({character_slot("genshin", n) for n in lineup}) == 4
+                    and entry.name in roster and roster not in seen):
+                teams.append({"members": [{"name": n} for n in lineup], "tag": f"{entry.name} · {position}"})
+                seen.add(roster)
+    return teams[:4]
+
+
+def _wiki_teams(entry: CatalogEntry, catalog: list[CatalogEntry], text: str, *, role: str = "") -> list[dict]:
     # 很多表格列出同一位置的多名替补。只收明确说明的配装示例，且四行各有且仅有一名角色。
     names = {c.name for c in catalog if c.is_preview is False}
+    if rotations := _rotation_teams(entry, names, text, role):
+        return rotations
     teams, seen = [], set()
     pattern = (r"下面将围绕[^\n]*进行具体分析[^\n]*\n[^\n]*【配装示例】[^\n]*\n"
                r"\s*(?:<center>\s*)?\{\|[^\n]*\bTeamGuide\b[^\n]*\n(.*?)^\|}")
@@ -204,7 +233,7 @@ def _wiki_guide(entry: CatalogEntry, catalog: list[CatalogEntry], payload: dict)
     ])
     if sub := _text(fields.get("副词条", "")):
         guide["sub_stats"] = [sub]
-    if examples := _wiki_teams(entry, catalog, text):
+    if examples := _wiki_teams(entry, catalog, text, role=guide["role"]):
         guide.update(teams=examples, team_url=guide["url"], team_source=guide["source"])
     return guide
 
@@ -331,13 +360,17 @@ def _teams(entry: CatalogEntry, catalog: list[CatalogEntry], html: str, *, build
     section = re.search(r'<section id="teams"[^>]*>(.*?)</section>', html, flags=re.S)
     teams, seen = [], set()
     for article in re.findall(r"<article\b[^>]*>(.*?)</article>", section[1] if section else "", flags=re.S):
-        _, separator, block = article.partition('<div class="guide-members">')
+        head, separator, block = article.partition('<div class="guide-members">')
         if not separator:
             continue
+        if build_role == "冻结挂水":
+            titles = re.findall(r"<h3\b[^>]*>([^<>]+)</h3>", head)
+            if len(titles) != 1 or not re.search("冻结|永冻", titles[0]):
+                continue
         links = re.findall(r'<a href="/cn/character/([a-z0-9_]+)">(.*?)</a>', block, flags=re.S)
         if len(links) != 4:
             continue
-        names, ranks = [], []
+        names, ranks, elements = [], [], set()
         target_role = ""
         for key, body in links:
             parsed = _team_member(body)
@@ -348,6 +381,7 @@ def _teams(entry: CatalogEntry, catalog: list[CatalogEntry], html: str, *, build
             if not member or (element and expected and element != expected):
                 break
             names.append(member)
+            elements.add(expected)
             if member == entry.name:
                 target_role = role
             if rank:
@@ -355,10 +389,14 @@ def _teams(entry: CatalogEntry, catalog: list[CatalogEntry], html: str, *, build
         # 先筛选同流派示例再限量，不能拿站场队去填后台配装的空位。
         if len(names) != 4 or not target_role or (position and target_role != position):
             continue
+        if build_role == "冻结挂水" and (entry.element != "水" or "cryo" not in elements):
+            continue
         roster = frozenset(names)
         if len({character_slot("genshin", n) for n in roster}) == 4 and entry.name in roster and roster not in seen:
             teams.append({"members": [{"name": member} for member in names], "tag": f"{entry.name} · {target_role}",
                           "note": "示例命座　" + "、".join(ranks) if ranks else ""})
+            if build_role == "冻结挂水":
+                teams[-1]["theme"] = "冻结"
             seen.add(roster)
     return teams[:4]
 

@@ -23,7 +23,7 @@ LABELS = {
     "unverified_recommendations": "推荐来源", "guide_pending": "攻略核验",
     "team_context": "配队定位与示例命座",
     "images": "图片素材", "identity": "角色身份",
-    "profile": "角色档案", "constellations": "命之座", "eidolons": "星魂",
+    "profile": "角色档案", "base_stats": "基础属性", "constellations": "命之座", "eidolons": "星魂",
     "artifacts": "圣遗物", "light_cones": "光锥", "relics": "隧洞遗器与位面饰品",
     "build_stats": "配装词条", "missing_materials": "材料", "profile_mismatch": "档案身份",
 }

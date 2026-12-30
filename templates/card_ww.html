@@ -56,6 +56,20 @@
 {% endblock %}
 
 {% block extra_styles %}
+  .weapon-order .sec-code {
+    max-width: 80%;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+    text-transform: none;
+    text-align: right;
+    text-wrap: balance;
+    word-break: keep-all;
+    overflow-wrap: anywhere;
+    line-height: 1.6;
+    font-size: 12px;
+    color: var(--text-sub);
+  }
   .stars {
     color: #f6c945;
     font-size: 16px;
@@ -399,12 +413,12 @@
   {% if weapon_items %}
   <!-- 2. FULL-WIDTH WEAPONS SHOWCASE -->
   <section class="section">
-    <div class="sec-head">
+    <div class="sec-head weapon-order">
       <div class="sec-title-wrap">
         <div class="sec-bar"></div>
         <h2 class="sec-title">武器推荐</h2>
       </div>
-      <span class="sec-code">{{ weapons.order_text }}</span>
+      {% if weapons.order_text %}<span class="sec-code">{{ weapons.order_text }}</span>{% endif %}
     </div>
 
       {% set top_w = weapon_items[0] %}

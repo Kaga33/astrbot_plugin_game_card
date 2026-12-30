@@ -25,6 +25,7 @@ from ..base import BaseGameAdapter
 from . import cn_guide
 from .domestic import allows_card_delivery, fetch_cn_releases, merge_cn_releases
 from .everness import enrich_station_profile
+from .legacy import legacy_threshold, mixed_targets, retired_stats
 from .profile import NteProfiles
 from .sources import (
     SCHEMA_VERSION,
@@ -144,7 +145,7 @@ def _needs_profile_update(data: dict[str, Any]) -> bool:
     return (not name or meta.get("schema_version") != SCHEMA_VERSION or bool(meta.get("nte_rate_pending"))
             or bool(meta.get("guide_pending")) or bool(_cn_guide_gaps(data))
             or not (data.get("arcs") or {}).get("items")
-            or has_invalid_team_members(data) or cn_guide.changed(data)
+            or has_invalid_team_members(data) or mixed_targets(data) or cn_guide.changed(data)
             or meta.get("profile_name") != name or bool(_profile_gaps(data)))
 
 
@@ -205,10 +206,24 @@ class NteAdapter(BaseGameAdapter):
     def needs_recommendation_review(self, char_json: dict[str, Any]) -> bool:
         return unverified_recommendations(self.game_id, char_json) or has_invalid_team_members(char_json)
 
+    def needs_display_review(self, char_json: dict[str, Any]) -> bool:
+        return self.needs_recommendation_review(char_json) or mixed_targets(char_json)
+
     def prepare_render_context(
         self, render_ctx: dict[str, Any], *, game_paths: GameRuntimePaths | None = None,
     ) -> dict[str, Any]:
         view = verified_guide_view(self.game_id, render_ctx)
+        if mixed_targets(view):
+            view = {**view, "meta": {**(view.get("meta") or {}), "guide_pending": True}, "graduation_stats": {}}
+        elif unverified_recommendations(self.game_id, render_ctx):
+            # verified_guide_view 已隔离旧版展示副本，原始资料和采集时间保持不变。
+            for row in (view.get("graduation_stats") or {}).get("items") or []:
+                if value := legacy_threshold(row):
+                    row["value"] = value
+                    # 同版历史记录未区分无来源的默认词条和真实排序，待同步后再展示。
+                    if carts := view.get("cartridges"):
+                        carts.pop("main_stats", None)
+                        carts.pop("sub_stats", None)
         return super().prepare_render_context(view, game_paths=game_paths)
 
     def profile_check_is_current(self, char_json: dict[str, Any]) -> bool:
@@ -249,6 +264,8 @@ class NteAdapter(BaseGameAdapter):
         missing = _cn_guide_gaps(char_json)
         if unverified_recommendations("nte", char_json):
             missing.append("unverified_recommendations")
+        if mixed_targets(char_json):
+            missing.append("mixed_graduation_stats")
         if (char_json.get("meta") or {}).get("guide_pending"):
             missing.append("guide_pending")
         missing.extend(_push_profile_gaps(char_json))
@@ -541,6 +558,8 @@ class NteAdapter(BaseGameAdapter):
                             kb_md = build_nte_kb_markdown(char_json)
 
                         old_json = read_local_profile(json_path)
+                        if archived := retired_stats(old_json, char_json):
+                            char_json["cartridges"]["legacy_stats"] = archived
                         regressions = card_regressions(old_json, char_json, game_id=self.game_id)
                         if regressions:
                             raise RuntimeError(

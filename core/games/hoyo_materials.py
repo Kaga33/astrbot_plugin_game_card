@@ -272,8 +272,14 @@ def _sr_skills(profile: dict, items: dict, positions: dict[int, str], end: int, 
         else:
             nodes = traces["mainSkills"]
         node = _sr_point(profile, nodes, position)
-        labels = {s["type"] for s in node["skillList"].values()}
-        if node["maxLevel"] != end or labels != {"普攻" if slot == "普通攻击" else slot}:
+        skills = node["skillList"].values()
+        labels = {s["type"] for s in skills}
+        expected = "普攻" if slot == "普通攻击" else slot
+        # 姬子·启行的天赋带有多条助战技说明，只按本节点唯一的逐级费用计算一次。
+        if (position == 4 and slot == "天赋" and labels == {"天赋", "助战技"}
+                and node.get("pointType", "Skill") == "Skill" and not any(s.get("promote") for s in skills)):
+            labels.remove("助战技")
+        if node["maxLevel"] != end or labels != {expected}:
             return {}
         rows = []
         for level in range(2, end + 1):
@@ -317,7 +323,8 @@ def _parse(icons: dict, parser, *args) -> Steps:
         return {}
 
 
-def build_materials(game_id: str, profile: dict, page: dict, *, cache_dir: Path, proxy: str | None = None) -> dict:
+def build_materials(game_id: str, profile: dict, page: dict, *, cache_dir: Path, proxy: str | None = None,
+                    checks: dict | None = None) -> dict:
     """输入为适配器已按目录核验身份和形态的 Yatta 与国服角色详情。"""
     gi = game_id == "genshin"
     ascension = "ascension_90" if gi else "ascension_80"
@@ -347,6 +354,14 @@ def build_materials(game_id: str, profile: dict, page: dict, *, cache_dir: Path,
     for group in GROUPS[game_id]:
         key = group.key
         local, source = domestic.get(key), groups.get(key)
+        if local and source and checks is not None:
+            # 仅双源完整时记录对照。空列表表示每一级相符，缺键表示本次无法双源核对。
+            checks[key] = [
+                {"slot": slot, "target": target, "wiki": wiki, "yatta": other}
+                for slot in local
+                for target, (wiki, other) in enumerate(zip(local[slot], source[slot], strict=True), group.start + 1)
+                if wiki != other
+            ]
         if local and source and local != source:
             # 整组暂缓。不能把两份用量叠加，或用单个新增项抵消来源冲突。
             continue

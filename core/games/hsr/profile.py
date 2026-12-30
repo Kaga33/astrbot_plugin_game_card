@@ -142,7 +142,8 @@ def parse_profile(entry: CatalogEntry, page: dict, profile: dict) -> dict:
     eidolons, special = _nodes(page, profile)
     ch.update(path=path, faction=tags.get("阵营") or plain(bond.get("faction")),
               role=tags.get("定位"), cv=plain((bond.get("cv") or {}).get("CV_CN")),
-              description=plain(bond.get("description") or component(page, "character_story").get("detail")),
+              description=plain(bond.get("description") or component(page, "character_story").get("detail"),
+                                game="hsr", owner=entry.name),
               eidolons=eidolons, special_eidolon=special, portrait_stand_url=info.get("figurePath"),
               portrait_fallback_url=f"{SR_ASSETS}avatar/large/{entry.raw['avatar_id']}.png",
               element_icon_url=f"{SR_ASSETS}attribute/IconAttribute{_DAMAGE[entry.element]}.png"

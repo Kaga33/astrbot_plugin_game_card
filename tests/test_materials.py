@@ -18,6 +18,7 @@ from core.inventory import InventoryStore, inventory_text, parse_updates
 from core.material_steps import GROUPS
 from core.material_view import material_html, render_materials
 from core.materials import (
+    CombinedQuery,
     MaterialError,
     MaterialQuery,
     build_plan,
@@ -25,6 +26,7 @@ from core.materials import (
     read_plan,
     select,
 )
+from core.upgrade_progress import build_progress
 
 WW = "wuthering_waves"
 
@@ -58,6 +60,46 @@ def query(args):
 
 
 class PlanTests(unittest.TestCase):
+    def test_rover_shares_ascension_but_not_skills_across_elements(self):
+        first = "漂泊者-女-导电"
+        for second, same in (("漂泊者-男-导电", True), ("漂泊者-男-气动", False)):
+            names = (first, second)
+            cards = [profile(n) for n in names]
+            for group in ("", "突破", "技能"):
+                singles = CombinedQuery(tuple((n, MaterialQuery(WW, (n,), group)) for n in names))
+                for target in (MaterialQuery(WW, names, group), singles):
+                    with self.subTest(second=second, target=target):
+                        if not same and group == "技能":
+                            self.assertEqual(build_plan(target, "鸣潮", cards).items[0].need, 200)
+                        else:
+                            with self.assertRaisesRegex(MaterialError, "同一形态" if same else "共用突破"):
+                                build_plan(target, "鸣潮", cards)
+            interval = MaterialQuery(WW, names, "突破", interval=(0, 2))
+            with self.assertRaisesRegex(MaterialError, "同一形态" if same else "共用突破"):
+                build_progress(interval, "鸣潮", cards, {})
+
+    def test_rover_combined_plan_accepts_one_ascension_and_two_skill_sets(self):
+        first, second = "漂泊者-女-导电", "漂泊者-女-气动"
+        # 只算一次突破，两种属性分别算技能。相同全名的交叠阶段仍按原逻辑合并。
+        plan = CombinedQuery((
+            ("主", MaterialQuery(WW, (first,))),
+            ("副", MaterialQuery(WW, (second,), "技能")),
+            ("再查", MaterialQuery(WW, (first,), "突破", interval=(0, 2))),
+        ))
+        result = build_plan(plan, "鸣潮", [profile(first), profile(second)])
+        self.assertEqual({item.name: item.need for item in result.items}, {"贝币": 263, "素材": 5})
+
+    def test_rover_skill_progress_tracks_different_elements_independently(self):
+        names = ("漂泊者-男-导电", "漂泊者-女-湮灭")
+        cards = [profile(name) for name in names]
+        for card in cards:
+            steps = {slot: [{"贝币": 2} for _ in range(9)] for slot in GROUPS[WW][1].slots}
+            card["materials"]["steps"]["skill_upgrade"] = {**steps, "分支": [{"贝币": 10}]}
+        query = CombinedQuery(tuple((name, MaterialQuery(WW, (name,), "技能", "共鸣技能", (1, 4)))
+                                    for name in names))
+        members = build_progress(query, "鸣潮", cards, {"贝币": 4}).progress.members
+        self.assertEqual([(m.reached, m.solo) for m in members], [(2, 3), (2, 3)])
+
     def test_from_command_normalizes_aliases_and_preserves_options(self):
         q = query("ww 长离、安娜　普攻 4～7 图片 缺口 第2页")
         self.assertEqual(q.names, ("长离", "安娜"))

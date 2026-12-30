@@ -558,7 +558,7 @@
         <div class="weapon-info">
           <div class="weapon-top">
             <span class="weapon-name">{{ top_w.name }}</span>
-            <span class="weapon-tier">{{ top_w.tier }}</span>
+            {% if top_w.tier and top_w.tier|trim %}<span class="weapon-tier">{{ top_w.tier }}</span>{% endif %}
           </div>
           <div class="weapon-stats">
             {% if top_w.atk_90 %}<span>90级攻击 <strong>{{ top_w.atk_90 }}</strong></span>{% endif %}
@@ -582,7 +582,7 @@
               <div class="weapon-top">
                 <span class="weapon-name">{{ w.name }}</span>
               </div>
-              <div style="margin-top:4px;"><span class="weapon-tier">{{ w.tier }}</span></div>
+              {% if w.tier and w.tier|trim %}<div style="margin-top:4px;"><span class="weapon-tier">{{ w.tier }}</span></div>{% endif %}
             </div>
           </div>
           <div class="weapon-stats">

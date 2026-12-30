@@ -9,15 +9,15 @@ from pathlib import Path
 from ..aliases import CatalogAliasResolver, safe_filename, select_sync_targets
 from ..card_transaction import recover_game
 from ..dict_cache import card_regressions
-from ..material_steps import active_groups, incomplete_groups
+from ..material_steps import active_groups, incomplete_groups, material_conflicts
 from ..models import CatalogEntry, ReadinessResult
 from ..paths import GameRuntimePaths, RuntimePaths, get_runtime_paths
 from ..renderer import create_jinja_env, get_template_hash, render_and_commit_character, render_local_cards
 from ..sync_result import read_local_profile
 from .base import BaseGameAdapter, CardDeliveryHeld
-from .hoyo_card import assemble, knowledge_base
+from .hoyo_card import PROFILE_CHECK_REVISION, assemble, knowledge_base
 from .hoyo_catalog import fetch_catalog
-from .hoyo_quality import SECTIONS, guide_gaps, needs_team_review, rows, sourced
+from .hoyo_quality import SECTIONS, clean_cached_profile, guide_gaps, missing_base_stats, needs_team_review, rows, sourced
 
 
 class HoyoAdapter(BaseGameAdapter):
@@ -46,6 +46,21 @@ class HoyoAdapter(BaseGameAdapter):
         return (meta.get("schema_version") != self.schema_version or not meta.get("avatar_id")
                 or not meta.get("entry_id") or not self.check_guide_readiness(char_json).ready)
 
+    def needs_display_review(self, char_json: dict) -> bool:
+        meta = char_json.get("meta") or {}
+        return (self.needs_recommendation_review(char_json)
+                or (missing_base_stats(self.game_id, char_json)
+                    and meta.get("profile_check_revision") != PROFILE_CHECK_REVISION)
+                or any(i.startswith("dirty_wiki_markup:") for i in self.evaluate_quality(char_json)))
+
+    def profile_check_is_current(self, char_json: dict) -> bool:
+        if (char_json.get("meta") or {}).get("profile_check_revision") == PROFILE_CHECK_REVISION:
+            return True
+        # 上次查不到的资料可能仅是解析限制。只让受影响的缺项提前复核一次。
+        changed = ({"base_stats", "full_team", "materials"} if self.game_id == "genshin"
+                   else {"build_stats", "skill_priority", "materials"})
+        return changed.isdisjoint(guide_gaps(self.game_id, char_json))
+
     def needs_recommendation_review(self, char_json: dict) -> bool:
         if needs_team_review(self.game_id, char_json):
             return True
@@ -62,6 +77,7 @@ class HoyoAdapter(BaseGameAdapter):
         ctx = super().prepare_render_context(render_ctx, game_paths=game_paths)
         if not self.check_guide_readiness(ctx).ready:
             ctx.setdefault("meta", {})["guide_pending"] = True
+        clean_cached_profile(self.game_id, ctx)
         if needs_team_review(self.game_id, ctx):
             ctx["teams"] = {}
         if not sourced(ctx.get("meta") or {}) and self.needs_recommendation_review(ctx):
@@ -76,8 +92,9 @@ class HoyoAdapter(BaseGameAdapter):
                 item.pop("rank", None)
                 item.pop("level_target", None)
         partial = incomplete_groups(self.game_id, ctx)
+        blocked = material_conflicts(self.game_id, ctx)
         ctx["material_groups"] = [(g, g.key in partial) for g in active_groups(self.game_id, ctx)
-                                  if (ctx.get("materials") or {}).get(g.key)]
+                                  if g.key not in blocked and (ctx.get("materials") or {}).get(g.key)]
         return ctx
 
     def sync_all(

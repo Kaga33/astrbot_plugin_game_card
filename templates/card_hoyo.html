@@ -17,6 +17,22 @@
   .command-hero.text-only { grid-template-columns: 1fr; min-height: auto; }
   .hero-stand-wrap { inset: 0; }
   .portrait-pane::after { background: linear-gradient(transparent 76%, rgba(12,16,24,.91)); }
+  {% if gi %}
+  .portrait-pane.soften-edges::after, .portrait-pane.light-backdrop::after {
+    background: linear-gradient(270deg, rgba(12,16,24,.74), transparent 12%),
+                linear-gradient(rgba(12,16,24,.42), transparent 13%, transparent 76%, rgba(12,16,24,.91));
+  }
+  .portrait-pane.light-backdrop .hero-stand-wrap {
+    background: radial-gradient(ellipse 75% 76% at 47% 40%, #f9faff 22%, #d4def2 50%, #7d8aa8 100%);
+  }
+  .portrait-pane.light-backdrop .hero-stand {
+    width: auto; height: auto; max-width: 100%; max-height: 100%;
+    left: 50%; transform: translateX(-50%); filter: none; mix-blend-mode: multiply;
+    mask-image: linear-gradient(90deg, transparent, black 24%, black 76%, transparent),
+                linear-gradient(transparent, black 10%, black 90%, transparent);
+    mask-composite: intersect;
+  }
+  {% endif %}
   .dossier-kicker { font-family: var(--font-sans); font-size: 13px; color: var(--accent-2); }
   .dossier-kicker .pending { color: #ffcb87; }
   .hero-name.long { font-size: 35px; }
@@ -50,13 +66,20 @@
   .chain-matrix { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 9px; }
   .chain-node { padding: 12px; align-items: flex-start; gap: 11px; }
   .chain-node-icon { filter: brightness(1.28); }
-  .chain-node:last-child:nth-child(odd) { grid-column: 1/-1; }
+  /* 任一侧说明过长时，同一对节点都改用整行，以免留下空格或打乱后续阶数。 */
+  .chain-node:last-child:nth-child(odd), .chain-node.extended,
+  .chain-node:nth-child(odd):has(+ .extended),
+  .chain-node.extended:nth-child(odd) + .chain-node { grid-column: 1/-1; }
   .chain-node-label { font-family: var(--font-sans); font-size: 14px; color: var(--text-main); justify-content: flex-start; gap: 9px; }
   .chain-node-label b { color: var(--accent-2); flex-shrink: 0; }
   .chain-node-desc, .team-note, .build-note { font-size: 13px; font-weight: 400; line-height: 1.6; color: var(--text-sub); margin-top: 4px; text-wrap: pretty; }
   .kit-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(145px,1fr)); gap: 9px; }
   .kit { min-width: 0; padding: 12px 10px; text-align: center; background: var(--surface-2); border-radius: 6px; }
   .kit img { height: 82px; width: 100%; object-fit: contain; display: block; margin-bottom: 9px; }
+  {% if gi %}
+  .kit img { width: 82px; max-width: 100%; margin-inline: auto; }
+  .kit img, .bag-box img { background-color: #263044; border-radius: 8px; }
+  {% endif %}
   .kit h3 { font-size: 14px; line-height: 1.5; text-wrap: balance; }
   .kit .stars { font-size: 13px; letter-spacing: 1px; }
   .stats-row { display: flex; gap: 8px; margin-top: 12px; }
@@ -105,7 +128,11 @@
   {% set gear = (artifacts if gi else relics) or {} %}
   {% set stats = (base_stats or {}).get('items') %}
   <div class="command-hero{% if not portrait %} text-only{% endif %}">
-    {% if portrait %}<div class="portrait-pane">{{ portrait_figure(ch, portrait) }}</div>{% endif %}
+    {% if portrait %}
+    <div class="portrait-pane{% if gi and ch.light_backdrop %} light-backdrop{% elif gi and ch.soften_edges %} soften-edges{% endif %}">
+      {{ portrait_figure(ch, portrait) }}
+    </div>
+    {% endif %}
     <div class="dossier-pane">
       <div>
         <div class="dossier-kicker"><span>{{ game_title }}</span>
@@ -190,7 +217,7 @@
     {{ heading('命之座' if gi else '星魂') }}
     <div class="chain-matrix">
       {% for node in (nodes or []) + ([ch.special_eidolon] if ch.special_eidolon else []) %}
-      <div class="chain-node">
+      <div class="chain-node{% if (node.summary or '')|length >= 300 %} extended{% endif %}">
         {% if node.icon_local %}<span class="chain-icon-wrap"><img class="chain-node-icon" src="{{ node.icon_local }}" alt="{{ node.title }}" /></span>{% endif %}
         <div class="chain-node-body">
           <div class="chain-node-label"><b>{% if node.node_num %}{{ node.node_num }}{{ ' 命' if gi else ' 魂' }}{% else %}奇缘星魂{% endif %}</b>{{ node.title }}</div>

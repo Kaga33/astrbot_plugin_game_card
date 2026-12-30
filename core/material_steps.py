@@ -194,6 +194,41 @@ def attach_steps(game_id: str, materials: dict, groups: dict[str, Steps]) -> Non
         materials.pop("steps", None)
 
 
+def source_checks(game_id: str, data: dict) -> dict[str, list | None]:
+    """只信任明确写出的空列表为核对一致。已损坏的记录按待核处理，旧版未核对的组不受影响。"""
+    if game_id not in ("genshin", "hsr"):
+        return {}
+    meta = data.get("meta")
+    if not isinstance(meta, dict) or "material_checks" not in meta:
+        return {}
+    checks = meta["material_checks"]
+    keys = ("ascension_90", "skill_upgrade") if game_id == "genshin" else ("ascension_80",)
+    if not isinstance(checks, dict):
+        return dict.fromkeys(keys)
+    return {k: checks[k] if isinstance(checks[k], list) else None for k in keys if k in checks}
+
+
+def material_conflicts(game_id: str, data: dict) -> set[str]:
+    """已证实冲突的组不能用手填总量、失效的旧标记或不完整明细恢复。"""
+    checks = source_checks(game_id, data)
+    if not checks:
+        return set()
+    meta = data.get("meta") or {}
+    materials = data.get("materials") if isinstance(data.get("materials"), dict) else {}
+    steps = materials.get("steps") or {}
+    overrides = meta.get("material_overrides") or []
+    conflicts = set()
+    for group in active_groups(game_id, data):
+        if checks.get(group.key, []) == []:
+            continue
+        if (meta.get("overrides_applied") and isinstance(overrides, list) and group.key in overrides
+                and isinstance(steps, dict)
+                and checked_steps(group, materials.get(group.key), steps.get(group.key))):
+            continue
+        conflicts.add(group.key)
+    return conflicts
+
+
 def _reported_gaps(game_id: str, data: dict) -> set[str]:
     """先保留来源明确报告的缺项，不能用逐阶表覆盖双语冲突等已知问题。"""
     meta = data.get("meta") or {}
@@ -201,7 +236,7 @@ def _reported_gaps(game_id: str, data: dict) -> set[str]:
     if not isinstance(meta, dict):
         return keys
     if game_id != "zzz":
-        return set()
+        return material_conflicts(game_id, data)
     partial = meta.get("hoyowiki_materials_partial", [])
     if (meta.get("schema_version") in (1, 2) or meta.get("hoyowiki_materials_pending")
             or not isinstance(partial, list) or any(not isinstance(k, str) or k not in keys for k in partial)):

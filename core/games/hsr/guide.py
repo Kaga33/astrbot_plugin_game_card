@@ -13,7 +13,7 @@ from ...quality import character_slot, detect_english_leak, has_cjk
 from ..hoyo_api import yatta_items
 from ..hoyo_profile import SR_ASSETS, components, valid_wiki, wiki_url
 from ..zzz.sources import clean_html_text
-from .guide_prydwen import _PATHS, prydwen
+from .guide_prydwen import _PATHS, _SLOTS, prydwen
 
 _FIELDS = {
     "priority": "技能优先级", "weapons": "光锥", "sets": "遗器",
@@ -139,6 +139,23 @@ def _backup_icons(guide: dict, sections: dict) -> None:
             item[key_url] = f"{SR_ASSETS}{section}/{icon}.png"
 
 
+def _complete_stats(rows: list[dict]) -> bool:
+    return (len(rows) == len(_SLOTS)
+            and {r.get("slot") for r in rows if r.get("stat")} == set(_SLOTS.values()))
+
+
+def _compatible_stats(primary: list[dict], backup: list[dict]) -> bool:
+    """只能使用完整的同一张国服词条表，已有槽位的选项和优先级均须吻合。"""
+    if not _complete_stats(backup):
+        return False
+
+    def normalized(value):
+        return re.sub(r"\s+", "", value).replace("＞", ">").replace(">=", "≥").replace("／", "/")
+
+    stats = {r["slot"]: normalized(r["stat"]) for r in backup}
+    return all(stats.get(r["slot"]) == normalized(r["stat"]) for r in primary)
+
+
 def fetch_guide(entry: CatalogEntry, catalog: list[CatalogEntry], *, cache_dir: Path,
                 proxy: str | None = None, page: dict | None = None) -> dict:
     """只读取已开放目标。Yatta 各词典独立回退，缺译名时仍可用米游社的简中原文。"""
@@ -159,22 +176,26 @@ def fetch_guide(entry: CatalogEntry, catalog: list[CatalogEntry], *, cache_dir: 
     except Exception as exc:
         print(f"[WARN] {entry.name} 的 Prydwen 攻略不可用：{exc}")
         guide = {}
-    used = [title for key, title in _FIELDS.items() if guide.get(key)]
-    fields = (["定位"] if guide.get("role") else []) + used
-    sources = [{"name": "Prydwen", "url": guide["url"], "fields": fields}] if fields else []
-    if page and len(used) < len(_FIELDS):
+    primary = guide.get("main_stats") or []
+    additions = []
+    if page and (not all(guide.get(key) for key in _FIELDS) or not _complete_stats(primary)):
         try:
             cn = _domestic(entry, catalog, page, sections["equipment"])
         except (KeyError, AttributeError, TypeError, ValueError):
             print(f"[WARN] {entry.name} 的米游社攻略格式异常")
             cn = {}
-        additions = []
         for key, title in _FIELDS.items():
-            if not guide.get(key) and cn.get(key):
+            if not cn.get(key):
+                continue
+            if not guide.get(key) or (key == "main_stats" and not _complete_stats(primary)
+                                      and _compatible_stats(primary, cn[key])):
                 guide[key] = cn[key]
                 additions.append(title)
-        if additions:
-            sources.append({"name": "米游社", "url": wiki_url("hsr", entry.entry_id), "fields": additions})
+    used = [title for key, title in _FIELDS.items() if guide.get(key) and title not in additions]
+    fields = (["定位"] if guide.get("role") else []) + used
+    sources = [{"name": "Prydwen", "url": guide["url"], "fields": fields}] if fields else []
+    if additions:
+        sources.append({"name": "米游社", "url": wiki_url("hsr", entry.entry_id), "fields": additions})
     if not sources:
         return {}
     _backup_icons(guide, sections)

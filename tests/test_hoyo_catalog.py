@@ -199,6 +199,37 @@ class HoyoCatalogTests(unittest.TestCase):
                 patch("core.games.hoyo_profile.fetch_profile", return_value=dict(data, id=1310)):
             self.assertEqual(load_sources("hsr", entry, None), (page, {}))
 
+    def test_bailu_zero_header_id_requires_one_verified_graph_and_explicit_filters(self):
+        row = _entry("hsr", "564", "白露", "雷", "丰饶")
+        entry, = catalog.parse_catalog("hsr", _wiki("hsr", row), [_calc("1211", "白露", 8, 7)])
+        page = dict(_hsr_page(entry, attr="", kind=""), ext=row["ext"])
+        root = page["rpg_new_tmp_content"]
+        info = root["base"]["userInfo"]
+        info["avatarId"] = "0"
+        graph = _graph({"roleId": "1211", "path": "abundance"})
+        module = root["modules"][0]
+        module["components"] = [graph]
+        data = {"name": "白露", "id": 1211, "rank": 5,
+                "types": {"pathType": {"name": "丰饶"}, "combatType": {"name": "雷"}}}
+        with patch("core.games.hoyo_profile._wiki", return_value=page), \
+                patch("core.games.hoyo_profile.fetch_profile", return_value=data):
+            self.assertEqual(load_sources("hsr", entry, None), (page, data))
+        self.assertFalse(valid_wiki("hsr", entry, dict(page, summary="角色-黄泉")))
+        hold, = catalog.parse_catalog("hsr", _wiki("hsr", dict(row, corner_mark="Preview")), [_calc("1211", "白露", 8, 7)])
+        self.assertFalse(valid_wiki("hsr", hold, page))
+        for graphs in ([], [graph, graph], [_graph({"roleId": 1211})],
+                       [_graph({"roleId": 1212, "path": "abundance"})],
+                       [_graph({"roleId": 1211, "path": "destruction"})]):
+            with patch.dict(module, components=graphs):
+                self.assertFalse(valid_wiki("hsr", entry, page))
+        for changes in ({"avatarId": "1212"}, {"avatarId": ""}, {"avatarId": None}, {"name": "白露2"},
+                        {"elementId": "fire"}, {"baseType": "Destruction"}, {"rarity": 4}):
+            with patch.dict(info, changes):
+                self.assertFalse(valid_wiki("hsr", entry, page))
+        for ext in ("{}", _entry("hsr", "564", "白露", "风", "丰饶")["ext"],
+                    _entry("hsr", "564", "白露", "雷", "丰饶", stars="四星")["ext"]):
+            self.assertFalse(valid_wiki("hsr", entry, dict(page, ext=ext)))
+
     def test_known_form_conflicts_remain_blocked_offline(self):
         for game, name, aid, fields in (
             ("genshin", "旅行者·火（男）", "10000005-anemo", {"element": "风"}),
