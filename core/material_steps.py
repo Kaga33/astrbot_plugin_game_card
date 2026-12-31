@@ -1,6 +1,8 @@
 """各游戏材料的计量口径。只有逐级明细与已保存的整组数量完全吻合才支持区间查询。"""
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from dataclasses import dataclass
 
@@ -194,18 +196,88 @@ def attach_steps(game_id: str, materials: dict, groups: dict[str, Steps]) -> Non
         materials.pop("steps", None)
 
 
-def source_checks(game_id: str, data: dict) -> dict[str, list | None]:
+def source_checks(game_id: str, data: dict, *, include_retained: bool = False) -> dict[str, list | None]:
     """只信任明确写出的空列表为核对一致。已损坏的记录按待核处理，旧版未核对的组不受影响。"""
     if game_id not in ("genshin", "hsr"):
         return {}
     meta = data.get("meta")
-    if not isinstance(meta, dict) or "material_checks" not in meta:
+    if not isinstance(meta, dict):
         return {}
-    checks = meta["material_checks"]
+    checks = meta.get("material_checks", {})
+    proofs = meta.get("material_verification", {})
     keys = ("ascension_90", "skill_upgrade") if game_id == "genshin" else ("ascension_80",)
-    if not isinstance(checks, dict):
+    if not isinstance(checks, dict) or not isinstance(proofs, dict):
         return dict.fromkeys(keys)
-    return {k: checks[k] if isinstance(checks[k], list) else None for k in keys if k in checks}
+    result = {k: checks[k] if isinstance(checks[k], list) else None for k in keys if k in checks}
+    retained = meta.get("material_checks_retained")
+    for key in keys:
+        if key in proofs and not result.get(key):
+            # 已保存第三方凭据时必有双源分歧。缺失或清空原差异不能恢复为“一致”。
+            result[key] = None
+        if include_retained and isinstance(retained, list) and key in retained:
+            # 沿用的旧记录只用于保护已核实的用量，不能解除冲突或充当本次核对。
+            result.setdefault(key, [])
+    return result
+
+
+def confirmed_source(group: Group, differences: list, method: str, costs: list) -> str:
+    """每条有分歧的明细都须由同一来源支持。只可选中完整的一份表。"""
+    if (not isinstance(differences, list) or not differences or not isinstance(costs, list)
+            or len(costs) != len(differences)):
+        return ""
+    coin = {"ascension_80": "信用点", "ascension_90": "摩拉"}.get(group.key)
+    candidates = {"wiki", "yatta"}
+    seen = set()
+    for diff, actual in zip(differences, costs):
+        if not isinstance(diff, dict):
+            return ""
+        slot, target = diff.get("slot"), diff.get("target")
+        if (slot not in group.slots or type(target) is not int or not group.start < target <= group.end
+                or (slot, target) in seen):
+            return ""
+        seen.add((slot, target))
+        wiki, yatta = diff.get("wiki"), diff.get("yatta")
+        if wiki == yatta or any(not isinstance(row, dict) or not row
+                                or not all(valid_label(k) and valid_count(v) for k, v in row.items())
+                                for row in (wiki, yatta, actual)):
+            return ""
+        if method == "StarRailRes" and group.key == "ascension_80":
+            # 此接口已逐阶比对其余物品 ID 和数量，只裁定信用点。
+            if (set(actual) != {"信用点"} or "信用点" not in wiki or "信用点" not in yatta
+                    or wiki | actual != yatta | actual):
+                return ""
+            actual = wiki | actual
+        elif method == "calculator":
+            # 跨越一个突破/晋阶门槛会混入升级货币。只采纳双方原本一致的费用。
+            if coin:
+                if coin in actual or coin not in wiki or wiki[coin] != yatta.get(coin):
+                    return ""
+                actual = {**actual, coin: wiki[coin]}
+        else:
+            return ""
+        candidates = {key for key in candidates if diff[key] == actual}
+    return next(iter(candidates)) if len(candidates) == 1 else ""
+
+
+def comparison_fingerprint(group: Group, differences: list, steps: Steps, proof: dict) -> str:
+    """绑定原始争议、复核回包与整组逐级用量。图标和汇总显示顺序不参与核对。"""
+    payload = [proof["entry_id"], proof["avatar_id"], group.key, differences,
+               proof["method"], proof["costs"], steps]
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def verified_comparison(meta: dict, group: Group, differences: list | None, steps: Steps) -> str:
+    """缓存读取时将核对记录重新绑定到角色、目标级和实际逐级表。"""
+    proofs = meta.get("material_verification")
+    proof = proofs.get(group.key) if isinstance(proofs, dict) else None
+    if (not steps or not differences or not isinstance(proof, dict)
+            or any(not meta.get(k) or meta[k] != proof.get(k) for k in ("entry_id", "avatar_id"))):
+        return ""
+    winner = confirmed_source(group, differences, proof.get("method"), proof.get("costs"))
+    if (winner and proof.get("fingerprint") == comparison_fingerprint(group, differences, steps, proof)
+            and all(steps[d["slot"]][d["target"] - group.start - 1] == d[winner] for d in differences)):
+        return winner
+    return ""
 
 
 def material_conflicts(game_id: str, data: dict) -> set[str]:
@@ -221,9 +293,9 @@ def material_conflicts(game_id: str, data: dict) -> set[str]:
     for group in active_groups(game_id, data):
         if checks.get(group.key, []) == []:
             continue
-        if (meta.get("overrides_applied") and isinstance(overrides, list) and group.key in overrides
-                and isinstance(steps, dict)
-                and checked_steps(group, materials.get(group.key), steps.get(group.key))):
+        rows = checked_steps(group, materials.get(group.key), steps.get(group.key)) if isinstance(steps, dict) else {}
+        if rows and (meta.get("overrides_applied") and isinstance(overrides, list) and group.key in overrides
+                     or verified_comparison(meta, group, checks[group.key], rows)):
             continue
         conflicts.add(group.key)
     return conflicts
@@ -275,3 +347,26 @@ def incomplete_groups(game_id: str, data: dict) -> set[str]:
 
 def verified_groups(game_id: str, data: dict) -> dict[str, Steps]:
     return inspect_groups(game_id, data)[1]
+
+
+def same_material_profile(before: dict, after: dict) -> bool:
+    return all(before.get(k) and before[k] == after.get(k) for k in ("entry_id", "avatar_id", "profile_name"))
+
+
+def retain_material_checks(game_id: str, old: dict | None, new: dict) -> None:
+    """仅当同一角色的逐级表原样保留时，才允许单源刷新补齐其他资料。"""
+    meta = new["meta"]
+    meta.pop("material_checks_retained", None)
+    if not old or not isinstance(old.get("meta"), dict) or not same_material_profile(old["meta"], meta):
+        return
+    current = source_checks(game_id, new)
+    checks = source_checks(game_id, old, include_retained=True)
+    candidates = [key for key, rows in checks.items() if rows == [] and key not in current]
+    if not candidates:
+        return
+    previous, updated = verified_groups(game_id, old), verified_groups(game_id, new)
+    manual = meta.get("material_overrides")
+    retained = [key for key in candidates if key in previous and previous[key] == updated.get(key)
+                and not (isinstance(manual, list) and key in manual)]
+    if retained:
+        meta["material_checks_retained"] = retained

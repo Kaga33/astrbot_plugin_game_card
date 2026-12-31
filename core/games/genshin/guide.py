@@ -16,15 +16,17 @@ from ...bwiki import is_bwiki_retryable_error, wait_bwiki_slot
 from ...dict_cache import is_retryable_http_error, load_cached_dict, save_cached_dict
 from ...models import CatalogEntry
 from ...quality import character_slot, detect_english_leak, has_cjk
+from ..hoyo_profile import valid_wiki
 from ..hoyo_quality import GENSHIN_TEAM_ROLES, genshin_build_position
 from ..zzz.sources import clean_html_text, http_get_json, http_get_text
+from . import traveler as traveler_guide
 
 _WIKI = "https://wiki.biligame.com/ys/"
 _BUILDS = "https://genshin-builds.com/cn/character/"
 _OBC = "https://baike.mihoyo.com/ys/obc/content/"
 _WEAPONS = ("https://act-api-takumi-static.mihoyo.com/common/blackboard/ys_obc/v1/"
             "home/content/list?app_sn=ys_obc&channel_id=5")
-_TRAVELER = re.compile(r"旅行者·([风岩雷草水火冰])（([男女])）")
+_TRAVELER = traveler_guide.TRAVELER
 _ELEMENTS = dict(zip("风岩雷草水火冰", ("anemo", "geo", "electro", "dendro", "hydro", "pyro", "cryo")))
 _SKILL = r"(?:普通攻击|元素战技|元素爆发)"
 _SLOTS = {"沙": "时之沙", "杯": "空之杯", "头": "理之冠"}
@@ -183,26 +185,45 @@ def _wiki_teams(entry: CatalogEntry, catalog: list[CatalogEntry], text: str, *, 
     return teams[:4]
 
 
-def _wiki_guide(entry: CatalogEntry, catalog: list[CatalogEntry], payload: dict) -> dict:
+def _wiki_text(entry: CatalogEntry, payload: dict) -> str:
     page = payload.get("parse") or {}
     title = _wiki_title(entry.name)
     if not title or page.get("title") != title or not page.get("pageid"):
+        return ""
+    text = re.sub(r"<!--.*?-->", "", page["wikitext"]["*"], flags=re.S).replace("\r\n", "\n")
+    if _TRAVELER.fullmatch(entry.name):
+        text = traveler_guide.guide_body(entry, title, text)
+    if not re.match(r"^\s*\{\{角色攻略头[|}]", text) or re.search(r"\{\{\s*(?:施工中|未完成)\s*[|}]", text):
+        return ""
+    return text
+
+
+def _wiki_guide(entry: CatalogEntry, catalog: list[CatalogEntry], payload: dict) -> dict:
+    if not (text := _wiki_text(entry, payload)):
         return {}
-    text = re.sub(r"<!--.*?-->", "", page["wikitext"]["*"], flags=re.S)
-    html = page["text"]["*"]
-    if not re.match(r"^\s*\{\{角色攻略头[|}]", text) or re.search(r"\{\{(?:施工中|未完成)[|}]", text):
-        return {}
+    title = _wiki_title(entry.name)
+    html = payload["parse"]["text"]["*"]
     # 折叠内容可能是完全不同的玩法，不能用它来填默认流派的缺项。
     default = text.split("{{角色/配装推荐|折叠内容}}", 1)[0]
     build = re.search(r"\{\{简易配装\s*\n(.*?)^\s*}}", default, flags=re.S | re.M)
     if not build:
         return {}
-    rows = re.findall(r"^[ \t]*\|([^|=\n]+?)[ \t]*=[ \t]*([^\n]*)", build[1], flags=re.M)
+    block = build[1]
+    if _TRAVELER.fullmatch(entry.name):
+        # 同一加点字段可能分行标注站场、速切爆发两种条件，不能只留第一行。
+        block = re.sub(r"(^[ \t]*\|技能升级推荐[ \t]*=[^\n]*)<br\s*/?>[ \t]*\n[ \t]*(?=[^|\s])",
+                       r"\1　", block, flags=re.M | re.I)
+    rows = re.findall(r"^[ \t]*\|([^|=\n]+?)[ \t]*=[ \t]*([^\n]*)", block, flags=re.M)
     fields = dict(rows)
     if len(fields) != len(rows):
         return {}
-    role = re.search(r"\{\{角色/配装推荐\|默认显示\|([^}]+)}}", default[:build.start()])
-    guide = {"source": "原神 BWIKI", "url": _WIKI + quote(title), "role": _text(role[1]) if role else "",
+    roles = re.findall(r"\{\{角色/配装推荐\|默认显示\|([^}]+)}}", default[:build.start()])
+    role = _text(roles[0]) if roles else ""
+    if _TRAVELER.fullmatch(entry.name) and (not role or len(roles) != 1
+                                           or "折叠内容" in default[:build.start()]
+                                           or "角色/配装推荐|内容结束" in default[:build.start()]):
+        return {}
+    guide = {"source": "原神 BWIKI", "url": _WIKI + quote(title), "role": role,
              **_priority(fields.get("技能升级推荐", ""))}
     weapons, sets = [], []
     for key, value in rows:
@@ -233,7 +254,10 @@ def _wiki_guide(entry: CatalogEntry, catalog: list[CatalogEntry], payload: dict)
     ])
     if sub := _text(fields.get("副词条", "")):
         guide["sub_stats"] = [sub]
-    if examples := _wiki_teams(entry, catalog, text, role=guide["role"]):
+    # 旅行者攻略可能同时包含站场和辅助玩法，未注明流派的配装表无法确认队内定位。
+    examples = (traveler_guide.same_role_teams(entry, catalog, text, role) if _TRAVELER.fullmatch(entry.name)
+                else _wiki_teams(entry, catalog, text, role=role))
+    if examples:
         guide.update(teams=examples, team_url=guide["url"], team_source=guide["source"])
     return guide
 
@@ -253,38 +277,59 @@ def _obc_icons(cell: str) -> list[dict]:
     return items
 
 
+def _obc_equipment_tables(page: dict, suffix: str) -> list[dict]:
+    tables = []
+    for module in page.get("modules", []):
+        if module.get("name") != "推荐装备" or module.get("is_hidden"):
+            continue
+        for component in module.get("components", []):
+            tables.extend(json.loads(component["data"]).get("tables", []))
+    if not suffix:
+        return tables
+    # 旅行者某类装备已按元素分栏时，只用唯一的本元素表，不依赖组件或页签顺序。
+    selected = []
+    for label in ("武器推荐", "圣遗物推荐"):
+        split = any(str(t.get("tab_name") or "").startswith(label + "（") for t in tables)
+        tab = label + suffix if split else label
+        matches = [t for t in tables if t.get("tab_name") == tab]
+        if len(matches) == 1:
+            selected.append({**matches[0], "tab_name": label})
+    return selected
+
+
 def _obc_guide(entry: CatalogEntry, page: dict) -> dict:
     """单源故障时保留官方推荐。圣遗物与词条仅采用同一行，不拼接不同玩法。"""
     if (str(page.get("id")) != entry.entry_id or page.get("name") != entry.name.split("（")[0]
             or page.get("status") != "Online" or page.get("beta")):
         return {}
+    suffix = ""
+    if entry.name.startswith("旅行者"):
+        if not traveler_guide.verified_form(entry) or not valid_wiki("genshin", entry, page):
+            return {}
+        suffix = f"（{entry.element}元素）"
     guide: dict[str, Any] = {"source": "米游社·观测枢", "url": _OBC + entry.entry_id + "/detail"}
-    for module in page.get("modules", []):
-        if module.get("name") != "推荐装备" or module.get("is_hidden"):
+    for table in _obc_equipment_tables(page, suffix):
+        if table.get("tab_name") == "武器推荐":
+            guide["weapons"] = [w for row in table["row"] if row for w in _obc_icons(row[0])][:6]
+        if table.get("tab_name") != "圣遗物推荐" or "sets" in guide:
             continue
-        for component in module.get("components", []):
-            for table in json.loads(component["data"]).get("tables", []):
-                if table.get("tab_name") == "武器推荐":
-                    guide["weapons"] = [w for row in table["row"] if row for w in _obc_icons(row[0])][:6]
-                if table.get("tab_name") != "圣遗物推荐" or "sets" in guide:
-                    continue
-                for cell, description in table["row"]:
-                    items = _obc_icons(cell)
-                    if len(items) != 1:
-                        continue
-                    guide["sets"] = items
-                    stats = clean_html_text(description)
-                    if re.search("[4四]件套", stats):
-                        items[0]["pieces"] = 4
-                    guide["main_stats"] = [
-                        {"slot": label, "stat": stat} for label, raw in
-                        re.findall(r"^(时之沙|空之杯|理之冠)[:：](.+)$", stats, flags=re.M)
-                        if (stat := _text(raw))
-                    ]
-                    if sub := re.search(r"^副词条[:：](.+)$", stats, flags=re.M):
-                        if line := _text(sub[1]):
-                            guide["sub_stats"] = [line]
-                    break
+        for cell, description in table["row"]:
+            items = _obc_icons(cell)
+            if len(items) != 1:
+                continue
+            guide["sets"] = items
+            stats = clean_html_text(description)
+            if re.search("[4四]件套", stats):
+                items[0]["pieces"] = 4
+            guide["main_stats"] = [
+                {"slot": label, "stat": stat} for label, raw in
+                re.findall(r"^(时之沙|空之杯|理之冠)[:：](.+)$", stats, flags=re.M)
+                if (stat := _text(raw))
+            ]
+            if sub := re.search(r"^副词条[:：](.+)$", stats, flags=re.M):
+                if line := _text(sub[1]):
+                    guide["sub_stats"] = [line]
+            break
     return guide if guide.get("weapons") or guide.get("sets") else {}
 
 
@@ -331,7 +376,8 @@ def _team_member(body: str) -> tuple[str, str, str, str] | None:
     return name, GENSHIN_TEAM_ROLES[role], element.lower(), rank
 
 
-def _teams(entry: CatalogEntry, catalog: list[CatalogEntry], html: str, *, build_role: str = "") -> list[dict]:
+def _teams(entry: CatalogEntry, catalog: list[CatalogEntry], html: str, *, build_role: str = "",
+           example_lead: str = "") -> list[dict]:
     slug, name = _builds_identity(entry)
     breadcrumbs = []
     for script in re.findall(r'<script type="application/ld\+json">(.*?)</script>', html, flags=re.S):
@@ -380,6 +426,8 @@ def _teams(entry: CatalogEntry, catalog: list[CatalogEntry], html: str, *, build
             member, expected = members.get((key, label), ("", ""))
             if not member or (element and expected and element != expected):
                 break
+            if example_lead and (not element or not expected or (role == "主输出") != (member == example_lead)):
+                break
             names.append(member)
             elements.add(expected)
             if member == entry.name:
@@ -392,13 +440,54 @@ def _teams(entry: CatalogEntry, catalog: list[CatalogEntry], html: str, *, build
         if build_role == "冻结挂水" and (entry.element != "水" or "cryo" not in elements):
             continue
         roster = frozenset(names)
-        if len({character_slot("genshin", n) for n in roster}) == 4 and entry.name in roster and roster not in seen:
+        if (len({character_slot("genshin", n) for n in roster}) == 4 and entry.name in roster
+                and (example_lead in roster if example_lead else roster not in seen)):
             teams.append({"members": [{"name": member} for member in names], "tag": f"{entry.name} · {target_role}",
                           "note": "示例命座　" + "、".join(ranks) if ranks else ""})
             if build_role == "冻结挂水":
                 teams[-1]["theme"] = "冻结"
             seen.add(roster)
-    return teams[:4]
+    # 补充命座前还要核对整队及重复记录，不以页面列表顺序选取命座。
+    return teams if example_lead else teams[:4]
+
+
+def _wiki_payload(title: str, proxy: str | None) -> dict:
+    return _get(f"{_WIKI}api.php?action=parse&page={quote(title)}&prop=wikitext%7Ctext&format=json",
+                proxy, wiki=True)
+
+
+def _support_examples(entry: CatalogEntry, catalog: list[CatalogEntry], guide: dict, page: dict,
+                      proxy: str | None) -> str:
+    """冰主辅助流派只认同站明确引用的星扩散队。额外读取至多一个已开放角色的攻略。"""
+    lead = traveler_guide.support_lead(catalog, page["text"]["*"])
+    if not lead or not (title := _wiki_title(lead.name)):
+        return ""
+    payload = _wiki_payload(title, proxy)
+    if payload.get("parse", {}).get("pageid") == page["pageid"]:
+        return ""
+    teams = traveler_guide.support_teams(entry, catalog, lead, _wiki_text(lead, payload))
+    if not teams:
+        return ""
+    guide.update(teams=teams, team_url=_WIKI + quote(title), team_source=guide["source"])
+    guide["sources"] = [
+        {"name": guide["source"], "url": guide["url"],
+         "fields": ["配装", "加点"] if guide.get("priority_text") else ["配装"]},
+        {"name": guide["source"], "url": guide["team_url"], "fields": ["配队"]},
+    ]
+    return lead.name
+
+
+def _example_ranks(guide: dict, examples: list[dict], url: str) -> None:
+    """队伍和定位已经由 BWIKI 的辅助栏目与上场流程确认，另一站只补同一阵容的示例命座。"""
+    def roster(team):
+        return frozenset(m["name"] for m in team["members"])
+
+    for team in guide["teams"]:
+        notes = {t["note"] for t in examples if roster(t) == roster(team)}
+        if len(notes) == 1 and (note := notes.pop()):
+            team["note"] = note
+    if any(t.get("note") for t in guide["teams"]):
+        guide["sources"].append({"name": "Genshin-Builds", "url": url, "fields": ["示例命座"]})
 
 
 def fetch_guide(
@@ -406,14 +495,19 @@ def fetch_guide(
     page: dict | None = None,
 ) -> dict:
     """同一角色各来源独立降级。装备、升级顺序缺项时不据其他流派或栏目排序推断。"""
-    if entry.is_preview is not False or not any(c.entry_id == entry.entry_id and c.name == entry.name
-                                                and c.is_preview is False for c in catalog):
+    is_traveler = entry.name.startswith("旅行者")
+    if is_traveler and not traveler_guide.verified_form(entry):
+        return {}
+    if entry.is_preview is not False or not any(
+        c.entry_id == entry.entry_id and c.name == entry.name and c.is_preview is False
+        and (not is_traveler or traveler_guide.verified_form(c)) for c in catalog
+    ):
         return {}
     guide = {}
     if title := _wiki_title(entry.name):
-        url = f"{_WIKI}api.php?action=parse&page={quote(title)}&prop=wikitext%7Ctext&format=json"
         try:
-            guide = _wiki_guide(entry, catalog, _get(url, proxy, wiki=True))
+            payload = _wiki_payload(title, proxy)
+            guide = _wiki_guide(entry, catalog, payload)
         except Exception as exc:
             print(f"[WARN] {entry.name} 的 BWIKI 攻略不可用：{exc}")
     if not guide and page:
@@ -436,11 +530,25 @@ def fetch_guide(
                     weapon["icon_url"] = row["icon"]
             verified.append(weapon)
         guide["weapons"] = verified
+    lead = ""
+    if is_traveler:
+        if not genshin_build_position(guide.get("role") or ""):
+            return guide
+        if entry.element == "冰" and guide["role"] == "星烁辅助":
+            try:
+                lead = _support_examples(entry, catalog, guide, payload["parse"], proxy)
+            except Exception as exc:
+                print(f"[WARN] {entry.name} 的星扩散队参考不可用：{exc}")
+            if not lead:
+                return guide
     slug, _ = _builds_identity(entry)
     if slug:
         url = _BUILDS + slug
         try:
-            if teams := _teams(entry, catalog, _get(url, proxy, html=True), build_role=guide.get("role") or ""):
+            html = _get(url, proxy, html=True)
+            if lead:
+                _example_ranks(guide, _teams(entry, catalog, html, example_lead=lead), url)
+            elif teams := _teams(entry, catalog, html, build_role=guide.get("role") or ""):
                 guide.update(teams=teams, team_url=url, team_source="Genshin-Builds")
                 if not guide.get("source"):
                     guide.update(source="Genshin-Builds", url=url)

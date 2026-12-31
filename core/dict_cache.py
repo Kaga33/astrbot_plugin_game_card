@@ -16,7 +16,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .aliases import safe_filename
-from .material_steps import source_checks, verified_groups
+from .material_steps import same_material_profile, source_checks, verified_groups
 from .legacy_guides import replaces_default_order
 from .storage import atomic_write_text, durable_write_text
 from .quality import evaluate_card_quality, has_profile_mismatch, nte_guide_gaps
@@ -348,32 +348,41 @@ def card_regressions(
     if gid == "nte" and old_meta.get("cn_guide"):
         for key in sorted(_nte_complete_icons(old_json) - _nte_complete_icons(new_json)):
             reasons.append(f"coverage_lost:icons:{key}")
-    for group in sorted(verified_groups(gid, old_json).keys() - verified_groups(gid, new_json).keys()):
+    old_steps, new_steps = verified_groups(gid, old_json), verified_groups(gid, new_json)
+    for group in sorted(old_steps.keys() - new_steps.keys()):
         reasons.append(f"coverage_lost:material_steps:{group}")
     old_rev, new_rev = old_meta.get("catalog_update_at"), new_meta.get("catalog_update_at")
     compare_counts = not (old_rev and new_rev and old_rev != new_rev)
     old_coverage = _profile_coverage(old_json, compare_counts=compare_counts)
     new_coverage = _profile_coverage(new_json, compare_counts=compare_counts)
     if gid in ("genshin", "hsr"):
-        from .games.hoyo_quality import coverage, lost_team_context, needs_team_review
-        # 旧档记录过两份完整明细冲突时，单源断网不能变成“核实通过”。
-        # 预检和提交前都复查，避免并发单源刷新清除冲突证据。
-        old_checks = source_checks(gid, old_json)
+        from .games.hoyo_quality import coverage, lost_team_context, needs_team_review, unrelated_team_icons
+        # 预检和落盘都对照当前旧档。单源刷新不能清除已知分歧，也不能替换双源一致的用量。
+        old_checks = source_checks(gid, old_json, include_retained=True)
         new_checks = source_checks(gid, new_json)
+        retained = new_meta.get("material_checks_retained")
+        overrides = new_meta.get("material_overrides")
         for key, differences in old_checks.items():
-            if differences == [] or new_checks.get(key) is not None:
+            if new_checks.get(key) is not None:
                 continue
-            overrides = new_meta.get("material_overrides")
             if (new_meta.get("overrides_applied") and isinstance(overrides, list) and key in overrides
-                    and key in verified_groups(gid, new_json)):
+                    and key in new_steps):
                 continue
-            reasons.append(f"unresolved_material_conflict:{key}")
+            if differences != []:
+                reasons.append(f"unresolved_material_conflict:{key}")
+            elif key in old_steps and not (
+                isinstance(retained, list) and key in retained and old_steps[key] == new_steps.get(key)
+                and same_material_profile(old_meta, new_meta)
+            ):
+                reasons.append(f"coverage_lost:material_check:{key}")
         old_coverage.update(coverage(gid, old_json))
         new_coverage.update(coverage(gid, new_json))
         if gid == "genshin":
             if needs_team_review(gid, old_json) and new_coverage.get("guide"):
                 # 旧版混入其他玩法的队伍不计作已核实的完整阵容。
                 old_coverage.pop("team:icons", None)
+            elif new_coverage.get("guide") and old_coverage.get("team:icons"):
+                old_coverage["team:icons"] -= unrelated_team_icons(old_json, new_json)
             if lost_team_context(old_json, new_json):
                 reasons.append("coverage_lost:team_context")
     if gid == "zzz":

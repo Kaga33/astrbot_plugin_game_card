@@ -10,7 +10,8 @@ from urllib.parse import urlsplit
 
 from ..aliases import safe_filename
 from ..dict_cache import AssetLocalizer, compute_url_hash, first_asset_url
-from ..material_steps import active_groups, incomplete_groups, material_conflicts, source_checks
+from ..material_steps import (active_groups, incomplete_groups, inspect_groups, material_conflicts,
+                              source_checks, verified_comparison)
 from ..models import CatalogEntry, apply_char_overrides
 from ..paths import GameRuntimePaths
 from ..quality import evaluate_card_quality, has_profile_mismatch
@@ -21,7 +22,7 @@ from .hoyo_quality import SECTIONS, full_team, guide_gaps, missing_base_stats, n
 from .zzz.sources import _download_image_png
 
 # 仅用于判断旧版未补齐资料的复查冷却，不使资料完整的卡片失效。
-PROFILE_CHECK_REVISION = 2
+PROFILE_CHECK_REVISION = 3
 
 _ASSET_HOSTS = {
     "act-upload.mihoyo.com", "uploadstatic.mihoyo.com", "upload-bbs.mihoyo.com", "act-webstatic.mihoyo.com",
@@ -208,8 +209,9 @@ def assemble(adapter, entry: CatalogEntry, catalog: list[CatalogEntry], gp: Game
         "catalog_update_at": entry.update_at, "template_hash": template_hash,
         "fetched_at": datetime.now().astimezone().isoformat(timespec="seconds"),
     }
-    checks = {}
-    card["materials"] = build_materials(game, profile, page, cache_dir=cache, proxy=proxy, checks=checks)
+    checks, verification = {}, {}
+    card["materials"] = build_materials(game, profile, page, cache_dir=cache, proxy=proxy, checks=checks,
+                                        entry=entry, verification=verification)
     try:
         guide = adapter.fetch_guide(entry, catalog, page=page, proxy=proxy, cache_dir=cache)
     except Exception as exc:
@@ -217,20 +219,23 @@ def assemble(adapter, entry: CatalogEntry, catalog: list[CatalogEntry], gp: Game
         guide = {}
     merge_guide(game, entry, catalog, card, guide)
     localize(card, gp, proxy=proxy, failed_urls=failed_urls)
-    original = card["materials"]
-    card = apply_char_overrides(card, game, entry.name, runtime_overrides_dir=gp.overrides_dir)
+    patch = {}
+    card = apply_char_overrides(card, game, entry.name, runtime_overrides_dir=gp.overrides_dir, applied_patch=patch)
     card["meta"].pop("material_checks", None)
+    card["meta"].pop("material_verification", None)
     card["meta"].pop("material_overrides", None)
     # 只有实际补入该缺组的手工明细才可解决冲突。修改无关字段不能解除门禁。
-    if card["meta"].get("overrides_applied"):
+    if card["meta"].get("overrides_applied") and isinstance(patch.get("materials"), dict):
         missing = incomplete_groups(game, card)
+        supplied = patch["materials"].get("steps")
         card["meta"]["material_overrides"] = [
             g.key for g in active_groups(game, card) if g.key not in missing
-            and (original.get(g.key) != card["materials"].get(g.key)
-                 or original.get("steps", {}).get(g.key) != card["materials"]["steps"].get(g.key))
+            and isinstance(supplied, dict) and supplied.get(g.key) == card["materials"]["steps"][g.key]
         ]
     if checks:
         card["meta"]["material_checks"] = checks
+        if verification:
+            card["meta"]["material_verification"] = verification
         for key in material_conflicts(game, card):
             card["materials"].pop(key, None)
             if isinstance(card["materials"].get("steps"), dict):
@@ -288,11 +293,12 @@ def knowledge_base(game: str, card: dict) -> str:
         for team in card["teams"]["items"]:
             members = " / ".join(m["name"] for m in team["members"])
             out.append("- " + " · ".join(filter(None, [team.get("tag"), members, team.get("note")])))
-    partial = incomplete_groups(game, card)
+    partial, verified = inspect_groups(game, card)
+    checks = source_checks(game, card)
     conflicts = material_conflicts(game, card)
     for group in active_groups(game, card):
         if group.key in conflicts:
-            differences = rows(source_checks(game, card)[group.key])
+            differences = rows(checks[group.key])
             unit = "阶" if group.start == 0 else "级"
             affected = "、".join(f"{r['slot']} {r['target']} {unit}" for r in differences
                                 if r.get("slot") in group.slots and type(r.get("target")) is int
@@ -303,6 +309,16 @@ def knowledge_base(game: str, card: dict) -> str:
             note = "（部分，待核实）" if group.key in partial else ""
             out.extend(["", f"## {group.description}{note}", "",
                         "、".join(m["name"] + (f" ×{m['count']}" if m.get("count") else "") for m in items)])
+            winner = verified_comparison(meta, group, checks.get(group.key), verified.get(group.key, {}))
+            overrides = meta.get("material_overrides")
+            if isinstance(overrides, list) and group.key in overrides:
+                out.append("\n本组采用手工提供的完整逐级明细。")
+            elif winner:
+                method = meta["material_verification"][group.key]["method"]
+                source = "国服养成计算器" if method == "calculator" else "StarRailRes 六阶晋阶表"
+                label = "Yatta" if winner == "yatta" else "国服图鉴"
+                detail = f"分歧项与{label}一致" if meta.get("overrides_applied") else f"整组采用{label}明细"
+                out.append(f"\n{source}逐项核对了 {len(checks[group.key])} 处差异，{detail}。")
     out.extend(["", "## 资料来源", "", "采集时间 " + meta["fetched_at"]])
     for src in meta["profile_sources"] + meta["guide_sources"]:
         out.append(f"- [{src['name']}]({src['url']})　" + "、".join(src.get("fields") or []))

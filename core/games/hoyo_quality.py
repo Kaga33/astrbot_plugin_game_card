@@ -67,6 +67,27 @@ def needs_team_review(game: str, data: dict) -> bool:
     return False
 
 
+def unrelated_team_icons(old: dict, new: dict) -> int:
+    """只有队伍、没有配装的旧档补齐后，排除明确属于其他定位的队伍。"""
+    before, after = old.get("meta") or {}, new.get("meta") or {}
+    name = (old.get("character") or {}).get("name")
+    role = genshin_build_position(str(after.get("build_role") or ""))
+    if (not role or not name or name != (new.get("character") or {}).get("name")
+            or not before.get("guide_pending") or before.get("build_role")
+            or before.get("overrides_applied") or after.get("overrides_applied")
+            or before.get("team_source") != "Genshin-Builds" or not sourced(after)
+            or (old.get("skills") or {}).get("priority_text") or (old.get("weapons") or {}).get("items")
+            or (old.get("artifacts") or {}).get("sets")):
+        return 0
+    teams = rows((new.get("teams") or {}).get("items"))
+    if not teams or any(t.get("tag") != f"{name} · {role}" for t in teams):
+        return 0
+    other = {f"{name} · {r}" for r in GENSHIN_TEAM_ROLES.values() if r != role}
+    return sum(1 for t in rows((old.get("teams") or {}).get("items"))
+               if t.get("tag") in other and full_team("genshin", name, t.get("members"))
+               and all(m.get("avatar_local") or not m.get("avatar_url") for m in t["members"]))
+
+
 def lost_team_context(old: dict, new: dict) -> bool:
     """同一队伍换序不应丢失定位或个别队员的示例命座。新阵容不继承旧队的要求。"""
     def contexts(card):
