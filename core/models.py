@@ -89,8 +89,9 @@ def apply_char_overrides(
     *,
     runtime_overrides_dir: Path | None = None,
     bundled_overrides_dir: Path = BUNDLED_OVERRIDES_DIR,
+    applied_patch: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """按优先级依次合并 Layer C 覆盖层（内置 data/overrides -> 运行时 data_dir/overrides）。"""
+    """依次合并内置和运行时覆盖，可选返回手工明确提供的字段，不混入自动抓取的值。"""
     checked_game_id(game_id)
     safe_name = safe_filename(char_name)
     if not safe_name:
@@ -114,6 +115,8 @@ def apply_char_overrides(
             continue
         patch = _load_json_dict(path)
         if patch is not None:
+            if applied_patch is not None:
+                applied_patch.update(deep_merge_override(applied_patch, patch))
             result = deep_merge_override(result, patch)
             applied_sources.append(str(path.name))
 

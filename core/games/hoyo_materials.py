@@ -9,7 +9,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..dict_cache import first_asset_url, load_cached_dict, save_cached_dict
-from ..material_steps import GENSHIN_SKILLS, GROUPS, HSR_SKILLS, Steps, checked_steps, valid_count, valid_label
+from ..material_steps import (GENSHIN_SKILLS, GROUPS, HSR_SKILLS, Group, Steps, checked_steps,
+                              comparison_fingerprint, confirmed_source, valid_count, valid_label)
+from ..models import CatalogEntry
 from ..quality import detect_english_leak, has_cjk
 from .hoyo_api import request_data
 from .hoyo_profile import GI_ASSETS, SR_ASSETS, components
@@ -24,6 +26,7 @@ _TALENT_MORA = (12500, 17500, 25000, 30000, 37500, 120000, 260000, 450000, 70000
 _MORA_URL = GI_ASSETS + "UI_ItemIcon_202.png"
 _BAD_ROW = (KeyError, ValueError, TypeError, AttributeError, IndexError)
 _UNAVAILABLE = (OSError, ValueError, RuntimeError, HTTPException)
+_CHECK_ERRORS = _BAD_ROW + _UNAVAILABLE
 
 
 def _add(row: dict, name, count, icons: dict, icon: str) -> None:
@@ -263,6 +266,17 @@ def _sr_point(profile: dict, nodes: dict, position: int) -> dict:
     return node
 
 
+def _same_servant_effect(node: dict) -> bool:
+    """部分忆灵天赋附有同名、同图标的攻击说明，只有天赋节点本身有升级消耗。"""
+    skills = node["skillList"].values()
+    extra = [s for s in skills if s["type"] == "忆灵技"]
+    if (node.get("pointType") != "Servant" or len(extra) != 1 or any(s.get("promote") for s in skills)
+            or extra[0].get("attackType") != "Servant" or not extra[0].get("name") or not extra[0].get("icon")):
+        return False
+    return sum(s["type"] == "忆灵天赋" and s.get("name") == extra[0]["name"] and s.get("icon") == extra[0]["icon"]
+               for s in skills) == 1
+
+
 def _sr_skills(profile: dict, items: dict, positions: dict[int, str], end: int, icons: dict) -> Steps:
     result = {}
     traces = profile["traces"]
@@ -279,6 +293,9 @@ def _sr_skills(profile: dict, items: dict, positions: dict[int, str], end: int, 
         if (position == 4 and slot == "天赋" and labels == {"天赋", "助战技"}
                 and node.get("pointType", "Skill") == "Skill" and not any(s.get("promote") for s in skills)):
             labels.remove("助战技")
+        if (position == 20 and slot == "忆灵天赋" and labels == {"忆灵技", "忆灵天赋"}
+                and _same_servant_effect(node)):
+            labels.remove("忆灵技")
         if node["maxLevel"] != end or labels != {expected}:
             return {}
         rows = []
@@ -323,14 +340,41 @@ def _parse(icons: dict, parser, *args) -> Steps:
         return {}
 
 
+def _resolve(entry: CatalogEntry, group: Group, profile: dict, differences: list[dict],
+             cache_dir: Path, proxy: str | None, verification: dict, items: dict) -> str:
+    """只在两份完整逐级表相互矛盾时，针对已开放的当前角色请求额外证据。"""
+    method = "calculator"
+    try:
+        if group.key == "ascension_80" and any(
+                d["wiki"]["信用点"] != d["yatta"]["信用点"] for d in differences):
+            from .hsr.promotions import verify_credits
+            method = "StarRailRes"
+            costs = verify_credits(entry, profile, differences, cache_dir=cache_dir, proxy=proxy)
+        elif group.key == "ascension_80":
+            from .hsr.calculator import verify_costs
+            costs = verify_costs(entry, profile, differences, items=items, proxy=proxy)
+        else:
+            from .genshin.calculator import verify_costs
+            costs = verify_costs(entry, profile, differences, proxy=proxy)
+        winner = confirmed_source(group, differences, method, costs)
+        if winner:
+            verification[group.key] = {"entry_id": entry.entry_id, "avatar_id": entry.raw["avatar_id"],
+                                       "method": method, "costs": costs}
+        return winner
+    except _CHECK_ERRORS as exc:
+        print(f"[WARN] {entry.name}的{group.title}来源复核失败，暂缓本组：{type(exc).__name__}")
+        return ""
+
+
 def build_materials(game_id: str, profile: dict, page: dict, *, cache_dir: Path, proxy: str | None = None,
-                    checks: dict | None = None) -> dict:
+                    checks: dict | None = None, entry: CatalogEntry | None = None,
+                    verification: dict | None = None) -> dict:
     """输入为适配器已按目录核验身份和形态的 Yatta 与国服角色详情。"""
     gi = game_id == "genshin"
     ascension = "ascension_90" if gi else "ascension_80"
     official_icons, icons = {}, {}
     domestic = {ascension: _parse(official_icons, _official_ascension, game_id, page)}
-    groups = {}
+    groups, items = {}, {}
     if gi:
         domestic["skill_upgrade"] = _parse(official_icons, _official_talents, page)
         groups[ascension] = _parse(icons, _gi_ascension, profile)
@@ -362,10 +406,16 @@ def build_materials(game_id: str, profile: dict, page: dict, *, cache_dir: Path,
                 for target, (wiki, other) in enumerate(zip(local[slot], source[slot], strict=True), group.start + 1)
                 if wiki != other
             ]
-        if local and source and local != source:
-            # 整组暂缓。不能把两份用量叠加，或用单个新增项抵消来源冲突。
-            continue
         rows = local or source
+        if local and source and local != source:
+            if (entry is None or entry.is_preview is not False or checks is None or verification is None):
+                continue
+            winner = _resolve(entry, group, profile, checks[key], cache_dir, proxy, verification, items)
+            if not winner:
+                continue
+            rows = source if winner == "yatta" else local
+            proof = verification[key]
+            proof["fingerprint"] = comparison_fingerprint(group, checks[key], rows, proof)
         if not rows:
             continue
         totals: Counter[str] = Counter()

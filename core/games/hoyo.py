@@ -9,7 +9,7 @@ from pathlib import Path
 from ..aliases import CatalogAliasResolver, safe_filename, select_sync_targets
 from ..card_transaction import recover_game
 from ..dict_cache import card_regressions
-from ..material_steps import active_groups, incomplete_groups, material_conflicts
+from ..material_steps import active_groups, incomplete_groups, material_conflicts, retain_material_checks
 from ..models import CatalogEntry, ReadinessResult
 from ..paths import GameRuntimePaths, RuntimePaths, get_runtime_paths
 from ..renderer import create_jinja_env, get_template_hash, render_and_commit_character, render_local_cards
@@ -50,16 +50,28 @@ class HoyoAdapter(BaseGameAdapter):
         meta = char_json.get("meta") or {}
         return (self.needs_recommendation_review(char_json)
                 or (missing_base_stats(self.game_id, char_json)
-                    and meta.get("profile_check_revision") != PROFILE_CHECK_REVISION)
+                    and meta.get("profile_check_revision") not in (2, PROFILE_CHECK_REVISION))
                 or any(i.startswith("dirty_wiki_markup:") for i in self.evaluate_quality(char_json)))
 
     def profile_check_is_current(self, char_json: dict) -> bool:
-        if (char_json.get("meta") or {}).get("profile_check_revision") == PROFILE_CHECK_REVISION:
+        revision = (char_json.get("meta") or {}).get("profile_check_revision")
+        if revision == PROFILE_CHECK_REVISION:
+            return True
+        if material_conflicts(self.game_id, char_json):
+            return False
+        gaps = guide_gaps(self.game_id, char_json)
+        if (self.game_id == "genshin" and str((char_json.get("character") or {}).get("name")).startswith("旅行者·")
+                and {"skill_priority", "weapons", "artifacts", "full_team"}.intersection(gaps)):
+            return False
+        if (self.game_id == "hsr" and (char_json.get("character") or {}).get("path") == "记忆"
+                and {"skill_priority", "materials"}.intersection(gaps)):
+            return False
+        if revision == 2:
             return True
         # 上次查不到的资料可能仅是解析限制。只让受影响的缺项提前复核一次。
         changed = ({"base_stats", "full_team", "materials"} if self.game_id == "genshin"
                    else {"build_stats", "skill_priority", "materials"})
-        return changed.isdisjoint(guide_gaps(self.game_id, char_json))
+        return changed.isdisjoint(gaps)
 
     def needs_recommendation_review(self, char_json: dict) -> bool:
         if needs_team_review(self.game_id, char_json):
@@ -145,7 +157,9 @@ class HoyoAdapter(BaseGameAdapter):
                     self.check_card_delivery(name, paths)
                     jp, png, md = files(name)
                     card = assemble(self, by_name[name], catalog, gp, template_hash, proxy=proxy, failed_urls=failed_urls)
-                    regressions = card_regressions(read_local_profile(jp), card, game_id=self.game_id)
+                    previous = read_local_profile(jp)
+                    retain_material_checks(self.game_id, previous, card)
+                    regressions = card_regressions(previous, card, game_id=self.game_id)
                     if regressions:
                         raise ValueError(f"保留旧卡，缺项或错配：{', '.join(regressions)}")
                     self.check_card_delivery(name, paths)

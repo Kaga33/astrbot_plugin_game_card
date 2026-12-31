@@ -8,6 +8,7 @@ import time
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterator
+from urllib.parse import unquote, urlsplit
 
 from ...aliases import normalize_key
 from ...dict_cache import is_retryable_http_error
@@ -229,6 +230,7 @@ _SLOTS = {"Body": "躯干", "Feet": "脚部", "Planar Sphere": "位面球", "Lin
 _SKILLS = {
     "ultimate": "终结技", "ult": "终结技", "basic": "普攻", "basic atk": "普攻", "talent": "天赋",
     "skill": "战技", "memosprite skill": "忆灵技", "memosprite talent": "忆灵天赋", "elation skill": "欢愉技",
+    "memo skill": "忆灵技", "memo talent": "忆灵天赋",
 }
 
 
@@ -274,8 +276,18 @@ def _priority(text: str, nodes: list[dict], hero: Hero) -> list[list[str]]:
             return []
         owners.update(ids)
     for n in nodes:
-        m = re.search(r"/skills/(1?)(\d{4})\d{2}\.webp$", str(n.get("src") or ""))
-        if m and (m[2] not in owners or (m[1] and hero.path != "Remembrance")):
+        if not (src := n.get("src")):
+            continue
+        # CDN 版本参数不属于文件名。技能图一旦出现，就要能核对所属角色。
+        try:
+            path = unquote(urlsplit(str(src)).path)
+        except ValueError:
+            return []
+        _, folder, filename = ("/" + path).partition("/skills/")
+        if not folder:
+            continue
+        m = re.fullmatch(r"(1?)([0-9]{4})[0-9]{2}\.webp", filename)
+        if not m or m[2] not in owners or (m[1] and hero.path != "Remembrance"):
             return []
     groups = [[_SKILLS.get(s.strip()) for s in group.split("=")]
               for group in re.split(r">=|[>≥]", text.casefold())]
